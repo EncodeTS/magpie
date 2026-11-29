@@ -565,6 +565,8 @@ func readResponsesFor(body []byte, facts, keepInstructions bool) (*Request, erro
 		}
 		r.System = latestModeInSystem(r.System, sysModes, mode)
 	}
+	markLatestUserImages(r.Messages)
+	r.imagesMarked = true
 	r.Messages = mergeTurns(r.Messages)
 	sent := len(q.Tools)
 	offer := func(i int, t Tool, ns nsTool) {

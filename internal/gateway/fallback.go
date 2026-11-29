@@ -2071,6 +2071,9 @@ func explained(p provider.Provider, model string, res *http.Response, b []byte) 
 	if note := regionNote(model, res.StatusCode, b); note != "" {
 		msg += " — " + note
 	}
+	if note := imageCapNote(p, res.StatusCode, b); note != "" {
+		msg += " — " + note
+	}
 	return msg
 }
 

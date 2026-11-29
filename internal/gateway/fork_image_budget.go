@@ -17,10 +17,10 @@ import (
 )
 
 const (
-	copilotChatHardCap     = 5 * 1024 * 1024          // 5,242,880 B empirical GHCP /chat/completions UTF-8 JSON limit
+	copilotChatHardCap     = 5 * 1024 * 1024            // 5,242,880 B empirical GHCP /chat/completions UTF-8 JSON limit
 	copilotChatSoftCap     = copilotChatHardCap * 4 / 5 // 4,194,304 B (80%) hysteresis target leaving ~1 MiB text room
-	copilotChatPerImageMax = 3 * 1024 * 1024          // 3 MiB per-image cap
-	copilotAutoReserve     = 256                      // room for copilot_auto model rewrite
+	copilotChatPerImageMax = 3 * 1024 * 1024            // 3 MiB per-image cap
+	copilotAutoReserve     = 256                        // room for copilot_auto model rewrite
 
 	budgetDeadline     = 3 * time.Second
 	budgetCacheMaxByte = 64 << 20
@@ -282,6 +282,7 @@ type budgetFitOptions struct {
 	dropTrigger int
 	perImageMax int
 	stickyTier  func(msgIdx int, hash [sha256.Size]byte) int
+	prov        *imageProvenance
 }
 
 type byteEdit struct {
@@ -299,6 +300,7 @@ const (
 
 type budgetImage struct {
 	msgIdx      int
+	origOccIdx  int
 	isProtected bool
 	kind        budgetImageKind
 
@@ -463,6 +465,11 @@ func validSpan(body []byte, r gjson.Result) bool {
 }
 
 func collectBudgetImages(to provider.Protocol, body []byte) []budgetImage {
+	imgs, _ := collectBudgetImagesWithProvenance(to, body, nil)
+	return imgs
+}
+
+func collectBudgetImagesWithProvenance(to provider.Protocol, body []byte, prov *imageProvenance) ([]budgetImage, int) {
 	var items []gjson.Result
 	getIn(body, historyOf(to)).ForEach(func(_, it gjson.Result) bool {
 		items = append(items, it)
@@ -470,6 +477,7 @@ func collectBudgetImages(to provider.Protocol, body []byte) []budgetImage {
 	})
 	keep := latestUser(to, items)
 	var out []budgetImage
+	totalOcc := 0
 
 	var walk func(msgIdx int, isProt bool, v gjson.Result, depth int)
 	walk = func(msgIdx int, isProt bool, v gjson.Result, depth int) {
@@ -478,8 +486,11 @@ func collectBudgetImages(to provider.Protocol, body []byte) []budgetImage {
 		}
 		if v.IsObject() {
 			if dropText := imageWithText(to, v, imageLeftOut); dropText != "" && validSpan(body, v) {
+				occ := totalOcc
+				totalOcc++
 				im := budgetImage{
 					msgIdx:      msgIdx,
+					origOccIdx:  occ,
 					isProtected: isProt,
 					kind:        imgKindDropOnly,
 					partAt:      v.Index,
@@ -561,7 +572,13 @@ func collectBudgetImages(to provider.Protocol, body []byte) []budgetImage {
 		isProt := keep >= 0 && i >= keep
 		walk(i, isProt, it, 0)
 	}
-	return out
+	if prov != nil && len(prov.roles) == totalOcc {
+		for i := range out {
+			r := prov.roles[out[i].origOccIdx]
+			out[i].isProtected = r == imgOriginCurrentUser || r == imgOriginTrailingTool
+		}
+	}
+	return out, totalOcc
 }
 
 type imgSnapKind int
@@ -800,18 +817,23 @@ func fitImageBudget(to provider.Protocol, body []byte, hardCap, perImageMax int)
 // protected-image, and drop thresholds, applying sticky historical tiers first and
 // compressing newer history images before older ones to maximize upstream KV prefix cache hits.
 func fitImageBudgetWithOptions(to provider.Protocol, body []byte, opts budgetFitOptions) (out []byte, dropped int, updates []stickyTierUpdate, ok bool) {
+	out, dropped, updates, _, ok = fitImageBudgetWithProvenance(to, body, opts)
+	return out, dropped, updates, ok
+}
+
+func fitImageBudgetWithProvenance(to provider.Protocol, body []byte, opts budgetFitOptions) (out []byte, dropped int, updates []stickyTierUpdate, nextProv *imageProvenance, ok bool) {
 	if opts.stickyTier == nil &&
 		(opts.triggerCap <= 0 || len(body) <= opts.triggerCap) &&
 		(opts.perImageMax <= 0 || len(body) <= opts.perImageMax) {
 		if opts.hardCap > 0 && len(body) > opts.hardCap {
-			return body, 0, nil, false
+			return body, 0, nil, opts.prov, false
 		}
-		return body, 0, nil, true
+		return body, 0, nil, opts.prov, true
 	}
 
-	imgs := collectBudgetImages(to, body)
+	imgs, totalOcc := collectBudgetImagesWithProvenance(to, body, opts.prov)
 	if len(imgs) == 0 {
-		return body, 0, nil, opts.hardCap <= 0 || len(body) <= opts.hardCap
+		return body, 0, nil, opts.prov, opts.hardCap <= 0 || len(body) <= opts.hardCap
 	}
 
 	versions := make([][]imgSnapshot, len(imgs))
@@ -849,7 +871,7 @@ func fitImageBudgetWithOptions(to provider.Protocol, body []byte, opts budgetFit
 	// established history prefixes stay byte-identical once back under triggerCap.
 	if opts.stickyTier != nil {
 		for i := range imgs {
-			if imgs[i].hash == ([sha256.Size]byte{}) {
+			if imgs[i].isProtected || imgs[i].hash == ([sha256.Size]byte{}) {
 				continue
 			}
 			stier := opts.stickyTier(imgs[i].msgIdx, imgs[i].hash)
@@ -924,6 +946,10 @@ func fitImageBudgetWithOptions(to provider.Protocol, body []byte, opts budgetFit
 	needTrigger := opts.triggerCap > 0 && totalLen > opts.triggerCap
 	if !needTrigger && !needPerImg {
 		var edits []byteEdit
+		var removed []bool
+		if opts.prov != nil && len(opts.prov.roles) == totalOcc {
+			removed = make([]bool, totalOcc)
+		}
 		for i := range imgs {
 			snap := versions[i][curVer[i]]
 			if snap.kind == snapOrig {
@@ -931,6 +957,9 @@ func fitImageBudgetWithOptions(to provider.Protocol, body []byte, opts budgetFit
 			}
 			if snap.kind == snapDropped {
 				dropped++
+				if removed != nil && imgs[i].origOccIdx < len(removed) {
+					removed[imgs[i].origOccIdx] = true
+				}
 			}
 			edits = append(edits, snap.edits...)
 			if snap.tier > 0 && imgs[i].hash != ([sha256.Size]byte{}) {
@@ -938,13 +967,17 @@ func fitImageBudgetWithOptions(to provider.Protocol, body []byte, opts budgetFit
 			}
 		}
 		if len(edits) == 0 {
-			return body, 0, nil, opts.hardCap <= 0 || len(body) <= opts.hardCap
+			return body, 0, nil, opts.prov, opts.hardCap <= 0 || len(body) <= opts.hardCap
 		}
 		out = applyByteEdits(body, edits)
 		if opts.hardCap > 0 && len(out) > opts.hardCap {
-			return body, 0, nil, false
+			return body, 0, nil, opts.prov, false
 		}
-		return out, dropped, updates, true
+		nextProv = opts.prov
+		if removed != nil && dropped > 0 {
+			nextProv = filterImageProvenance(opts.prov, removed)
+		}
+		return out, dropped, updates, nextProv, true
 	}
 
 	// Phase A: enforce perImageMax for every oversized image.
@@ -1093,7 +1126,7 @@ func fitImageBudgetWithOptions(to provider.Protocol, body []byte, opts budgetFit
 	}
 
 	if opts.hardCap > 0 && totalLen > opts.hardCap {
-		return body, 0, nil, false
+		return body, 0, nil, opts.prov, false
 	}
 
 	// Phase C: stepwise rollback of unnecessary steps in reverse application order,
@@ -1133,6 +1166,10 @@ func fitImageBudgetWithOptions(to provider.Protocol, body []byte, opts budgetFit
 	}
 
 	var edits []byteEdit
+	var removed []bool
+	if opts.prov != nil && len(opts.prov.roles) == totalOcc {
+		removed = make([]bool, totalOcc)
+	}
 	for i := range imgs {
 		snap := versions[i][curVer[i]]
 		if snap.kind == snapOrig {
@@ -1140,6 +1177,9 @@ func fitImageBudgetWithOptions(to provider.Protocol, body []byte, opts budgetFit
 		}
 		if snap.kind == snapDropped {
 			dropped++
+			if removed != nil && imgs[i].origOccIdx < len(removed) {
+				removed[imgs[i].origOccIdx] = true
+			}
 		}
 		edits = append(edits, snap.edits...)
 		if snap.tier > 0 && imgs[i].hash != ([sha256.Size]byte{}) {
@@ -1148,13 +1188,17 @@ func fitImageBudgetWithOptions(to provider.Protocol, body []byte, opts budgetFit
 	}
 	if len(edits) == 0 {
 		if opts.hardCap > 0 && len(body) > opts.hardCap {
-			return body, 0, nil, false
+			return body, 0, nil, opts.prov, false
 		}
-		return body, 0, nil, true
+		return body, 0, nil, opts.prov, true
 	}
 	out = applyByteEdits(body, edits)
 	if opts.hardCap > 0 && len(out) > opts.hardCap {
-		return body, 0, nil, false
+		return body, 0, nil, opts.prov, false
 	}
-	return out, dropped, updates, true
+	nextProv = opts.prov
+	if removed != nil && dropped > 0 {
+		nextProv = filterImageProvenance(opts.prov, removed)
+	}
+	return out, dropped, updates, nextProv, true
 }

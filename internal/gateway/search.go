@@ -1532,7 +1532,7 @@ func (s *Server) askTranslated(p provider.Provider, to provider.Protocol, model 
 			if first {
 				keepRetry(reply, res.Header, b)
 			}
-			return nil, res.StatusCode, p.Name + ": " + provider.APIError(b, res.Status)
+			return nil, res.StatusCode, explained(p, model, res, b)
 		}
 		first = false
 		to = actual

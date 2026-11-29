@@ -475,6 +475,11 @@ func joinTexts(content []map[string]any) string {
 }
 
 func buildChat(r *Request, model, host string, rejectTemp bool) []byte {
+	b, _ := buildChatWithProvenance(r, model, host, rejectTemp)
+	return b
+}
+
+func buildChatWithProvenance(r *Request, model, host string, rejectTemp bool) ([]byte, *imageProvenance) {
 	r = responseInstructions(r)
 	var msgs []map[string]any
 	if r.System != "" {
@@ -509,7 +514,15 @@ func buildChat(r *Request, model, host string, rejectTemp bool) []byte {
 		}
 		seen = append(seen, map[string]any{"type": "text", "text": "[From the result of " + of + ":]"})
 		for _, im := range p.Images {
-			seen = append(seen, chatImage(im))
+			img := chatImage(im)
+			if r.imagesMarked {
+				if im.trailingToolImg {
+					img[chatImgOriginKey] = imgOriginTrailingTool
+				} else {
+					img[chatImgOriginKey] = imgOriginHistory
+				}
+			}
+			seen = append(seen, img)
 		}
 	}
 	showSeen := func() {
@@ -640,7 +653,15 @@ func buildChat(r *Request, model, host string, rejectTemp bool) []byte {
 				content = append(content, map[string]any{"type": "text", "text": attachmentText(p)})
 			case Image:
 				plain = false
-				content = append(content, chatImage(p))
+				img := chatImage(p)
+				if r.imagesMarked {
+					if p.currentImg {
+						img[chatImgOriginKey] = imgOriginCurrentUser
+					} else {
+						img[chatImgOriginKey] = imgOriginHistory
+					}
+				}
+				content = append(content, img)
 			case ToolResult:
 				out := p.Text
 				if n := len(p.Images); n > 0 {
@@ -673,6 +694,10 @@ func buildChat(r *Request, model, host string, rejectTemp bool) []byte {
 	showSeen()
 	msgs, _ = withoutSilentAssistants(msgs)
 	msgs = pairToolMessages(msgs)
+	var prov *imageProvenance
+	if r.imagesMarked {
+		prov = extractChatImageProvenance(msgs)
+	}
 	out := map[string]any{"model": model, "messages": msgs, "stream": r.Stream}
 	if r.CacheKey != "" {
 		out["prompt_cache_key"] = r.CacheKey
@@ -755,7 +780,7 @@ func buildChat(r *Request, model, host string, rejectTemp bool) []byte {
 		out["plugins"] = []map[string]any{{"id": "web"}}
 	}
 	b, _ := marshalBody(out, "messages")
-	return b
+	return b, prov
 }
 
 // pairToolMessages mends the tool exchange of a Chat request's messages

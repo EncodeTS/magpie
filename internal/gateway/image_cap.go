@@ -1,9 +1,7 @@
 package gateway
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
 	"log"
 	"net/http"
 	"strconv"
@@ -173,77 +171,8 @@ const imageShownLater = "[This image is omitted here; the same image appears aga
 // ok is false, and body as it came, when leaving every earlier one out
 // doesn't bring it there.
 func withoutImagesOver(to provider.Protocol, body []byte, most int) (out []byte, left int, ok bool) {
-	all := bodyImages(to, body, 0, true, imageOverCap)
-	if len(all) <= most {
-		return body, 0, true
-	}
-	history, gone := map[int]bool{}, map[int]string{}
-	for _, im := range bodyImages(to, body, 0, false, imageOverCap) {
-		history[im.at], gone[im.at] = true, im.with
-	}
-	later := map[int]string{}
-	for _, im := range bodyImages(to, body, 0, true, imageShownLater) {
-		later[im.at] = im.with
-	}
-	// each image once, by its bytes, at the last place it is shown: an
-	// image of the latest user message there, which is kept whole, and
-	// each of those its own
-	hashes := make([][32]byte, len(all))
-	latest := 0
-	inLatest := map[[32]byte]bool{}
-	copiesOf := map[[32]byte][]int{}
-	for i, im := range all {
-		h := sha256.Sum256(body[im.at:im.end])
-		hashes[i] = h
-		if history[im.at] {
-			copiesOf[h] = append(copiesOf[h], im.at)
-		} else {
-			latest++
-			inLatest[h] = true
-		}
-	}
-	// the history's images, oldest first by the last place each is shown
-	var hist [][]int
-	for i, im := range all {
-		h := hashes[i]
-		if c := copiesOf[h]; history[im.at] && !inLatest[h] && c[len(c)-1] == im.at {
-			hist = append(hist, c)
-		}
-	}
-	over := latest + len(hist) - most
-	if over > len(hist) {
-		return body, 0, false
-	}
-	with := map[int]string{}
-	for h, c := range copiesOf {
-		if inLatest[h] {
-			for _, at := range c {
-				with[at] = later[at]
-			}
-		}
-	}
-	for i, c := range hist {
-		for j, at := range c {
-			switch {
-			case i < over:
-				with[at] = gone[at]
-			case j < len(c)-1:
-				with[at] = later[at]
-			}
-		}
-	}
-	var b bytes.Buffer
-	b.Grow(len(body))
-	last := 0
-	for _, im := range all {
-		if w, ok := with[im.at]; ok {
-			b.Write(body[last:im.at])
-			b.WriteString(w)
-			last = im.end
-		}
-	}
-	b.Write(body[last:])
-	return b.Bytes(), len(with), true
+	out, left, _, ok = withoutImagesOverWithProvenance(to, body, most, nil)
+	return out, left, ok
 }
 
 // refitImageCap is forward's answer to res, a refusal of body for too
@@ -266,7 +195,7 @@ func (s *Server) refitImageCap(ctx context.Context, p provider.Provider, to prov
 		// message's own images, and asking again changes nothing
 		return res, nil
 	}
-	if _, left, ok := withoutImagesOver(to, body, n); !ok || left == 0 {
+	if _, left, _, ok := withoutImagesOverWithProvenance(to, body, n, imageProvenanceOf(ctx)); !ok || left == 0 {
 		return res, nil
 	}
 	log.Printf("%s refused a request to %s for its images (HTTP %d: %s); asking again with no more than %d", p.Name, modelOf(body), res.StatusCode, provider.APIError(b, ""), n)

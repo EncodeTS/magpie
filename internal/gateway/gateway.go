@@ -5653,6 +5653,15 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			skipped = append(skipped, c.label()+": "+call.Error)
 			continue
 		}
+		if !last && !pass && !hw.passing && hw.code() == http.StatusBadRequest && learnedImageCap(c.p, hw.errBody()) > 0 {
+			if other == nil {
+				other = &Try{Status: call.Status, Error: call.Error, errType: call.Usage.ErrType}
+			}
+			try.Fail = failShape
+			s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+			skipped = append(skipped, c.label()+": "+call.Error)
+			continue
+		}
 		if !last && hw.failed() && failure(hw.code(), hw.errBody()) == failProxy {
 			// the proxy didn't take the connection: the request never got
 			// to the vendor, so this one doesn't rest, and a member that
@@ -6966,7 +6975,7 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 	body = clinePin(p, to, body)
 	body = codexImagesFit(p, to, body)
 	// no more images than the model refused more over (image_cap.go)
-	body = s.withinImageCap(p, to, path, body)
+	body, ctx = s.withinImageCapCtx(ctx, p, to, path, body)
 	// the tool turns' thinking a provider's model asked for before
 	// (thinking_back.go)
 	body = s.withThinkingBack(p, to, body)
@@ -7064,7 +7073,7 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 	var stickyUpdates []stickyTierUpdate
 	// under any built-in endpoint cap or learned provider cap (body_cap.go),
 	// after ExtraBody so user-injected fields count toward the wire budget
-	body, stickyUpdates = s.withinCap(p, to, path, convKey, body)
+	body, stickyUpdates = s.withinCap(ctx, p, to, path, convKey, body)
 	if !countsTokens(path) {
 		// the tier it goes at, the user's own fields in it (#1784), and a
 		// Gemini's thinking level as it goes (#7400)
@@ -8200,7 +8209,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 			// and a bare 400 over Codex's image tool, which a vendor
 			// that knows no namespaces gives (#949): asked once more
 			// without it
-			if !dropImage {
+			if !dropImage || learnedImageCap(p, b) > 0 {
 				break
 			}
 			nb, had := withoutImageTool(body)
@@ -9431,7 +9440,7 @@ func (s *Server) forwardTranslated(ctx context.Context, p provider.Provider, to 
 			r := *req
 			r.System, sent = withoutBillingHeader(r.System), &r
 		}
-		body, err := buildFor(p, to, sent, model)
+		body, imgProv, err := buildForWithProvenance(p, to, sent, model)
 		if err != nil {
 			return nil, to, err
 		}
@@ -9456,7 +9465,9 @@ func (s *Server) forwardTranslated(ctx context.Context, p provider.Provider, to 
 			// it; every follow-up of a Codex tool loop was refused, 422
 			// extra_forbidden (#4906)
 			body = mistralThinking(body)
-			body = mistralImageLimit(body)
+			if nb := mistralImageLimit(body); !bytes.Equal(nb, body) {
+				body, imgProv = nb, nil
+			}
 		}
 		if to == provider.Responses && !keepsLoneNone(p) {
 			// the "none" buildResponses keeps for a request that turned
@@ -9530,12 +9541,12 @@ func (s *Server) forwardTranslated(ctx context.Context, p provider.Provider, to 
 			p.Chat = strings.TrimSuffix(p.Chat, "/v1")
 			path = "/beta" + path
 		}
-		fctx := ctx
+		fctx := withImageProvenance(ctx, imgProv)
 		if p.IsPlugin() && req.Effort != "" {
 			// the effort picked, which a plugin's model with variants is
 			// told in X-Magpie-Effort: the body says only what Gemini's
 			// thinkingConfig can, and loses minimal and xhigh
-			fctx = provider.WithEffort(ctx, req.Effort)
+			fctx = provider.WithEffort(fctx, req.Effort)
 		}
 		res, err := s.forward(fctx, p, to, path, p.Prepare(body), in)
 		if err != nil || res.StatusCode < 400 {
@@ -9794,7 +9805,7 @@ func (s *Server) forwardTranslated(ctx context.Context, p provider.Provider, to 
 		if withImage != nil {
 			// not the image tool: offered again, and the next guess tried
 			req, withImage = withImage, nil
-		} else if !imageTried && mayDropImageTool(p) && badRequest(res.StatusCode) && !wrongEndpoint(res.StatusCode, b) && !provider.CopilotRefusal(b) {
+		} else if !imageTried && mayDropImageTool(p) && badRequest(res.StatusCode) && !wrongEndpoint(res.StatusCode, b) && !provider.CopilotRefusal(b) && learnedImageCap(p, b) == 0 {
 			// a bare 400 over Codex's image tool, which a vendor's API
 			// that can't take it gives (#949): asked again without it,
 			// and not offered it again once that works
@@ -9815,7 +9826,7 @@ func (s *Server) forwardTranslated(ctx context.Context, p provider.Provider, to 
 		// magpie's own key is what a refusal is about only when it says so:
 		// another 400 is not asked again for it
 		ownKeyKept := ownKey != "" && req.CacheKey == ownKey && !refusesField(res.StatusCode, b, cacheKeyField)
-		if req.CacheKey != "" && !ownKeyKept && badRequest(res.StatusCode) && !wrongEndpoint(res.StatusCode, b) && !provider.CopilotRefusal(b) {
+		if req.CacheKey != "" && !ownKeyKept && badRequest(res.StatusCode) && !wrongEndpoint(res.StatusCode, b) && !provider.CopilotRefusal(b) && learnedImageCap(p, b) == 0 {
 			// a vendor that turns away fields it doesn't know is asked again
 			// without the cache key, and not sent it again once that works —
 			// at once when its error names the key; not every error does
@@ -10855,6 +10866,10 @@ func afterParse(proto provider.Protocol, body []byte, req *Request) (*Request, e
 	// a call naming no function, which an upstream turns the whole
 	// request away for, and its answer (nameless_calls.go, #7565)
 	withoutNamelessCalls(req)
+	if !req.imagesMarked {
+		markLatestUserImages(req.Messages)
+		req.imagesMarked = true
+	}
 	req.LastIsTurn = proto == provider.Chat || proto == provider.Responses
 	if req.ToolChoice == "required" && len(req.Tools) == 0 && !req.WebSearch && requiredAllowlist(proto, body) {
 		return nil, fmt.Errorf("required tool choice has no callable tools after filtering")
@@ -10886,8 +10901,14 @@ func requiredAllowlist(proto provider.Protocol, body []byte) bool {
 // buildFor is build for p: Vertex AI's Gemini request has the model in its
 // path, and its own thinking and signatures (buildVertex).
 func buildFor(p provider.Provider, proto provider.Protocol, r *Request, model string) ([]byte, error) {
+	b, _, err := buildForWithProvenance(p, proto, r, model)
+	return b, err
+}
+
+func buildForWithProvenance(p provider.Provider, proto provider.Protocol, r *Request, model string) ([]byte, *imageProvenance, error) {
 	if proto == provider.Gemini && p.IsVertex() {
-		return buildVertex(r, model)
+		b, err := buildVertex(r, model)
+		return b, nil, err
 	}
 	if proto == provider.Responses && p.Account != nil && p.Account.Agent == "codex" && !r.instructionsKept {
 		// the account's send shapes the instructions itself (codexBody):
@@ -10910,7 +10931,12 @@ func buildFor(p provider.Provider, proto provider.Protocol, r *Request, model st
 		c.signer = p.ID
 		r = &c
 	}
-	return build(proto, r, model, buildHost(p), p.RejectsTemperature(model))
+	if proto == provider.Chat {
+		b, prov := buildChatWithProvenance(r, model, buildHost(p), p.RejectsTemperature(model))
+		return b, prov, nil
+	}
+	b, err := build(proto, r, model, buildHost(p), p.RejectsTemperature(model))
+	return b, nil, err
 }
 
 func build(proto provider.Protocol, r *Request, model, host string, rejectTemp bool) ([]byte, error) {

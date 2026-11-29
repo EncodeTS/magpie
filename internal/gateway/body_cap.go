@@ -192,7 +192,7 @@ func minPositive(a, b int) int {
 	return b
 }
 
-func (s *Server) budgetFitOpts(p provider.Provider, to provider.Protocol, convKey string, body []byte, refitTarget int) budgetFitOptions {
+func (s *Server) budgetFitOpts(p provider.Provider, to provider.Protocol, convKey string, body []byte, refitTarget int, prov *imageProvenance) budgetFitOptions {
 	var opts budgetFitOptions
 	if refitTarget > 0 {
 		opts = budgetFitOptions{
@@ -226,14 +226,15 @@ func (s *Server) budgetFitOpts(p provider.Provider, to provider.Protocol, convKe
 			return s.imageStickies.get(p.ID, to, convKey, msgIdx, hash)
 		}
 	}
+	opts.prov = prov
 	return opts
 }
 
 // withinCap is body as it goes to p: fitted under any built-in endpoint cap or
 // learned provider cap when body comes near it, returning any sticky tier updates
 // to commit if the upstream responds with success.
-func (s *Server) withinCap(p provider.Provider, to provider.Protocol, path, convKey string, body []byte) ([]byte, []stickyTierUpdate) {
-	out, left, updates := s.capFit(p, to, path, convKey, body)
+func (s *Server) withinCap(ctx context.Context, p provider.Provider, to provider.Protocol, path, convKey string, body []byte) ([]byte, []stickyTierUpdate) {
+	out, left, updates := s.capFit(ctx, p, to, path, convKey, body)
 	if left > 0 {
 		capBytes := s.bodyCaps.of(bodyCapKey(p, to))
 		if hard, _ := knownBodyCap(p, to, body); hard > 0 && (capBytes == 0 || hard < capBytes) {
@@ -248,11 +249,11 @@ func (s *Server) withinCap(p provider.Provider, to provider.Protocol, path, conv
 
 // capFit is withinCap without its log line: body fitted under p's built-in or
 // learned cap, how many images were left out for it, and any sticky tier updates.
-func (s *Server) capFit(p provider.Provider, to provider.Protocol, path, convKey string, body []byte) ([]byte, int, []stickyTierUpdate) {
+func (s *Server) capFit(ctx context.Context, p provider.Provider, to provider.Protocol, path, convKey string, body []byte) ([]byte, int, []stickyTierUpdate) {
 	if countsTokens(path) {
 		return body, 0, nil
 	}
-	opts := s.budgetFitOpts(p, to, convKey, body, 0)
+	opts := s.budgetFitOpts(p, to, convKey, body, 0, imageProvenanceOf(ctx))
 	if opts.stickyTier == nil && opts.hardCap <= 0 && opts.perImageMax <= 0 {
 		return body, 0, nil
 	}
@@ -285,7 +286,7 @@ func (s *Server) refitOverCap(ctx context.Context, p provider.Provider, to provi
 		}
 		sent := sentLenOf(ctx)
 		if sent == 0 {
-			sent = s.capSent(p, to, path, convKey, body)
+			sent = s.capSent(ctx, p, to, path, convKey, body)
 		}
 		if page && sent < pageCapLeast {
 			return res, nil
@@ -307,15 +308,17 @@ func (s *Server) refitOverCap(ctx context.Context, p provider.Provider, to provi
 		if hardCap, _ := knownBodyCap(p, to, body); hardCap > 0 && hardCap < target {
 			target = hardCap * 4 / 5
 		}
-		opts := s.budgetFitOpts(p, to, convKey, body, target)
-		fitted, left, updates, ok := fitImageBudgetWithOptions(to, body, opts)
+		fitBody, fitCtx := s.withinImageCapCtx(ctx, p, to, path, body)
+		fitProv := imageProvenanceOf(fitCtx)
+		opts := s.budgetFitOpts(p, to, convKey, fitBody, target, fitProv)
+		fitted, left, updates, nextProv, ok := fitImageBudgetWithProvenance(to, fitBody, opts)
 		if !ok || len(fitted) >= sent {
 			res.Body.Close()
 			capVal := statedCap(b, len(body))
 			if capVal == 0 {
 				capVal, _ = knownBodyCap(p, to, body)
 			}
-			return overCap(res, b, p, len(body), capVal, images(to, body), page), nil
+			return overCap(res, b, p, len(body), capVal, historyImagesCount(to, body, imageProvenanceOf(ctx)), page), nil
 		}
 		if left > 0 {
 			log.Printf("%s refused a request of %s (HTTP %d: %s); asking again with the %d oldest images left out (%s)", p.Name, mb(sent), res.StatusCode, provider.APIError(b, ""), left, mb(len(fitted)))
@@ -324,7 +327,10 @@ func (s *Server) refitOverCap(ctx context.Context, p provider.Provider, to provi
 		}
 		res.Body.Close()
 		// fitted is under capNear already, so forwardOnce sends it as it is
-		if res, err = s.forwardOnce(ctx, p, to, path, fitted, in); err != nil {
+		if nextProv != nil {
+			fitCtx = withImageProvenance(fitCtx, nextProv)
+		}
+		if res, err = s.forwardOnce(fitCtx, p, to, path, fitted, in); err != nil {
 			return res, err
 		}
 		if res != nil && res.StatusCode < 400 && len(updates) > 0 {
@@ -336,7 +342,7 @@ func (s *Server) refitOverCap(ctx context.Context, p provider.Provider, to provi
 		page := !byteCapRefusal(res.StatusCode, b)
 		sent := sentLenOf(ctx)
 		if sent == 0 {
-			sent = s.capSent(p, to, path, convKey, body)
+			sent = s.capSent(ctx, p, to, path, convKey, body)
 		}
 		if !page || pageOverSize(res.StatusCode, b, len(body)) && sent >= pageCapLeast {
 			// refused as often as it was asked smaller: said as a 413, so
@@ -346,15 +352,16 @@ func (s *Server) refitOverCap(ctx context.Context, p provider.Provider, to provi
 			if capVal == 0 {
 				capVal, _ = knownBodyCap(p, to, body)
 			}
-			return overCap(res, b, p, len(body), capVal, images(to, body), page), nil
+			return overCap(res, b, p, len(body), capVal, historyImagesCount(to, body, imageProvenanceOf(ctx)), page), nil
 		}
 	}
 	return res, nil
 }
 
 // capSent is how many bytes forwardOnce sent for body.
-func (s *Server) capSent(p provider.Provider, to provider.Protocol, path, convKey string, body []byte) int {
-	was, _, _ := s.capFit(p, to, path, convKey, codexImagesFit(p, to, body))
+func (s *Server) capSent(ctx context.Context, p provider.Provider, to provider.Protocol, path, convKey string, body []byte) int {
+	fitBody, fitCtx := s.withinImageCapCtx(ctx, p, to, path, codexImagesFit(p, to, body))
+	was, _, _ := s.capFit(fitCtx, p, to, path, convKey, fitBody)
 	return len(was)
 }
 
@@ -487,7 +494,7 @@ func latestUser(to provider.Protocol, items []gjson.Result) int {
 			}
 			return true
 		})
-		if own && strings.TrimSpace(said) != strings.TrimSpace(codexCompactPrompt) {
+		if own && strings.TrimSpace(said) != strings.TrimSpace(codexCompactPrompt) && !isTrustedCompactionSummaryContent(content) {
 			return i
 		}
 	}

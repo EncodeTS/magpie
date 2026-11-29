@@ -57,7 +57,9 @@ type Part struct {
 	// mergeTurns joined after tool results (a Responses client's next
 	// message after a turn's function_call_output items), so turnIn reads
 	// it as the message it was
-	opens bool
+	opens           bool
+	currentImg      bool
+	trailingToolImg bool
 
 	// tool_result
 	CallID     string
@@ -235,6 +237,7 @@ type Request struct {
 	// buildResponses folds it into the instructions, as the Chat and
 	// Anthropic builds do (#4632).
 	instructionsKept bool
+	imagesMarked     bool
 	// branch, for the Claude bridge, is the session of the run whose
 	// reply made the calls this request answers after another request
 	// did: its run branches off it there (subscriptionBridge.branch).
