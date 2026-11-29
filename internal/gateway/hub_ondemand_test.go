@@ -3,6 +3,7 @@ package gateway
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
 	"testing"
@@ -275,6 +276,84 @@ func TestHubFindsItselfIsWhoGetsEveryTool(t *testing.T) {
 	}
 }
 
+// jjaychen1e on X (#7349): a Claude Code whose user set
+// ENABLE_TOOL_SEARCH=false doesn't search its MCP tools, and was given
+// every one whole (89 tools, ~38K tokens, on each request). With its
+// search off (HubSearchOff, agent.HubSearchOff) it is given find_tools and
+// call_tool past hubOnDemandOver, through the hub's own route, a project's
+// address too, and isn't named as finding its tools itself; the others
+// still are, and a few tools still go whole.
+func TestHubSearchOffGivesToolsOnDemand(t *testing.T) {
+	fresh(t)
+	n := hubOnDemandOver + 5
+	off := map[string]bool{"claude": true}
+	var asked []string
+	old := HubSearchOff
+	HubSearchOff = func(agent string) bool { asked = append(asked, agent); return off[agent] }
+	t.Cleanup(func() { HubSearchOff = old })
+	withHub(t, &fakeHub{on: true, tools: map[string][]HubTool{
+		"claude": manyHubTools(n), "claude~1a2b3c4d5e6f": manyHubTools(n), "codex": manyHubTools(n),
+	}})
+	h := lanGuard(New().Handler())
+	for _, id := range []string{"claude", "claude~1a2b3c4d5e6f"} {
+		got := listedNames(t, readMCP(t, hubPost(h, id, here, toolsList)))
+		if !slices.Contains(got, hubFindTool) || !slices.Contains(got, hubCallTool) || slices.Contains(got, "github__create_issue") {
+			t.Fatalf("hub/%s with tool search off listed %v", id, got)
+		}
+	}
+	if slices.Contains(asked, "claude~1a2b3c4d5e6f") {
+		t.Fatalf("asked by the project's address: %q", asked)
+	}
+	if got := listedNames(t, readMCP(t, hubPost(h, "codex", here, toolsList))); slices.Contains(got, hubFindTool) {
+		t.Fatalf("codex, searching, listed %v", got)
+	}
+	if hubOnDemand("claude", hubOnDemandOver, false) {
+		t.Fatal("a few tools given on demand")
+	}
+	if names := HubFindsItself(); slices.Contains(names, "claude") || !slices.Contains(names, "codex") || !slices.Contains(names, "claude-desktop") {
+		t.Fatalf("named as finding their tools themselves: %q", names)
+	}
+	// turned on again, every tool whole
+	off["claude"] = false
+	if got := listedNames(t, readMCP(t, hubPost(h, "claude", here, toolsList))); slices.Contains(got, hubFindTool) {
+		t.Fatalf("searching again, listed %v", got)
+	}
+	if !slices.Contains(HubFindsItself(), "claude") {
+		t.Fatal("claude, searching again, not named")
+	}
+}
+
+// A profile of an agent that searches its MCP tools itself searches them
+// as that agent does: a Claude Code config folder (claude#work, its
+// address hub/claude%23work), omp's profile (omp#work) and one in a WSL
+// distro are given every tool whole, as claude and omp are, through the
+// hub's own route. Read by the whole id, each was given find_tools in
+// place of the tools it searches itself.
+func TestHubProfileSearchesAsItsAgent(t *testing.T) {
+	fresh(t)
+	n := hubOnDemandOver + 2
+	ids := []string{"claude#work", "omp#work", "claude#work@wsl:Ubuntu", "claude#work~1a2b3c4d5e6f"}
+	tools := map[string][]HubTool{}
+	for _, id := range ids {
+		tools[id] = manyHubTools(n)
+	}
+	withHub(t, &fakeHub{on: true, tools: tools})
+	h := lanGuard(New().Handler())
+	for _, id := range ids {
+		if hubOnDemand(id, n, false) {
+			t.Errorf("%s given its %d tools on demand", id, n)
+		}
+		got := listedNames(t, readMCP(t, hubPost(h, url.PathEscape(id), here, toolsList)))
+		if slices.Contains(got, hubFindTool) || !slices.Contains(got, "github__create_issue") {
+			t.Errorf("hub/%s listed %v", id, got)
+		}
+	}
+	// a profile of an agent that sends every tool keeps them on demand
+	if !hubOnDemand("hermes#work", n, false) {
+		t.Error("hermes#work given every tool whole")
+	}
+}
+
 // T_t__biu on X (#7873) asked for Cindy among the agents given every tool
 // whole. Its Codex, the one runtime of Cindy's that reaches hub/cindy,
 // defers MCP tools only for a model its catalog marks supports_search_tool,
@@ -385,5 +464,53 @@ func TestHubOnDemandKeepsAlwaysLoaded(t *testing.T) {
 	delete(pub, "_meta")
 	if got := listedNames(t, readMCP(t, hubPost(h, "opencode", here, toolsList))); !slices.Equal(got, []string{hubFindTool, hubCallTool, hubCodeTool}) {
 		t.Fatalf("without the mark, listed %v", got)
+	}
+}
+
+// memory_search is declared whole to an agent that defers MCP tools
+// behind a search of its own, and beside find_tools and call_tool on
+// demand: agents shown the memory server by name only never searched it
+// (af3g453f on X: 304 memories in a week, no search). Saving and the
+// rest stay behind the search.
+func TestHubMemorySearchAlwaysLoaded(t *testing.T) {
+	fresh(t)
+	tools := manyHubTools(hubOnDemandOver + 2)
+	for _, x := range memoryMCPTools() {
+		m := x.(map[string]any)
+		spec := map[string]json.RawMessage{}
+		for k, v := range m {
+			spec[k], _ = json.Marshal(v)
+		}
+		tools = append(tools, HubTool{Server: memoryServerName, Tool: m["name"].(string), Spec: spec})
+	}
+	withHub(t, &fakeHub{on: true, tools: map[string][]HubTool{"opencode": tools, "agy": tools}})
+	h := lanGuard(New().Handler())
+	want := HubToolName(memoryServerName, memorySearchTool)
+	if got := listedNames(t, readMCP(t, hubPost(h, "opencode", here, toolsList))); !slices.Equal(got, []string{hubFindTool, hubCallTool, want, hubCodeTool}) {
+		t.Fatalf("on demand, listed %v", got)
+	}
+	var list struct {
+		Result struct {
+			Tools []map[string]json.RawMessage `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(hubPost(h, "agy", here, toolsList).Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	marked := map[string]bool{}
+	for _, x := range list.Result.Tools {
+		var name string
+		json.Unmarshal(x["name"], &name)
+		if strings.HasPrefix(name, memoryServerName+"__") {
+			marked[name] = strings.Contains(string(x["_meta"]), `"anthropic/alwaysLoad":true`) && strings.Contains(string(x["_meta"]), `"antigravity/alwaysLoad":true`)
+		}
+	}
+	if !marked[want] {
+		t.Fatalf("agy's memory_search isn't marked always loaded: %v", marked)
+	}
+	for n, m := range marked {
+		if m && n != want {
+			t.Errorf("%s is marked always loaded too", n)
+		}
 	}
 }

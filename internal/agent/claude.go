@@ -146,20 +146,10 @@ func claudeCloud(at place, path string) string {
 // given ("" for the shell): one in path itself is what connecting Claude
 // Code takes out (dropClouds), so Check's, and one elsewhere Outside's.
 func claudeCloudAt(at place, path string) (string, string) {
-	managed := claudeManagedAt(at)
-	global := claudeGlobal(at, filepath.Dir(path))
 	for _, k := range agentenv.ClaudeProviders {
-		set := false
-		for _, f := range []string{managed, path, global} {
-			v, has := edit.GetJSON(f, "env."+k)
-			if !has {
-				continue
-			}
-			if claudeSwitchOn(v) {
-				return f, noticeClaudeCloudFile.say("file", at.native(f), "var", k, "cloud", claudeClouds[k])
-			}
-			set = true
-			break
+		v, f, set := claudeEnvAt(at, path, k)
+		if set && claudeSwitchOn(v) {
+			return f, noticeClaudeCloudFile.say("file", at.native(f), "var", k, "cloud", claudeClouds[k])
 		}
 		// a distro's environment magpie can't read
 		if !set && at.spell == nil && claudeSwitchOn(claudeShellEnv(k)) {
@@ -167,6 +157,22 @@ func claudeCloudAt(at place, path string) (string, string) {
 		}
 	}
 	return "", ""
+}
+
+// claudeEnvAt is the value of the variable k that the Claude Code whose
+// settings.json is at path goes by from its settings files, and the file
+// it is set in, as given: Claude Code puts the env of .claude.json, then
+// of the user's settings, then of an administrator's managed settings over
+// the environment it was started in, so the first of managed, path and
+// .claude.json that has k is the one. set is false when none has it (or
+// can be read), and the environment it was started in decides.
+func claudeEnvAt(at place, path, k string) (v, file string, set bool) {
+	for _, f := range []string{claudeManagedAt(at), path, claudeGlobal(at, filepath.Dir(path))} {
+		if v, has := edit.GetJSON(f, "env."+k); has {
+			return v, f, true
+		}
+	}
+	return "", "", false
 }
 
 // claudeManagedAt is the managed settings file (an administrator's) of
@@ -367,6 +373,16 @@ const claudeContextEnv = "CLAUDE_CODE_MAX_CONTEXT_TOKENS"
 // first token); settings.FullContext leaves it out, and so does a Claude
 // model, which Anthropic runs to its whole window.
 const claudeCompactEnv = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
+
+// claudeCompactPctEnv is the percent of its auto-compact window at which
+// Claude Code compacts (2.1.327's autocompact threshold: floor(window ×
+// pct / 100), never past the window less 13K, its default; 1 to 100, any
+// other value ignored). magpie writes the percent the user picked for
+// Claude Code (settings.AgentCompactPcts; moooyo on Discord), and leaves
+// one the user set themselves. 2.1.332 reads it only while the window has a
+// source other than "auto": magpie's models ("unknown-model") or a window
+// set anywhere; an Anthropic model with none compacts at the API's limit.
+const claudeCompactPctEnv = "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"
 
 // claudeOutputEnv is the longest reply Claude Code asks a model for. One it
 // doesn't know (any but Claude's own names) it asks for 32000 at most
@@ -1113,6 +1129,40 @@ func claudeIn(at place) *Agent {
 		}
 		return nil
 	}
+	// the compaction percent magpie last wrote, kept apart from the
+	// user's own in the same way
+	pctKey := at.key("claude.compact_pct")
+	pctOurs := func() bool {
+		cur := env(claudeCompactPctEnv)
+		return cur != "" && cur == stashShared()[pctKey]
+	}
+	dropPct := func() error {
+		defer forget(pctKey)
+		if pctOurs() {
+			return edit.DelJSON(path, "env."+claudeCompactPctEnv)
+		}
+		return nil
+	}
+	// writePct has Claude Code compact at the percent of its window the
+	// user picked for it (settings.AgentCompactPcts), whatever the
+	// window: magpie's, the user's own autoCompactWindow, or the model's
+	// whole one. None picked, Claude Code compacts where it does itself.
+	writePct := func() error {
+		if env(claudeCompactPctEnv) != "" && !pctOurs() {
+			forget(pctKey)
+			return nil
+		}
+		p := settings.Load().CompactPercent("claude")
+		if p == 0 || p == 100 {
+			return dropPct()
+		}
+		v := strconv.Itoa(p)
+		stash(map[string]string{pctKey: v})
+		if env(claudeCompactPctEnv) == v {
+			return nil
+		}
+		return edit.SetJSON(path, edit.KV{Path: "env." + claudeCompactPctEnv, Value: v})
+	}
 	// budgeted is set by writeWindow, which runs before writeCompact,
 	// while each model has its own window under modelSettings (claudePlan):
 	// the variable would take precedence over them, so it goes
@@ -1265,7 +1315,7 @@ func claudeIn(at place) *Agent {
 		sameAs := func(v string, o Option) bool {
 			return claudeSameModel(v, o.Value) || claudeSameModel(v, spell(o.Value))
 		}
-		via := viaMagpieShared("claude", "")
+		via := viaMagpieShared(at.list("claude"), "")
 		// a tier's row is named as its model's would be, the tier first
 		for _, t := range tierWords {
 			v := env(tierEnv(t))
@@ -1310,7 +1360,7 @@ func claudeIn(at place) *Agent {
 		}
 		mark1M := claude1M()
 		var refs []string
-		for _, o := range viaMagpieShared("claude", "") {
+		for _, o := range viaMagpieShared(at.list("claude"), "") {
 			refs = append(refs, mark1M(o.Value))
 		}
 		return refs
@@ -1809,6 +1859,9 @@ func claudeIn(at place) *Agent {
 		if err := dropCompact(); err != nil {
 			return "", err
 		}
+		if err := dropPct(); err != nil {
+			return "", err
+		}
 		// the window and capabilities stay as Claude Desktop's Code tab
 		// needs them while Desktop is on magpie (#1458)
 		if err := desktopOnly(); err != nil {
@@ -2173,6 +2226,9 @@ func claudeIn(at place) *Agent {
 		}
 		onboard()
 		if err := writeCompact(); err != nil {
+			return err
+		}
+		if err := writePct(); err != nil {
 			return err
 		}
 		if err := writePicker(); err != nil {
@@ -2642,6 +2698,7 @@ func claudeIn(at place) *Agent {
 		ID: "claude", Name: "Claude Code", Icon: "claudecode-color", Aliases: []string{"cc", "claude-code"},
 		UA:  []string{"claude-cli", "claude-code"},
 		Bin: "claude", Dir: filepath.Dir(path), Path: path, signIn: ".credentials.json",
+		synced: claudeSynced, syncedKeys: claudeSyncedKeys,
 		claudeSettings: &ClaudeSettings{path: path, distro: at.wsl},
 		Fields:         fields,
 		ModelAliases:   claudeAliases,
@@ -2751,6 +2808,9 @@ func claudeIn(at place) *Agent {
 				return err
 			}
 			if err := writeCompact(); err != nil {
+				return err
+			}
+			if err := writePct(); err != nil {
 				return err
 			}
 			if err := writePicker(); err != nil {

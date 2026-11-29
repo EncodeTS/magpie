@@ -14,6 +14,8 @@ magpie.plugin("library", (ctx) => {
 
   let lib = null;        // the page, as /api/library gives it
   let taken = 0;         // how many times lib was set, for a read to tell a newer answer came first
+  let wholeAt = 0;       // the last time it was set whole, not a part of it
+  const partAt = {};     // when each key was last set by a part of the page
   let tab = "instructions";
   let shown = "";        // the tab the page last drew, which fades in only when it changes
   let fits = [];         // textareas to fit before the page is painted
@@ -37,6 +39,10 @@ magpie.plugin("library", (ctx) => {
 
   const GLYPH = {
     cmd: "M3 4.5h10v7H3z M5.5 7l1.5 1.2-1.5 1.3 M8.5 9.5h2",
+    // a line of activity: the MCP calls row and view
+    pulse: "M2 8.5h2.6L6.2 4.5l2.6 7 1.8-4.2.9 1.2H14",
+    // a triangle with a mark: a failed call
+    warn: "M8 3 13.5 12.5h-11z M8 6.8v2.6 M8 11.1v.1",
     // two arrows closing on a line: billion-context folding a context
     fold: "M8 2v4 M6 4.2 8 6l2-1.8 M8 14v-4 M6 11.8 8 10l2 1.8 M3 8h10",
     web: "M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11z M2.5 8h11 M8 2.5c1.6 1.7 2.3 3.5 2.3 5.5S9.6 11.8 8 13.5 M8 2.5C6.4 4.2 5.7 6 5.7 8s.7 3.8 2.3 5.5",
@@ -607,7 +613,22 @@ magpie.plugin("library", (ctx) => {
   // written kept as they were last clicked. A server or skill added,
   // removed or renamed changes what the market calls added (#300): one gone
   // from the library loses its mark at once, and the market is asked again.
+  // What a change to the MCP servers alone answers with (library.ReadMCP):
+  // reading the whole page again went through every agent's skill folders,
+  // seconds of each Save on Windows (zysicyj on X).
+  const MCP_PART = ["agents", "servers", "foundServers", "projects", "plugins", "mcpHub"];
   function take(v) {
+    // a part of the page, the rest kept as it is: the instructions' (#1624)
+    // or the MCP servers'
+    if (v.part) {
+      const keys = v.part === "mcp" ? MCP_PART : ["instructions"], from = v.part === "mcp" ? v.mcp : v;
+      const p = { ...lib, problems: v.problems, result: v.result };
+      for (const k of [...keys, "problems"]) {
+        if (k !== "problems") p[k] = from[k];
+        partAt[k] = taken + 1;
+      }
+      v = p;
+    } else if (v !== lib) wholeAt = taken + 1; // lib taken again is no newer than it was
     // What the reader hid stays hidden while it still fails and nothing
     // else does: every change writes every agent again, so a file magpie
     // can't stat fails at each one (#3745). A failure not hidden brings the
@@ -682,8 +703,12 @@ magpie.plugin("library", (ctx) => {
     try {
       const at = taken;
       const v = await api("library");
-      // a change answered meanwhile, with the library as it is after it
-      if (taken !== at) return;
+      // a change answered meanwhile, with the library as it is after it;
+      // one answered with a part of it, newer than this read in that part
+      if (taken !== at) {
+        if (wholeAt > at) return;
+        for (const k of Object.keys(partAt)) if (partAt[k] > at) v[k] = lib[k];
+      }
       const was = lib && seen(lib);
       take(v);
       if (glanced && tab !== "skills") return;
@@ -723,7 +748,7 @@ magpie.plugin("library", (ctx) => {
     let ok = false;
     try {
       const v = await api("library/" + path, body);
-      take(v.part === "instructions" ? { ...lib, instructions: v.instructions, problems: v.problems, result: v.result } : v);
+      take(v);
       status(""); // what it did, said next, or nothing for one that says nothing
       report(v.result, done, null, settled);
       ok = true;
@@ -1362,16 +1387,12 @@ magpie.plugin("library", (ctx) => {
     // summary is in the instructions: whether it gives each memory's why
     // (#7780). Open while it doesn't, or while the user keeps it open.
     if (mem.digest) {
-      const more = el("details", "prefs-more lib-memmore");
-      more.open = memMore || !!mem.digestOmitWhy;
-      more.ontoggle = () => { memMore = more.open; };
-      const list = el("div", "list lib-list");
+      const [more, list] = advFold({ cls: "lib-memmore", open: memMore || !!mem.digestOmitWhy, keep: (o) => { memMore = o; }, inner: "list lib-list" });
       const r = el("div", "row lib-row lib-memwhy");
       const w = el("div", "who");
       w.append(el("div", "name", t("Include reasons in summary")));
       r.append(glyph(GLYPH.rule), w, toggle(!mem.digestOmitWhy, t("Include reasons in summary"), (on) => memChange("memory/digest", { omitWhy: !on }, on ? t("Reasons are shown in the memories' summary") : t("Reasons are left out of the memories' summary"))));
       list.append(r);
-      more.append(el("summary", "", t("Advanced")), list);
       body.append(more);
     }
 
@@ -1413,6 +1434,9 @@ magpie.plugin("library", (ctx) => {
     body.append(bar);
 
     if (memStatus === "active" && !words.length && !memScope && !memPicking && (mem.suggestions || []).length) body.append(memSuggestions());
+    // what is learned waits here unseen by agents, which read and search
+    // only what is kept (af3g453f on X took 378 of these for memories in use)
+    if (memStatus === "candidate" && shown.length) body.append(el("p", "lib-intro lib-memreview", t("Agents don't use these until you keep them.")));
     const list = el("div", "list lib-list lib-mems" + (memPicking ? " picking" : ""));
     if (memOpen === "new") list.append(memDetail(null));
     for (const m of shown) list.append(...memRow(m));
@@ -1583,11 +1607,9 @@ magpie.plugin("library", (ctx) => {
   function memModelPick(d) {
     const modelName = (id) => { const m = d.models.find((x) => x.id === id); return m ? (m.name || m.id) : id; };
     const auto = d.auto ? t("Automatic") + " · " + modelName(d.auto) : t("Automatic");
-    const pick = menuButton(d.model ? modelName(d.model) : auto, "lib-distmodel", () => openProtoMenu(pick, [
-      { v: "", name: t("Automatic"), note: d.auto ? modelName(d.auto) : t("No models"), literalName: true },
-      ...d.models.map((m) => ({ v: m.id, name: m.name || m.id, note: m.providerName || "", literalName: true }))],
-    d.model || "", (v) => distChange("memory/distill", { on: d.on, model: v }), "Model", "", "left", false, d.models.length > 8 ? "Search models" : ""));
-    return pick;
+    return modelButton("lib-menu lib-distmodel", { value: d.model || "", models: d.models, name: d.model ? modelName(d.model) : auto,
+      extras: [{ value: "", label: t("Automatic"), note: d.auto ? modelName(d.auto) : t("No models"), icon: d.models.find((x) => x.id === d.auto)?.icon || "generic" }],
+      onPick: (v) => distChange("memory/distill", { on: d.on, model: v }) });
   }
   // the reasoning level the model reads and tidies at, when its levels
   // are known: Default sends none (RealZeroP27 on X)
@@ -2155,13 +2177,11 @@ magpie.plugin("library", (ctx) => {
     const target = s.targets[0] || "";
     const ours = target.startsWith("magpie/") ? target.slice(7) : "";
     const named = ours ? (models.find((m) => m.id === ours)?.name || ours) : target;
-    const pick = menuButton(named || t("Choose a model"), "lib-bili-model", () => openProtoMenu(pick, [
-      ...models.map((m) => ({ v: "m\n" + m.id, name: m.name || m.id, note: m.providerName || "", literalName: true })),
-      ...s.recipes.map((r) => ({ v: "r\n" + r, name: r, note: "billion-context.json", literalName: true }))],
-    ours ? "m\n" + ours : target ? "r\n" + target : "", (v) => {
-      const [k, id] = v.split("\n");
-      biliChange(k === "m" ? { model: id, summary: true } : { target: id, summary: true });
-    }, "Model", "", "left", false, models.length + s.recipes.length > 8 ? "Search models" : ""));
+    // the file's own recipes are the picker's rows above magpie's models,
+    // told apart by a value no model id starts with
+    const pick = modelButton("lib-menu lib-bili-model", { value: ours || (target && "\x01" + target), models, name: named || t("Choose a model"),
+      extras: [...new Set([...s.recipes, ...(target && !ours ? [target] : [])])].map((r) => ({ value: "\x01" + r, label: r, note: "billion-context.json", icon: "generic" })),
+      onPick: (v) => biliChange(v[0] === "\x01" ? { target: v.slice(1), summary: true } : { model: v, summary: true }) });
     pick.disabled = biliSetBusy;
     const sum = toggle(s.summary, t("Summarize with a fast model"), (v) => biliChange({ summary: v }));
     sum.disabled = biliSetBusy || !target;
@@ -2188,21 +2208,20 @@ magpie.plugin("library", (ctx) => {
     row(t("Nudge every"), num, el("span", "note", t("tokens")));
     body.append(list);
 
-    const more = el("details", "lib-more lib-bili-more");
-    more.append(el("summary", "", t("Advanced")));
+    // one card under Advanced, as the Settings card above: the markers'
+    // row and the philosophy's, its words, note and Save inside the card
+    const [more, adv] = advFold({ cls: "lib-bili-more", open: biliMoreOpen, keep: (o) => { biliMoreOpen = o; }, inner: "list lib-list" });
     // compress.visibilityMarkers: the 📦/❌ lines after a fold, which
     // some models imitate (@JamesYu32 on X)
-    const marks = el("div", "list lib-list lib-bili-marks");
     const mk = toggle(s.markers !== false, t("Show compression markers"), (v) => biliChange({ markers: v }));
     mk.disabled = biliSetBusy;
-    const mr = el("div", "row lib-row");
+    const mr = el("div", "row lib-row lib-bili-marks");
     const mw = el("div", "who");
     mw.append(el("div", "name", t("Show compression markers")));
     mr.append(mw, el("span", "grow"), mk);
-    marks.append(mr);
-    more.append(marks);
-    const ph = el("div", "lib-bili-phil");
-    ph.append(el("div", "name", t("Compression philosophy")));
+    const ph = el("div", "row lib-row lib-bili-phil");
+    const pw = el("div", "who");
+    pw.append(el("div", "name", t("Compression philosophy")));
     const ta = el("textarea", "lib-text small");
     // what's typed outlives a redraw until it is saved
     ta.value = biliPhil ?? (s.philosophy || "");
@@ -2210,16 +2229,12 @@ magpie.plugin("library", (ctx) => {
     ta.placeholder = t("billion-context's own");
     ta.setAttribute("aria-label", t("Compression philosophy"));
     ta.disabled = biliSetBusy;
-    ph.append(ta, el("p", "lib-rtk-note", t("Replaces billion-context's guidance on what a fold keeps. Setting it also tells billion-context you accept the risk of changing its prompts.")));
     const acts = el("div", "lib-acts");
     const save = button(t("Save"), "action", () => ta.value.trim() !== (s.philosophy || "") && biliChange({ philosophy: ta.value }));
     save.disabled = biliSetBusy;
     acts.append(save);
-    ph.append(acts);
-    more.append(ph);
-    // open as it was across redraws
-    more.open = biliMoreOpen;
-    more.ontoggle = () => { biliMoreOpen = more.open; };
+    ph.append(pw, ta, el("p", "lib-rtk-note", t("Replaces billion-context's guidance on what a fold keeps. Setting it also tells billion-context you accept the risk of changing its prompts.")), acts);
+    adv.append(mr, ph);
     body.append(more);
     autosize(ta, 72);
   }
@@ -2391,6 +2406,7 @@ magpie.plugin("library", (ctx) => {
           x.dataset.project = pr.dir;
           row.append(x);
         }
+        if (kind === "mcp") row.append(nativeServerMore(p, x));
         rows.push(row);
       }
     }
@@ -2398,7 +2414,7 @@ magpie.plugin("library", (ctx) => {
     const box = el("section", "lib-nativebox");
     const rh = el("div", "row-head");
     rh.append(el("span", "label", t("Installed in the agents themselves")), el("span", "grow"));
-    box.append(rh, intro(t("Listed as the agents' plugins and packages declare them. The agent loads them: magpie copies and changes nothing, and a session shows what is loaded.")));
+    box.append(rh, intro(t("Listed as the agents' plugins and packages declare them. The agent loads them: magpie changes nothing, and a session shows what is loaded.")));
     if (only) {
       const bar = el("div", "row-head lib-bundleonly lib-nativeonly");
       bar.append(el("span", "label", t("Only what {plugin} brings", { plugin: only.slice(only.indexOf(" ") + 1) })), el("span", "grow"),
@@ -2409,6 +2425,30 @@ magpie.plugin("library", (ctx) => {
     // from a row, is shown whole
     box.append(foldedFound("native-" + kind, rows, !!only));
     return [box];
+  }
+
+  // the row's menu of a server an agent's plugin declares: a copy in the
+  // library, to give to other agents (0xRichardH on X), or why it works
+  // only inside its agent (library.NoCopyWhy)
+  const NO_COPY = {
+    app: (a) => t("It works only inside {agent}'s app: the app starts it with a connection of its own.", { agent: a }),
+    agent: (a) => t("It reads values {agent} fills in when it starts it.", { agent: a }),
+    entry: () => t("Its entry isn't one the library can hold."),
+  };
+  function nativeServerMore(p, x) {
+    const b = button("", "lib-icon lib-nativemore", (e) => {
+      e.stopPropagation();
+      if (b.classList.contains("open")) return closeAgentMenu();
+      const taken = !x.noCopy && (lib.servers || []).some((s) => s.name === x.name);
+      const why = x.noCopy ? (NO_COPY[x.noCopy] || NO_COPY.entry)(p.agentName) : taken ? t("The library has a server called {name}", { name: x.name }) : "";
+      openRowMenu(b, [{ name: t("Copy to the library"), literal: true, icon: GLYPH.doc, off: !!why, why,
+        run: () => change("servers/copy-native", { agent: p.agent, dir: p.dir, name: x.name }, t("{name} is in the library now", { name: x.name })) }]);
+    });
+    b.append(svg(DOTS, 14, 2));
+    b.title = t("More");
+    b.setAttribute("aria-label", t("More"));
+    b.setAttribute("aria-haspopup", "menu");
+    return b;
   }
 
   function renderPi(body) {
@@ -3116,6 +3156,7 @@ magpie.plugin("library", (ctx) => {
     // foot nobody found it), and always, with no server too: a row that
     // comes and goes reads as no such feature (the owner, 11-23)
     body.append(...hubPart());
+    queueMicrotask(loadWeekCalls);
     if (!lib.servers.length) {
       const add = button(t("＋ Add a server"), "action", () => editServer(null));
       body.append(empty(t("No servers in the library yet"), lib.foundServers.length && !agentless() ? t("Add one, or bring in those your agents already have, below.") : t("Paste a server's JSON from its README, or fill it in."), add));
@@ -3248,7 +3289,9 @@ magpie.plugin("library", (ctx) => {
         : on
         ? t("The agents are given magpie's one MCP server — restart them to use it")
         : t("The agents are given each server's own entry again — restart them to use it"))));
-    list.append(row);
+    // how the servers' tools are called (the owner, 11-27), under the
+    // router, which is what sees the calls
+    list.append(row, callsRow());
     const out = [list];
     if (!lib.mcpHub) return out;
     // the one address any other app connects at
@@ -3407,6 +3450,444 @@ magpie.plugin("library", (ctx) => {
     return parts.join(" · ");
   }
   const hubURL = () => mcpAddress(state.settings || {}, lib.hubPath.replace(/\/+$/, ""));
+
+  // ---------- MCP calls (the owner, 11-27) ----------
+  // Each server's calls on its row, a row under the router that opens
+  // how the servers and their tools are doing, and that view: calls,
+  // failures, how long they took, when, and what the last failure said
+  // (/api/usage/mcp, MCPActivityOf). Only a call that passes through
+  // magpie is seen: the router's and magpie's own servers'. A server an
+  // agent runs from its own entry is called with no word to magpie, so its
+  // row says nothing, never a 0 that isn't so.
+  const MCP_PERIODS = [["24h", "24 hours"], ["7d", "7 days"], ["30d", "30 days"]];
+  let mcpPeriod = "7d";
+  try { const p = localStorage.getItem("magpie.mcpCallsPeriod"); if (MCP_PERIODS.some(([k]) => k === p)) mcpPeriod = p; } catch {}
+  const mcpUse = new Map(), mcpAsking = new Map(); // period → { at, data }, and the read under way
+  function mcpCalls(period, fresh) {
+    const had = mcpUse.get(period);
+    if (had && !fresh && Date.now() - had.at < 60000) return Promise.resolve(had.data);
+    if (mcpAsking.has(period)) return mcpAsking.get(period);
+    // an answer without its lists (an older magpie's, a proxy's) is no
+    // read: the rows then say nothing, and the page draws as before
+    const p = api("usage/mcp?period=" + period)
+      .then((data) => {
+        if (!Array.isArray(data?.servers) || !Array.isArray(data?.agents)) throw new Error(t("Couldn't read the MCP calls"));
+        mcpUse.set(period, { at: Date.now(), data });
+        return data;
+      })
+      .finally(() => mcpAsking.delete(period));
+    mcpAsking.set(period, p);
+    return p;
+  }
+  // the rows count the last 7 days: read once a minute at most, and drawn
+  // in place, so a server row never moves for it
+  const weekCalls = () => mcpUse.get("7d")?.data;
+  function loadWeekCalls() {
+    mcpCalls("7d").then(paintCalls, () => {});
+  }
+  function paintCalls() {
+    for (const b of page.querySelectorAll(".lib-calls")) paintCall(b);
+    for (const r of page.querySelectorAll(".lib-mcpcallsrow")) paintCallsRow(r);
+  }
+  // magpie sees a server's calls while the router serves it
+  const callsSeen = (s) => !s.hidden && !!lib.mcpHub && inHub(s);
+
+  const num = (n) => Number(n || 0).toLocaleString(intlLang());
+  const pct = (r) => new Intl.NumberFormat(intlLang(), { style: "percent", maximumFractionDigits: r > 0 && r < 0.1 ? 1 : 0 }).format(r);
+  const callsText = (n) => (n === 1 ? t("1 call") : t("{n} calls", { n: num(n) }));
+  function msText(ms) {
+    if (ms < 1000) return t("{n} ms", { n: num(Math.round(ms)) });
+    const f = (x) => x.toLocaleString(intlLang(), { maximumFractionDigits: 1 });
+    return ms < 60000 ? t("{n} s", { n: f(ms / 1000) }) : t("{n} min", { n: f(ms / 60000) });
+  }
+  const failedRate = (x) => (x.calls ? x.failed / x.calls : 0);
+
+  // a sparkline of bars, a bucket each: its calls, the failed part in red
+  // at its foot; an empty bucket a faint tick, so a quiet day reads as one
+  function spark(series, failed, w = 40, h = 14) {
+    const ns = "http://www.w3.org/2000/svg", s = document.createElementNS(ns, "svg");
+    const n = series.length || 1, step = w / n, bw = Math.max(1, step * (n > 12 ? 0.7 : 0.6));
+    const max = Math.max(1, ...series);
+    s.setAttribute("viewBox", `0 0 ${w} ${h}`);
+    s.setAttribute("width", w);
+    s.setAttribute("height", h);
+    s.setAttribute("class", "lib-spark");
+    s.setAttribute("aria-hidden", "true");
+    const rect = (cls, x, y, ht) => {
+      const r = document.createElementNS(ns, "rect");
+      r.setAttribute("class", cls);
+      for (const [k, v] of [["x", x], ["y", y], ["width", bw], ["height", ht]]) r.setAttribute(k, Math.round(v * 100) / 100);
+      s.append(r);
+    };
+    series.forEach((v, i) => {
+      const x = i * step + (step - bw) / 2;
+      if (!v) return rect("nil", x, h - 1, 1);
+      const bh = Math.max(2, (v / max) * h);
+      rect("ok", x, h - bh, bh);
+      const f = failed?.[i] || 0;
+      if (f) { const fh = Math.max(1.5, (bh * f) / v); rect("bad", x, h - fh, fh); }
+    });
+    return s;
+  }
+
+  // a server's calls on its row: the week's bars and count, a click into
+  // the view, that server open
+  function callsEl(s) {
+    const b = el("button", "lib-calls");
+    b.type = "button";
+    b.dataset.server = s.name;
+    b.onclick = (e) => { e.stopPropagation(); openMCPCalls(s.name); };
+    paintCall(b);
+    return b;
+  }
+  function paintCall(b) {
+    const s = lib.servers.find((x) => x.name === b.dataset.server), week = weekCalls();
+    const a = week?.servers.find((x) => x.name === b.dataset.server), n = a?.calls || 0;
+    b.hidden = !week || !s || (!n && !callsSeen(s));
+    if (b.hidden) return void b.replaceChildren();
+    b.classList.toggle("none", !n);
+    b.replaceChildren(...(n ? [spark(a.series, a.failed_series)] : []), el("span", "lib-callsn", compact(n)));
+    const said = [n === 1 ? t("1 call in the last 7 days") : t("{n} calls in the last 7 days", { n: num(n) })];
+    if (a?.failed) said.push(t("{n} failed", { n: num(a.failed) }));
+    if (n) said.push(t("median {time}", { time: msText(a.p50) }));
+    b.title = said.join(" · ");
+    b.setAttribute("aria-label", b.title);
+  }
+
+  // the way in, under the router: the week in a line and its bars
+  function callsRow() {
+    const row = el("div", "row lib-row click lib-mcpcallsrow");
+    row.onclick = () => openMCPCalls();
+    row.tabIndex = 0;
+    row.setAttribute("role", "button");
+    row.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openMCPCalls(); } };
+    paintCallsRow(row);
+    return row;
+  }
+  function paintCallsRow(row) {
+    const week = weekCalls(), n = week?.calls || 0;
+    const who = el("div", "who");
+    who.append(el("div", "name", t("MCP calls")));
+    const line = !week ? "" : !n ? t("No calls in the last 7 days")
+      : [n === 1 ? t("1 call in the last 7 days") : t("{n} calls in the last 7 days", { n: num(n) }),
+        week.failed ? t("{rate} failed", { rate: pct(failedRate(week)) }) : t("none failed"),
+        t("median {time}", { time: msText(week.p50) })].join(" · ");
+    const sub = el("div", "sub lib-callssub", line || " ");
+    sub.title = line;
+    who.append(sub);
+    row.replaceChildren(glyph(GLYPH.pulse), who, ...(n ? [spark(week.series, week.failed_series, 56, 18)] : []), svg(CHEV_R, 12, 1.6));
+  }
+
+  // The view: the period's calls in four figures, its calls bucket by
+  // bucket, then each server, opening to its tools, the last failures and
+  // who called. A period picked is kept; while another is read, what is
+  // shown stays, dimmed, rather than the sheet jumping.
+  function openMCPCalls(focus) {
+    const ed = el("div", "editor lib-editor lib-mcpcalls roomy");
+    const head = el("div", "ehead");
+    head.append(hubMark(), el("b", "", t("MCP calls")));
+    ed.append(head);
+    const pane = el("div", "lib-mcppane");
+    const open = new Set(focus ? [focus] : []), openFails = new Set();
+    let shown = null, drawnPeriod = "", allFailures = false, scrolled = !focus;
+    const load = () => {
+      const want = mcpPeriod, had = mcpUse.get(want)?.data;
+      if (had) draw(had);
+      pane.classList.toggle("busy", !had && !!shown);
+      mcpCalls(want, true).then((d) => {
+        if (!ed.isConnected || want !== mcpPeriod) return;
+        pane.classList.remove("busy");
+        draw(d);
+      }, (e) => {
+        if (!ed.isConnected || want !== mcpPeriod) return;
+        pane.classList.remove("busy");
+        if (shown) status(e.message, "err");
+        else pane.replaceChildren(el("p", "lib-mcpnone", e.message));
+      });
+    };
+    ed.append(segs(MCP_PERIODS.map(([k, name]) => [k, t(name)]), mcpPeriod, (k) => {
+      mcpPeriod = k;
+      try { localStorage.setItem("magpie.mcpCallsPeriod", k); } catch {}
+      load();
+    }), pane);
+    const bar = el("div", "bar");
+    // each call, in Usage › Requests: the filter lent for the period shown
+    const reqs = button(t("See each call in Requests"), "lib-mcpreqs", async () => {
+      const p = mcpPeriod;
+      if (await closeLibModal(true)) window.openUsageMCP?.(p);
+    });
+    reqs.hidden = typeof window.openUsageMCP !== "function";
+    bar.append(reqs, el("span", "grow"), button(t("Done"), "primary", () => closeLibModal(true)));
+    ed.append(bar);
+
+    const section = (title, n, ...kids) => {
+      const g = el("section", "lib-mcpgrp");
+      const h = el("div", "lib-mcpsec");
+      h.append(el("span", "", title));
+      if (n != null) h.append(el("span", "lib-mcpn", num(n)));
+      g.append(h, ...kids);
+      return g;
+    };
+    const longer = { "24h": "No calls in the last 24 hours", "7d": "No calls in the last 7 days", "30d": "No calls in the last 30 days" };
+
+    const draw = (d) => {
+      const fresh = drawnPeriod !== d.period;
+      shown = d;
+      drawnPeriod = d.period;
+      const out = [];
+      if (!d.calls && !d.prev_calls) {
+        const none = el("div", "lib-mcpnone");
+        none.append(glyph(GLYPH.pulse, "lib-glyph lib-mcpnoneic"), el("b", "", t(longer[d.period] || longer["7d"])),
+          el("p", "", lib.mcpHub ? t("Each call an agent or an app makes through the MCP router shows here.") : t("magpie sees the calls made through the MCP router: turn it on for every server's calls to show here.")));
+        out.push(none);
+      } else {
+        out.push(summary(d, fresh));
+        if (d.servers.length) out.push(section(t("Servers"), d.servers.length, servers(d)));
+        if (d.failures.length) out.push(section(t("Recent failures"), null, failures(d)));
+        if (d.agents.length) out.push(section(t("By agent"), null, agents(d)));
+      }
+      const direct = lib.mcpHub && !agentless() ? directNames() : "";
+      if (direct) out.push(el("p", "lib-aside lib-mcpnote", t("{servers} is run by each agent itself, so its calls don't pass through magpie and aren't counted here.", { servers: direct })));
+      pane.replaceChildren(...out);
+      // the server the reader clicked, in sight once
+      if (!scrolled) {
+        scrolled = true;
+        const row = [...pane.querySelectorAll(".lib-mcpsrv")].find((r) => r.dataset.server === focus);
+        const body = ed.querySelector(".ebody");
+        // only as far as it takes to show the server and its tools, so the
+        // figures over them stay in sight where the window has room
+        const tools = row?.nextElementSibling;
+        if (row && body) requestAnimationFrame(() => {
+          const box = body.getBoundingClientRect(), top = row.getBoundingClientRect().top, end = (tools || row).getBoundingClientRect().bottom;
+          const by = Math.min(end - box.bottom + 16, top - box.top - 12);
+          if (by > 0) body.scrollTop += by;
+        });
+      }
+    };
+
+    // the period in one card: four figures over the calls a bucket each.
+    // Calls says how it compares with the period as long before it; the
+    // readout over the bars says the range, or the bucket under the
+    // pointer; the failed part of a bar is red at its foot
+    const fmt = (o) => new Intl.DateTimeFormat(intlLang(), o);
+    const dayF = { month: "short", day: "numeric" }, hourF = { hour: "numeric", minute: "2-digit" };
+    const endOf = (d, i) => new Date(i + 1 < d.starts.length ? d.starts[i + 1] : d.until);
+    const bucketName = (d, i) => {
+      const a = new Date(d.starts[i]);
+      return d.bucket === "hour" ? fmt({ ...dayF, ...hourF }).formatRange(a, endOf(d, i)) : fmt({ weekday: "short", ...dayF }).format(a);
+    };
+    const axisName = (d, i) => fmt(d.bucket === "hour" ? hourF : dayF).format(new Date(d.starts[i]));
+    const rangeName = (d) => d.bucket === "hour"
+      ? fmt({ ...dayF, ...hourF }).formatRange(new Date(d.starts[0]), new Date(d.until))
+      : fmt(dayF).formatRange(new Date(d.starts[0]), new Date(d.starts[d.starts.length - 1]));
+    const summary = (d, fresh) => {
+      const card = el("div", "lib-mcpsum");
+      const figs = el("div", "lib-mcpfigs");
+      const fig = (label, value, foot, tip, cls = "") => {
+        const x = el("div", "lib-mcpfig " + cls);
+        x.append(el("div", "lib-mcpfl", label), el("div", "lib-mcpfv", value));
+        if (foot) x.append(foot);
+        if (tip) x.title = tip;
+        return x;
+      };
+      let delta = null;
+      if (d.prev_calls) {
+        const r = (d.calls - d.prev_calls) / d.prev_calls;
+        delta = el("div", "lib-mcpff lib-mcpdelta", Math.abs(r) < 0.005 ? t("as before") : (r > 0 ? "↑ " : "↓ ") + pct(Math.abs(r)));
+      }
+      const rate = failedRate(d);
+      figs.append(
+        fig(t("Calls"), num(d.calls), delta, d.prev_calls ? t("{calls} the period before", { calls: callsText(d.prev_calls) }) : ""),
+        fig(t("Failed"), d.calls ? pct(rate) : "—", d.failed ? el("div", "lib-mcpff", callsText(d.failed)) : null, "", d.failed ? "bad" : ""),
+        fig(t("Median"), d.calls ? msText(d.p50) : "—", null, t("Half the calls took no longer than this")),
+        fig("p95", d.calls ? msText(d.p95) : "—", null, t("95% of the calls took no longer than this")));
+
+      const chart = el("div", "lib-mcpchart");
+      const read = el("div", "lib-mcpread"), when = el("span", "lib-mcpwhen"), what = el("span", "lib-mcpwhat");
+      read.append(when, what);
+      const say = (i) => {
+        const calls = i == null ? d.calls : d.series[i], failed = i == null ? d.failed : d.failed_series[i];
+        when.textContent = i == null ? rangeName(d) : bucketName(d, i);
+        what.replaceChildren(el("span", "", callsText(calls)), ...(failed ? [el("span", "bad", t("{n} failed", { n: num(failed) }))] : []));
+      };
+      say(null);
+      const plot = el("div", "lib-mcpplot");
+      plot.dataset.n = d.series.length;
+      const max = Math.max(1, ...d.series);
+      const top = el("div", "lib-mcpmax");
+      top.append(el("span", "", num(max)));
+      const half = el("div", "lib-mcpmid");
+      plot.append(top, half);
+      const bars = [];
+      d.series.forEach((v, i) => {
+        const col = el("div", "lib-mcpcol");
+        const b = el("div", "lib-mcpbar" + (v ? "" : " nil"));
+        if (v) {
+          b.style.height = Math.max(2, (v / max) * 100) + "%";
+          const f = d.failed_series[i] || 0;
+          if (f) { const fb = el("div", "lib-mcpfail"); fb.style.height = Math.max(8, (f / v) * 100) + "%"; b.append(fb); }
+        }
+        col.append(b);
+        col.setAttribute("aria-label", bucketName(d, i) + ": " + callsText(v));
+        col.onpointerenter = () => say(i);
+        plot.append(col);
+        bars.push(b);
+      });
+      plot.onpointerleave = () => say(null);
+      plot.setAttribute("role", "img");
+      plot.setAttribute("aria-label", rangeName(d) + ": " + callsText(d.calls));
+      const axis = el("div", "lib-mcpaxis");
+      const n = d.starts.length;
+      for (const i of [0, Math.floor((n - 1) / 2), n - 1]) axis.append(el("span", "", axisName(d, i)));
+      chart.append(read, plot, axis);
+      // a new period's bars rise from the line: a change of what is shown
+      if (fresh && !calm()) {
+        bars.forEach((b, i) => b.animate([{ transform: "scaleY(.3)", opacity: 0 }, { transform: "none", opacity: 1 }],
+          { duration: 240, delay: Math.min(i, 12) * 12, easing: "cubic-bezier(.23, 1, .32, 1)", fill: "backwards" }));
+      }
+      card.append(figs, chart);
+      return card;
+    };
+
+    // each server: its week in bars, calls, failed, median; a click opens
+    // its tools, each with its last failure in full
+    const servers = (d) => {
+      const list = el("div", "list lib-list lib-mcplist");
+      const hd = el("div", "lib-mcpcols");
+      hd.append(el("span", "lib-mcpc-name"), el("span", "lib-mcpc-spark"), el("span", "lib-mcpc", t("Calls")), el("span", "lib-mcpc", t("Failed")), el("span", "lib-mcpc lib-mcpc-ms", t("Median")), el("span", "lib-mcpc lib-mcpc-ms", "p95"), el("span", "lib-mcpc-chev"));
+      const out = el("div", "lib-mcpservers");
+      out.append(hd, list);
+      const cells = (x) => [
+        el("span", "lib-mcpc", num(x.calls)),
+        el("span", "lib-mcpc" + (x.failed ? " bad" : " quiet"), x.failed ? pct(failedRate(x)) : "—"),
+        el("span", "lib-mcpc lib-mcpc-ms", msText(x.p50)),
+        el("span", "lib-mcpc lib-mcpc-ms quiet", msText(x.p95)),
+      ];
+      for (const sv of d.servers) {
+        const known = lib.servers.find((s) => s.name === sv.name);
+        const row = el("button", "row lib-row lib-mcpsrv");
+        row.type = "button";
+        row.dataset.server = sv.name;
+        const who = el("div", "who");
+        who.append(el("div", "name mono", sv.name));
+        const sub = el("div", "sub", (sv.tools.length === 1 ? t("1 tool") : t("{n} tools", { n: sv.tools.length })) + " · " + ago(sv.last));
+        sub.title = stamp(sv.last);
+        who.append(sub);
+        const chev = el("span", "lib-mcpc-chev");
+        chev.append(svg(CHEV_R, 11, 1.6));
+        row.append(mark(known?.icon, known?.transport === "stdio" || !known ? GLYPH.cmd : GLYPH.web), who, spark(sv.series, sv.failed_series, 48, 16), ...cells(sv), chev);
+        const tools = el("div", "lib-mcptools");
+        for (const tl of sv.tools) {
+          const tr = el("div", "row lib-row lib-mcptool");
+          const tw = el("div", "who");
+          tw.append(el("div", "name mono", tl.name));
+          const tsub = el("div", "sub", ago(tl.last));
+          tsub.title = stamp(tl.last);
+          tw.append(tsub);
+          if (tl.last_error) {
+            const er = el("div", "lib-mcperr mono", tl.last_error);
+            er.title = stamp(tl.last_error_at) + "\n" + tl.last_error;
+            tw.append(er);
+          }
+          tr.append(tw, el("span", "lib-mcpc-spark"), ...cells(tl), el("span", "lib-mcpc-chev"));
+          tools.append(tr);
+        }
+        const shut = !open.has(sv.name);
+        tools.hidden = shut;
+        row.setAttribute("aria-expanded", String(!shut));
+        row.onclick = () => {
+          const opening = !open.has(sv.name);
+          if (opening) open.add(sv.name); else open.delete(sv.name);
+          row.setAttribute("aria-expanded", String(opening));
+          if (opening) { tools.hidden = false; sheet(tools, true); }
+          else sheet(tools, false, () => { if (!open.has(sv.name)) { tools.hidden = true; for (const a of tools.getAnimations()) a.cancel(); } });
+        };
+        list.append(row, tools);
+      }
+      return out;
+    };
+
+    // what failed: a line a tool and message, the one failed last first,
+    // with how many times; opened, the message in full and the last calls
+    // that met it, each when, by whom and how long it took
+    const failKey = (f) => f.server + "\n" + f.tool + "\n" + f.error;
+    const failures = (d) => {
+      const box = el("div", "lib-mcpfails");
+      const list = el("div", "list lib-list lib-mcplist");
+      const some = allFailures ? d.failures : d.failures.slice(0, 5);
+      for (const f of some) {
+        const key = failKey(f);
+        const row = el("button", "row lib-row lib-mcpfailrow");
+        row.type = "button";
+        const who = el("div", "who");
+        const nm = el("div", "name mono");
+        nm.append(el("span", "lib-mcpsrvname", f.server + " › "), f.tool);
+        who.append(nm, el("div", "lib-mcperr mono", f.error));
+        const side = el("div", "lib-mcpwhenat");
+        if (f.count > 1) side.append(el("span", "lib-mcpx", "×" + num(f.count)));
+        side.append(el("span", "lib-mcpago", ago(f.t)));
+        side.title = stamp(f.t);
+        const chev = el("span", "lib-mcpc-chev");
+        chev.append(svg(CHEV_R, 11, 1.6));
+        row.append(glyph(GLYPH.warn, "lib-glyph lib-mcpbadic"), who, side, chev);
+        const more = el("div", "lib-mcpfaildet");
+        const full = el("pre", "lib-mcperrfull mono", f.error);
+        const calls = el("div", "lib-mcpfailcalls");
+        for (const c of f.calls) {
+          const line = el("div", "lib-mcpfailcall");
+          const at = el("span", "", ago(c.t));
+          at.title = stamp(c.t);
+          line.append(at, el("span", "quiet", agentName(c.agent)), el("span", "quiet lib-mcpms", msText(c.ms)));
+          calls.append(line);
+        }
+        if (f.count > f.calls.length) calls.append(el("div", "lib-mcpfailcall quiet", t("{n} earlier", { n: num(f.count - f.calls.length) })));
+        more.append(full, calls);
+        const shut = !openFails.has(key);
+        more.hidden = shut;
+        row.setAttribute("aria-expanded", String(!shut));
+        row.onclick = () => {
+          const opening = !openFails.has(key);
+          if (opening) openFails.add(key); else openFails.delete(key);
+          row.setAttribute("aria-expanded", String(opening));
+          if (opening) { more.hidden = false; sheet(more, true); }
+          else sheet(more, false, () => { if (!openFails.has(key)) { more.hidden = true; for (const a of more.getAnimations()) a.cancel(); } });
+        };
+        list.append(row, more);
+      }
+      box.append(list);
+      if (d.failures.length > 5) {
+        const more = button(allFailures ? t("Show fewer") : t("Show all {n}", { n: d.failures.length }), "lib-mcpmore", () => { allFailures = !allFailures; draw(shown); });
+        box.append(more);
+      }
+      return box;
+    };
+    const agentName = (id) => (id ? lib.agents?.find((a) => a.id === id)?.name || id : t("Another app"));
+
+    // who made the calls: each agent's share, as a bar under its count
+    const agents = (d) => {
+      const list = el("div", "list lib-list lib-mcplist");
+      const max = Math.max(1, ...d.agents.map((a) => a.calls));
+      for (const a of d.agents) {
+        const ag = a.agent ? lib.agents?.find((x) => x.id === a.agent) : null;
+        const row = el("div", "row lib-row lib-mcpagent");
+        const who = el("div", "who");
+        who.append(el("div", "name", agentName(a.agent)));
+        const meter = el("div", "lib-mcpmeter");
+        const fill = el("i");
+        fill.style.width = (a.calls / max) * 100 + "%";
+        meter.append(fill);
+        who.append(meter);
+        row.append(ag ? agentIcon(ag.icon) : glyph(a.agent ? GLYPH.person : GLYPH.web), who,
+          el("span", "lib-mcpc", num(a.calls)), el("span", "lib-mcpc" + (a.failed ? " bad" : " quiet"), a.failed ? t("{n} failed", { n: num(a.failed) }) : "—"));
+        list.append(row);
+      }
+      return list;
+    };
+
+    modal = { save: () => closeLibModal(true) };
+    openLib(ed);
+    load();
+  }
 
   // Connect to the hub (#2679): two tabs. Agents: every agent magpie looks
   // after, in three groups, each a switch of its own. Not connected
@@ -3698,8 +4179,9 @@ magpie.plugin("library", (ctx) => {
     who.append(nm, healthEl(s.name));
     const sub = el("div", "sub mono", serverLine(s));
     sub.title = serverLine(s);
-    who.append(noteSub(s.note, sub, serverLine(s)), toolsEl(s.name));
-    row.append(mark(s.icon, s.transport === "stdio" ? GLYPH.cmd : GLYPH.web), who, ...removeAct(() => confirmRemoveServer(s)),
+    who.append(noteSub(s.note, sub, serverLine(s)), ...(s.bridge ? [twinsEl(s.name)] : []), toolsEl(s.name));
+    // its calls this week, where magpie sees them; a click shows them
+    row.append(mark(s.icon, s.transport === "stdio" ? GLYPH.cmd : GLYPH.web), who, ...(picking ? [] : [callsEl(s)]), ...removeAct(() => confirmRemoveServer(s)),
       // no agent to give it to: other apps reach it through the router
       ...(agentless() && !all.length ? [] : [agentChips(withGone(all, s.agents), s.agents, chipsChange("servers/agents", s.name, "servers", (x) => serverRow(x, all)), { problems: s.problems, blocked: sseBlocked(s), all: true })]),
       ...serverSwitch(s));
@@ -3709,6 +4191,31 @@ magpie.plugin("library", (ctx) => {
     row.onclick = () => editServer(s);
     row.title = t("Edit {name}", { name: s.name });
     return row;
+  }
+
+  // A Remote magpie's router lists its servers' tools as <server>__<tool>,
+  // and the hub's servers synced here keep their names: the router gives
+  // an agent the Library's own and leaves the remote's copy out (twinTool
+  // in bridge_mcp.go; starballl on X: every hub tool twice). The router's
+  // row names those it leaves out, once its tools are known.
+  const routerPrefix = (n) => n.replace(/[^A-Za-z0-9_-]+/g, "-") + "__";
+  function twinsOf(name) {
+    const s = lib.servers.find((x) => x.name === name), tools = toolList(name);
+    if (!s?.bridge || !lib.mcpHub || s.hub === "direct" || s.hidden || !tools.length) return [];
+    return lib.servers.filter((o) => !o.bridge && !o.hidden && (o.agents || []).some((a) => (s.agents || []).includes(a)) &&
+      tools.some((tl) => tl.name.startsWith(routerPrefix(o.name)))).map((o) => o.name);
+  }
+  function twinsEl(name) {
+    const box = el("div", "sub lib-twins");
+    box.dataset.server = name;
+    paintTwins(box);
+    return box;
+  }
+  function paintTwins(box) {
+    const name = box.dataset.server, twins = twinsOf(name);
+    box.hidden = !twins.length;
+    box.textContent = twins.length ? t("Agents get {servers} from this Library, not again through {name}", { servers: twins.join(", "), name }) : "";
+    box.title = twins.length ? t("{name} lists the same servers, run on the other magpie. Its copies are left out, and given only while this Library's own can't list its tools", { name }) : "";
   }
 
   // Whether a server goes through the MCP router, on its row: a click
@@ -4083,6 +4590,12 @@ magpie.plugin("library", (ctx) => {
       case "refused": return [t("connection refused"), more(t("Nothing is listening at that address"))];
       case "unreachable": return [t("can't reach"), more(t("Can't reach the server"))];
       case "protocol": return [t("bad reply"), more(t("It answered, but not as an MCP server does"))];
+      // a renewal the server rate-limited (429): still signed in, and
+      // renewed once the server's wait is over (#7451)
+      case "ratelimited": return [t("renewal rate-limited"), more(t("The server is limiting how often magpie renews its sign-in. It stays signed in, and magpie renews it once the wait is over"))];
+      // a renewal whose token endpoint answered 5xx or couldn't be reached
+      // (#7915): still signed in, backed off and retried
+      case "renewal-unavailable": return [t("renewal failed, retrying"), more(t("The sign-in is kept. Renewal will be tried again after a wait"))];
       // a ${NAME} magpie's own environment hasn't; an agent started from a
       // shell that has it still gets it
       case "novar": return [t("{names} not set", { names: h.detail }), t("magpie can't check it: {names} isn't set where magpie runs. An agent started where it is set still gets it", { names: h.detail })];
@@ -4098,6 +4611,7 @@ magpie.plugin("library", (ctx) => {
     // the hub's count of tools follows each check
     const stats = page.querySelector(".lib-hubstats");
     if (stats) stats.textContent = stats.title = hubStats();
+    page.querySelectorAll(".lib-twins").forEach(paintTwins);
     const boxes = typeof x === "string" ? page.querySelectorAll(`.lib-health[data-server="${CSS.escape(x)}"]`) : [x];
     for (const b of boxes) {
       const e = health.get(b.dataset.server);
@@ -4139,7 +4653,7 @@ magpie.plugin("library", (ctx) => {
       // agent's own launch sets says nothing of the server, so it isn't
       // painted as broken (#2308, ASD-max: Codex's host-only codex_app,
       // whose pipe Codex itself hands it)
-      b.className = "lib-health " + (e.h.state === "ok" || e.h.agentSignIn?.length ? "ok" : e.h.state === "auth" ? "auth" : e.h.why === "novar" || e.h.why === "wsldown" ? "unknown" : "err");
+      b.className = "lib-health " + (e.h.state === "ok" || e.h.agentSignIn?.length ? "ok" : e.h.state === "auth" || e.h.why === "ratelimited" || e.h.why === "renewal-unavailable" ? "auth" : e.h.why === "novar" || e.h.why === "wsldown" ? "unknown" : "err");
       b.replaceChildren(el("span", "", text));
       if (toolList(b.dataset.server).length) {
         const open = toolsOpen.has(b.dataset.server);
@@ -4733,7 +5247,18 @@ magpie.plugin("library", (ctx) => {
       drawKeep = drawHub;
       ed.append(...field(t("Through the MCP router"), hubBox, t("Off gives each agent its own entry for it, as with the router off: for a server that reads its project from the folder it starts in, or keeps a session's state")), ...keepRow);
     }
-    ed.append(err);
+    // how long a call of one of its tools may take (steinxia on X): the
+    // router waits that long, and the agents are given a timeout past it
+    const [more, inner] = advFold({ cls: "advanced lib-servermore", editor: true, open: !!d.callTimeout });
+    const callWait = field2(d.callTimeout || "", lib.mcpHub ? "50" : "", (v) => {
+      callWait.value = v.replace(/\D/g, "").slice(0, 5);
+      d.callTimeout = Number(callWait.value) || 0;
+    });
+    callWait.inputMode = "numeric";
+    callWait.classList.add("lib-calltimeout");
+    callWait.setAttribute("aria-label", t("Tool call timeout"));
+    inner.append(...field(t("Tool call timeout"), callWait));
+    ed.append(more, err);
 
     function drawAgents() {
       agentsBox.replaceChildren(agentChips(all, d.agents, (next) => { d.agents = next; drawAgents(); }, { names: true, blocked: sseBlocked(d), all: true }));
@@ -4859,7 +5384,7 @@ magpie.plugin("library", (ctx) => {
     // send saves the form; s is then the server as saved, for a save after
     // a sign-in's to be of it
     const send = async () => {
-      const body = { old: s ? s.name : "", server: { name: d.name, transport: d.transport, agents: d.agents, startupTimeout: d.startupTimeout || 0, idleTimeout: d.idleTimeout || 0, keepAlive: !!d.keepAlive, local: !!d.local, hub: d.hub || "", note: d.note || "" } };
+      const body = { old: s ? s.name : "", server: { name: d.name, transport: d.transport, agents: d.agents, startupTimeout: d.startupTimeout || 0, callTimeout: d.callTimeout || 0, idleTimeout: d.idleTimeout || 0, keepAlive: !!d.keepAlive, local: !!d.local, hub: d.hub || "", note: d.note || "" } };
       if (d.transport === "stdio") Object.assign(body.server, { command: d.command, args: d.args, env: d.env, shared: d.local ? null : d.shared || null });
       else Object.assign(body.server, { url: d.url, headers: d.headers, oauth: d.transport === "http" && d.oauth?.clientId ? d.oauth : null });
       take(await api("library/servers/save", body));
@@ -5579,25 +6104,15 @@ magpie.plugin("library", (ctx) => {
     return b;
   }
 
-  // the model a subagent runs on, from the app menu: the agent's pick ("")
-  // or one of the models and routing groups Codex lists, the one agent
-  // whose subagent file takes a model
+  // the model a subagent runs on, in the model picker: the agent's pick
+  // ("") or one of the models and routing groups Codex lists, the one
+  // agent whose subagent file takes a model; one set before that Codex no
+  // longer lists stays, as the picker's current value
   function modelPick(d, changed) {
-    const b = el("button", "sess-pick lib-menu lib-subagentmodel");
-    b.type = "button";
-    b.setAttribute("aria-haspopup", "menu");
-    b.setAttribute("aria-expanded", "false");
-    const draw = () => b.replaceChildren(el("span", "", d.model ? subagentModelName(d.model) : t("Picked by the agent")), svg(CHEV, 11, 1.6));
-    b.onclick = (e) => {
-      e.stopPropagation();
-      const models = lib.subagentModels || [];
-      const opts = [{ v: "", name: t("Picked by the agent"), literalName: true, note: "", always: true },
-        ...models.map((m) => ({ v: m.id, name: m.name, literalName: true, note: m.group ? t("routing group") : m.note || "" }))];
-      // a model set before that Codex no longer lists stays pickable
-      if (d.model && !models.some((m) => m.id === d.model)) opts.push({ v: d.model, name: d.model, literalName: true, note: "" });
-      openProtoMenu(b, opts, d.model, (v) => { d.model = v; draw(); changed(); }, "Model", "", "left", false, opts.length > 8 ? "Find a model…" : "");
-    };
-    draw();
+    const b = modelButton("lib-menu lib-subagentmodel", { value: d.model || "", models: lib.subagentModels || [],
+      name: d.model ? subagentModelName(d.model) : t("Picked by the agent"),
+      extras: [{ value: "", label: t("Picked by the agent"), icon: "generic" }],
+      onPick: (v) => { d.model = v; b.replaceWith(modelPick(d, changed)); changed(); } });
     return b;
   }
 
@@ -5688,14 +6203,10 @@ magpie.plugin("library", (ctx) => {
     // a file of the user's own, in a git repository say: rarely, so under
     // Advanced, open while it is
     if (!s?.bundle) {
-      const more = el("details", "more advanced lib-subagentmore");
-      more.open = !!d.file;
-      more.append(el("summary", "", t("Advanced")));
-      const inner = el("div", "inner");
+      const [more, inner] = advFold({ cls: "advanced lib-subagentmore", editor: true, open: !!d.file });
       own = field2(d.file, ownExample(), (v) => { d.file = v; });
       own.classList.add("mono", "lib-subagentownfile");
       inner.append(...field(t("Keep in a file of your own"), own, t("A Markdown file anywhere, in a git repository say. One there already is what the subagent says.")));
-      more.append(inner);
       ed.append(more);
     }
     ed.append(err);
@@ -6072,17 +6583,13 @@ magpie.plugin("library", (ctx) => {
     }
     if (files.childElementCount) ed.append(...field(t("Files"), files));
     // kept to some files: rarely, so under Advanced, open while it is
-    const more = el("details", "more advanced lib-rulemore");
-    more.open = !!d.paths;
-    more.append(el("summary", "", t("Advanced")));
-    const inner = el("div", "inner");
+    const [more, inner] = advFold({ cls: "advanced lib-rulemore", editor: true, open: !!d.paths });
     const paths = box("lib-rulepaths mono", d.paths, "src/api/**/*.ts", 2, 25000);
     const pathsHint = el("div", "hint lib-rulehint-paths");
     paths.oninput = () => { d.paths = paths.value; drawHint(); };
     const [ml, mw] = field(t("Only for files"), paths, t("One glob a line. Empty: read in every conversation"));
     mw.append(pathsHint);
     inner.append(ml, mw);
-    more.append(inner);
     ed.append(more, err);
     function drawHint() {
       const no = rulePaths(d.paths).length ? noRulePaths(all, d.agents) : [];
@@ -7471,6 +7978,12 @@ magpie.plugin("library", (ctx) => {
     box.append(above, below);
     let items = [], tops = [0], from = 0, to = 0;
     let live = new Map(); // key → its row, for the items from…to
+    // placed: drawn where the view is since the items were set. A list set
+    // before its page was in the window (render) has only its first rows,
+    // and its first look at the view is a placing, not a scroll that
+    // outran the filling: taken for one, it drew every row at once, all
+    // 150 skills before the tab's first frame (gandli on X)
+    let placed = false;
     const w = { el: box, shown: false };
     // the first item whose bottom is below y
     const at = (y) => {
@@ -7532,6 +8045,7 @@ magpie.plugin("library", (ctx) => {
       tops = [0];
       for (const it of items) tops.push(tops[tops.length - 1] + it.h);
       // placed, what's near the view; until then the first rows, enough for one
+      placed = false;
       if (box.isConnected && !page.hidden) w.sync(page.getBoundingClientRect(), true);
       else show(0, Math.min(items.length, 12), true);
       if (!w.full()) queueFill(w);
@@ -7548,7 +8062,7 @@ magpie.plugin("library", (ctx) => {
       // the rows in view and half a view about it
       const a = top - view / 2 > total ? items.length : at(Math.max(0, top - view / 2));
       const b = bottom + view / 2 < 0 ? 0 : Math.min(items.length, at(bottom + view / 2) + 1);
-      if (fresh) { show(a, Math.max(a, b), true); return; }
+      if (fresh || !placed) { placed = true; show(a, Math.max(a, b), true); return; }
       // a scroll past what's filled in: the rest, now
       if (from === to || (a < b && (a < from || b > to))) show(0, items.length, from === to);
     };
@@ -8369,6 +8883,20 @@ magpie.plugin("library", (ctx) => {
     if (mine) {
       const p = el("p", "lib-aside lib-hub-why", t("{agents} has skills of its own that aren't in the library, so the router doesn't list them: bring them in below.", { agents: mine }));
       p.dataset.why = "found";
+      out.push(p);
+    }
+    // the router's description, in the agent's prompt, has room for so
+    // many names; the rest are only in the list it opens (niuniu_8964 on X)
+    const unnamed = new Map();
+    for (const a of skillAgents()) {
+      if (!a.gone && a.skillRouter === "on" && a.routerUnnamed > 0) unnamed.set(a.routerUnnamed, [...(unnamed.get(a.routerUnnamed) || []), a.name]);
+    }
+    for (const [n, who] of unnamed) {
+      const agents = who.join(", ");
+      const p = el("p", "lib-aside lib-hub-why", n === 1
+        ? t("{agents} sees 1 of the router's skills only once it opens the router: its description has no room to name it.", { agents })
+        : t("{agents} sees {n} of the router's skills only once it opens the router: its description has no room to name them.", { n, agents }));
+      p.dataset.why = "unnamed";
       out.push(p);
     }
     return out;
@@ -10695,6 +11223,15 @@ magpie.plugin("library", (ctx) => {
       }
       const x = market.mcp.items?.find((m) => m.name === name || m.id === name);
       if (x && !x.have && !page.hidden) serverSheet(x);
+    },
+    // the MCP calls view, from Usage's tool calls (the owner, 11-29): over
+    // the MCP servers tab, on the period Usage shows where it has one
+    mcpCalls: async (period) => {
+      askedTab = "mcp";
+      if (tab !== "mcp") openTab("mcp");
+      await loading;
+      if (MCP_PERIODS.some(([k]) => k === period)) mcpPeriod = period;
+      if (!page.hidden && lib) openMCPCalls();
     },
     // drawn again as it is: the agents hidden are known only from the state,
     // which can come after the page was drawn (it counted them, and Turn all

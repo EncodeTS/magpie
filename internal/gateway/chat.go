@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"log"
 	"maps"
 	"mime"
 	"net"
@@ -144,14 +145,31 @@ func readChat(body []byte, facts bool) (*Request, error) {
 		decodeJSON(c.Stop, &r.Stop)
 	}
 	var sys []string
+	replied := false
 	for _, m := range c.Messages {
 		switch m.Role {
 		case "system", "developer":
-			sys = append(sys, stringOrText(m.Content))
+			// a rule's system condition reads every one (systemTexts)
 			r.systemRaw = append(r.systemRaw, m.Content)
+			if replied {
+				// One after a reply or a tool's result (ZCode's reminder
+				// on each turn and tool round) stays where it came, for
+				// the builders to say in that turn (responseInstructions),
+				// as a Responses (#502) or Anthropic client's is. Joined
+				// into the system prompt, each rewrote the top-level
+				// system a Messages upstream caches before the
+				// conversation, and every turn was a full cache write
+				// with no read (#7204).
+				if t := stringOrText(m.Content); t != "" {
+					r.Messages = append(r.Messages, Message{Role: m.Role, Parts: []Part{{Kind: Text, Text: t}}})
+				}
+				continue
+			}
+			sys = append(sys, stringOrText(m.Content))
 		case "user":
 			r.Messages = append(r.Messages, Message{Role: "user", Parts: chatParts(m.Content)})
 		case "assistant":
+			replied = true
 			if facts {
 				r.Messages = append(r.Messages, Message{Role: "assistant"})
 				continue
@@ -174,6 +192,7 @@ func readChat(body []byte, facts bool) (*Request, error) {
 			}
 			r.Messages = append(r.Messages, msg)
 		case "tool":
+			replied = true
 			if facts {
 				r.Messages = append(r.Messages, Message{Role: "user", Parts: []Part{{Kind: ToolResult, CallID: m.ToolCallID}}})
 				continue
@@ -482,7 +501,7 @@ func buildChat(r *Request, model, host string, rejectTemp bool) []byte {
 		if len(p.Images) == 0 {
 			return
 		}
-		of := "tool call " + p.CallID
+		of := "tool call " + provider.BoundCallID(p.CallID)
 		if name := names[p.CallID]; name != "" {
 			of = name + " (" + of + ")"
 		} else if p.Name != "" {
@@ -523,7 +542,13 @@ func buildChat(r *Request, model, host string, rejectTemp bool) []byte {
 						id = "call_" + newID()
 					}
 					names[id] = p.Name
-					call := map[string]any{"id": id, "type": "function",
+					// an id longer than the 64 characters an upstream
+					// behind OpenAI's schema takes (another provider's:
+					// Cursor's call-<uuid>-<n>__fc_<uuid>_0 is 87, #6941)
+					// goes as provider.BoundCallID has it, as the result
+					// answering it does below: the same id the same way
+					// every turn, so the pair still matches
+					call := map[string]any{"id": provider.BoundCallID(id), "type": "function",
 						"function": map[string]any{"name": p.Name, "arguments": argsString(p)}}
 					if sig := p.Signature; sig != "" && (gemini || r.signer != "" && signerOf(sig) == r.signer) {
 						// Gemini's, or a relay's that gave it there
@@ -631,7 +656,7 @@ func buildChat(r *Request, model, host string, rejectTemp bool) []byte {
 				if p.IsError && failedAsText[host] {
 					out = "Error: " + out
 				}
-				tool := map[string]any{"role": "tool", "tool_call_id": p.CallID, "content": out}
+				tool := map[string]any{"role": "tool", "tool_call_id": provider.BoundCallID(p.CallID), "content": out}
 				if p.IsError && host == "cursor" {
 					// Cursor's plugin reads it, as the built-in told Cursor
 					// isError; another chat upstream has no such field
@@ -1114,14 +1139,21 @@ func cacheKeyCamel(body []byte) []byte {
 	return bytes.TrimSuffix(out.Bytes(), []byte("\n"))
 }
 
-// thinkingConfigField is Gemini's thinking_config as unfit remembers a
-// provider that refused it.
-const thinkingConfigField = "thinking_config"
+// thinkingConfigRefused is Gemini's thinking_config as unfit remembers a
+// model on a provider that refused it: per model so a local multi-backend
+// router (OmniRoute, #7821) keeps asking its real Gemini routes for thoughts
+// after one backend such as Poe turns google away.
+func thinkingConfigRefused(model string) string { return "thinking_config\x00" + model }
 
 // gemini3Levels are the levels Gemini 3 thinks at, of which a model may
 // take only some (gemini-3.8-flash has no minimal): those it is asked at
 // where its own aren't known.
 var gemini3Levels = []string{"minimal", "low", "medium", "high"}
+
+// gemini4Levels are the levels Gemini 4 and later think at where a model's
+// own aren't known (Google's thinking reference lists MINIMAL, LOW, MEDIUM,
+// HIGH, XHIGH).
+var gemini4Levels = []string{"minimal", "low", "medium", "high", "xhigh"}
 
 // geminiLevelRefused is Gemini turning away a thinking level the model
 // hasn't, which names thinking but isn't thinking_config turned away
@@ -1132,7 +1164,7 @@ var gemini3Levels = []string{"minimal", "low", "medium", "high"}
 // thinking_level minimal alike; and gemini-3.1-pro-preview's
 // "thinking_level MINIMAL is not supported by this model" at its
 // generateContent.
-var geminiLevelRefused = lazyre.New(`(?i)thinking[ _]level\W+(?:(minimal|low|medium|high)\W+is not supported|is unsupported\W+thinking_level_(minimal|low|medium|high))`)
+var geminiLevelRefused = lazyre.New(`(?i)thinking[ _]level\W+(?:(minimal|low|medium|high|xhigh)\W+is not supported|is unsupported\W+thinking_level_(minimal|low|medium|high|xhigh))`)
 
 // geminiRefusedLevel is the thinking level Gemini turned away in body
 // (geminiLevelRefused), or "".
@@ -1145,33 +1177,48 @@ func geminiRefusedLevel(body []byte) string {
 }
 
 // refusesThinkingConfig recognizes an upstream turning a request away for
-// the thinking_config it was sent, by its error naming it.
+// the thinking_config it was sent, by its error naming it — or refusing the
+// unwrapped top-level google field when a local router forwarded extra_body's
+// contents to a backend that doesn't know it (#7821).
 func refusesThinkingConfig(status int, body []byte) bool {
 	if !badRequest(status) {
 		return false
 	}
 	b := bytes.ToLower(body)
-	return bodyHas(b, "extra_body") || bodyHas(b, "thinking") || bodyHas(b, "include_thoughts")
+	if bodyHas(b, "extra_body") || bodyHas(b, "thinking") || bodyHas(b, "include_thoughts") {
+		return true
+	}
+	var fault any
+	if decodeJSON(body, &fault) != nil {
+		fault = string(body)
+	}
+	return unsupportedOptionalField(fault, "google")
 }
 
 // aiStudioThinking is the thinking_config asking Gemini for its thoughts at
 // the effort the client asked, for a client that asked to see them: a level
-// for Gemini 3 and later, a budget for 2.x (the steps Google maps
-// reasoning_effort to).
+// for Gemini 3 and later (xhigh from Gemini 4, matching generateContent's
+// thinkingConfig), a budget for 2.x (the steps Google maps reasoning_effort
+// to).
 func aiStudioThinking(r *Request, model string) map[string]any {
 	if !r.Thinking || r.ThinkOff || r.Effort == "none" {
 		return nil
 	}
 	tc := map[string]any{"include_thoughts": true}
+	m := strings.ToLower(model)
 	level := r.Effort
 	switch level {
 	case "xhigh", "max":
-		level = "high"
+		if geminiGeneration(m) >= 4 {
+			level = "xhigh"
+		} else {
+			level = "high"
+		}
 	case "minimal", "low", "medium", "high":
 	default:
 		return tc // the model's own
 	}
-	if strings.Contains(strings.ToLower(model), "gemini-2") {
+	if strings.Contains(m, "gemini-2") {
 		tc["thinking_budget"] = map[string]int{"minimal": 1024, "low": 1024, "medium": 8192, "high": 24576}[level]
 	} else {
 		tc["thinking_level"] = level
@@ -1300,6 +1347,7 @@ type chatDecoder struct {
 	started   bool
 	tool      int       // index of the open tool call, -1 for none
 	toolID    string    // id of the open tool call, as some relays repeat it on every fragment
+	toolName  string    // and its name
 	toolWhole jsonWhole // where the open call's arguments stand in their JSON
 	toolDone  bool      // they are whole JSON: a call that starts now comes after it
 	held      []*heldCall
@@ -1553,6 +1601,9 @@ func (d *chatDecoder) decode(data string, emit func(Event)) error {
 	}
 	if ch.Error != nil {
 		code, status, said := filterRefused(data)
+		if status == 0 {
+			status = namedEventStatus(data)
+		}
 		emit(Event{Kind: KError, Text: cmp.Or(ch.Error.Message, streamErrorText(data)), Code: code, Status: status, Said: said, Resets: saidResets(data, time.Now())})
 		return nil
 	}
@@ -1663,6 +1714,19 @@ func (d *chatDecoder) toolCall(idx int, tc cToolCall, emit func(Event)) {
 		d.toolArgs(args, emit)
 		return
 	}
+	// the open call's id and name again at another index, while its
+	// arguments are still coming and no call is held: the same call. The
+	// Devin plugin opens an index for each of Devin's frames that names the
+	// tool, under the id Devin gave it; read as a second call it was held
+	// to the reply's end, and the agent's input stopped mid-call. Said in
+	// the log, in words that name nothing of the call, so how often it
+	// comes can be counted
+	if d.tool >= 0 && !d.toolDone && len(d.held) == 0 && tc.ID != "" && tc.ID == d.toolID && tc.Function.Name == d.toolName {
+		log.Printf("chat: a tool call's id and name came again at another index before its arguments were whole; read as the same call")
+		d.tool = idx
+		d.toolArgs(args, emit)
+		return
+	}
 	// a call Gemini signed goes to the client with an id carrying the
 	// signature, which comes back with it
 	sent := signedID(tc.ID, googleSignature(tc.ExtraContent))
@@ -1672,7 +1736,7 @@ func (d *chatDecoder) toolCall(idx int, tc cToolCall, emit func(Event)) {
 		d.held = append(d.held, h)
 		return
 	}
-	d.tool, d.toolID, d.toolWhole, d.toolDone = idx, tc.ID, jsonWhole{}, false
+	d.tool, d.toolID, d.toolName, d.toolWhole, d.toolDone = idx, tc.ID, tc.Function.Name, jsonWhole{}, false
 	emit(Event{Kind: KToolStart, ID: sent, Name: tc.Function.Name})
 	d.toolArgs(args, emit)
 }
@@ -1698,7 +1762,7 @@ func (d *chatDecoder) giveHeld(emit func(Event)) {
 			emit(Event{Kind: KToolArgs, Text: h.args.String()})
 		}
 	}
-	d.held, d.tool, d.toolID, d.toolWhole, d.toolDone = nil, -1, "", jsonWhole{}, false
+	d.held, d.tool, d.toolID, d.toolName, d.toolWhole, d.toolDone = nil, -1, "", "", jsonWhole{}, false
 }
 
 // chatChoiceIndex accepts numeric indexes and numeric strings without

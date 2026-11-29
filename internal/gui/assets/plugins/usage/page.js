@@ -554,11 +554,9 @@ function openRangeMenu(anchor, current, hours, choose, chooseHours) {
   placeMenu(box, anchor);
   anchor.classList.add("open");
   anchor.setAttribute("aria-expanded", "true");
-  const outside = (e) => { if (!box.contains(e.target) && !anchor.contains(e.target)) closeProtoMenu(); };
   const scroll = (e) => { if (scrollCloses(box, e)) closeProtoMenu(); };
-  // Escape closes; arrows walk the days, a week up or down
+  // Escape closes (holdMenu); arrows walk the days, a week up or down
   const keys = (e) => {
-    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeProtoMenu(); anchor.focus({ preventScroll: true }); return; }
     const at = document.activeElement?.dataset?.day;
     const by = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7 }[e.key];
     if (!at || !by || !box.contains(document.activeElement)) return;
@@ -570,11 +568,9 @@ function openRangeMenu(anchor, current, hours, choose, chooseHours) {
     if (d.getMonth() !== shown.getMonth() || d.getFullYear() !== shown.getFullYear()) shown = new Date(d.getFullYear(), d.getMonth(), 1, 12);
     draw(k);
   };
-  document.addEventListener("mousedown", outside, true);
-  document.addEventListener("keydown", keys, true);
-  document.addEventListener("scroll", scroll, true);
-  addEventListener("resize", closeProtoMenu);
-  protoMenu = { box, anchor, outside, keys, scroll, done: null };
+  // the hours and the times typed in bring a phone's keyboard up: holdMenu
+  // keeps the menu open for it
+  holdMenu(box, anchor, keys, scroll);
   (grid.querySelector(".rm-day.end") || grid.querySelector(".rm-day.today") || quick.firstChild).focus({ preventScroll: true });
 }
 
@@ -1869,7 +1865,7 @@ const LED_PAGE = 100;
 let ledMetric = "tokens", ledSplit = "model";
 try {
   const m = localStorage.getItem("magpie.ledMetric");
-  if (["tokens", "cost", "calls", "speed", "traffic"].includes(m)) ledMetric = m;
+  if (["tokens", "cost", "calls", "speed", "ttft", "traffic"].includes(m)) ledMetric = m;
 } catch {}
 // Columns or lines (molvqingtai on Discord), kept per viewer as the metric
 // is; anything but "line", or a read that fails, is columns.
@@ -1918,6 +1914,21 @@ window.openUsageRoute = (route) => {
 window.openUsageOverview = () => {
   if (usageTab === "requests") ledLeave();
   usageTab = "usage";
+  show("usage");
+};
+// the Library's MCP activity sends its reader to the calls themselves:
+// the Requests of MCP tool calls over its period, the filter lent, so it
+// goes once the Requests are left (the owner, 11-27)
+window.openUsageMCP = (p) => {
+  if (ledRoute) ledRouteOff();
+  if (usageTab === "requests") ledLeave();
+  ledReq = null;
+  ledOffset = 0;
+  ledPurpose = "kind:mcp";
+  ledLent.add("purpose");
+  period = p === "24h" ? "last:24h" : p === "30d" ? "30d" : "7d";
+  usageTab = "requests";
+  ledger = null;
   show("usage");
 };
 // the one request a route from Routing listed gives way to the list as it
@@ -2421,10 +2432,11 @@ function ledContentBox(c) {
 // server sums it all (the ledger's "series" and "by"); the tray panel's Usage
 // tab draws the same from the same answer.
 
-// the window's chart can also say how fast the replies came (#860)
-// and how many bytes went up to the vendors and came back (songlairui on
-// X: a lot of calls with base64 images weigh on the network)
-const LED_TREND = [...LED_METRICS, ["speed", "Speed"], ["traffic", "Traffic"]];
+// the window's chart can also say how fast the replies came (#860), how
+// long they took to begin (GoForceX on X), and how many bytes went up to
+// the vendors and came back (songlairui on X: a lot of calls with base64
+// images weigh on the network)
+const LED_TREND = [...LED_METRICS, ["speed", "Speed"], ["ttft", "First token"], ["traffic", "Traffic"]];
 // "modelAt" is a model at the provider it went to, so one model's speed at
 // each provider is ranked side by side (inaction on Discord); "callerKey"
 // the gateway key that made it, "none" for calls with none, offered while
@@ -2645,6 +2657,53 @@ function drawLedSpeed(l) {
   box.append(head, scroll);
 }
 
+// each MCP tool's calls in the period, while the purpose picks the tool
+// calls (tomtanir and lyl50478600 on X): how many, how often, how many
+// failed, the most called first (usage.ToolCalls). Their rows are below.
+function drawLedTools(l) {
+  const box = $("#ledTools");
+  const list = l.tools || [];
+  box.hidden = !list.length;
+  box.replaceChildren();
+  if (box.hidden) return;
+  const head = el("div", "led-bar");
+  head.append(el("b", "led-spd-t", t("Tool calls")), el("span", "grow"));
+  // how each server and tool is doing, in the Library's MCP calls view
+  // (the owner, 11-29), on this period where it has one
+  if (!featuresOff.has("library")) {
+    const more = el("button", "text led-tools-more", t("MCP calls"));
+    more.type = "button";
+    more.append(el("span", "led-tools-chev", "›"));
+    more.onclick = async () => {
+      const p = period === "last:24h" || period === "today" ? "24h" : period === "30d" ? "30d" : "7d";
+      if (await window.show("library") !== false) magpie.call("library", "mcpCalls", p);
+    };
+    head.append(more);
+  }
+  const table = el("table", "led-spd led-tools by-prov");
+  const hr = el("tr");
+  for (const [label, cls] of [["Tool", "nm"], ["Calls", "n"], ["Per day", "n"], ["Failed", "n"]]) hr.append(el("th", cls, t(label)));
+  const thead = el("thead");
+  thead.append(hr);
+  const body = el("tbody");
+  const rate = (n) => n.toLocaleString(intlLang(), { maximumFractionDigits: n < 10 ? 1 : 0 });
+  for (const x of list) {
+    const tr = el("tr");
+    const name = el("td", "nm", x.tool || "—");
+    const server = el("div", "led-spd-prov", x.server || "magpie");
+    name.append(server);
+    name.title = (x.tool || "—") + " · " + server.textContent;
+    const fail = el("td", "n" + (x.failed ? " off" : " faint"), ledNum(x.failed || 0));
+    fail.title = t("{n} of {m} failed", { n: ledNum(x.failed || 0), m: ledNum(x.calls) });
+    tr.append(name, el("td", "n", ledNum(x.calls)), el("td", "n", rate(x.per_day || 0)), fail);
+    body.append(tr);
+  }
+  table.append(thead, body);
+  const scroll = el("div", "led-spd-scroll");
+  scroll.append(table);
+  box.append(head, scroll);
+}
+
 // ---- what the bytes sent upstream were made of (theforeveriris on X:
 // "8.6 GB up from plain-text projects?"). Every request sends the whole
 // conversation again, so a request's bytes are about its context; the
@@ -2751,6 +2810,7 @@ function renderLedgerDash(l) {
   dash.hidden = !l.total && !l.day;
   if (dash.hidden) return;
   drawLedSpeed(l);
+  drawLedTools(l);
   ledUpLast = l;
   drawLedUp(l);
   const total = allTokens(l);
@@ -2937,7 +2997,7 @@ function ledStyle(host) {
 // of the column ended, with its band softly filled under it, so the top
 // line is the total as the column's top was; speeds don't add up, so each
 // model's line is at its own speed, broken where it had none, over the
-// point's own speed dashed. The tooltip, the hover, a day's pick and the
+// point's own speed dashed, and so is a first token's wait. The tooltip, the hover, a day's pick and the
 // ranking's emphasis are drawLedColumns' own, over the same slots.
 // A smooth line through points [x, y], as d3's curveMonotoneX draws it
 // (Fritsch–Carlson): it bends between points but never past one, so a
@@ -2968,7 +3028,7 @@ function ledLines(g, Y, x0, slot, segs) {
   for (const r of segs) r.remove();
   segs.length = 0;
   if (!l) return;
-  const speed = metric === "speed";
+  const speed = ledMean(metric);
   const { top, list } = ledCategories(l.chartBy ? { by: l.chartBy } : l, split, metric, true);
   const X = (i) => x0 + slot * i, dot = slot >= 12 ? 4.5 : 3;
   const at = (i, v) => [X(i), Y(v)];
@@ -3002,8 +3062,8 @@ function ledLines(g, Y, x0, slot, segs) {
   };
   if (speed) {
     series("\0all", "var(--muted)", totals.map((v) => (v > 0 ? v : null)), null, true);
-    const rest = new Map(pts.flatMap((p) => ledOthers(p.by?.[split] || {}, top, list)).map((c) => [c.id, c]));
-    for (const c of [...top, ...rest.values()]) series(c.id, c.color, pts.map((p) => ledSpeed(p.by?.[split]?.[c.id]) || null));
+    const rest = new Map(pts.flatMap((p) => ledOthers(p.by?.[split] || {}, top, list, metric)).map((c) => [c.id, c]));
+    for (const c of [...top, ...rest.values()]) series(c.id, c.color, pts.map((p) => ledPart(metric, p.by?.[split]?.[c.id] || {}) || null));
     return;
   }
   // from the bottom up: each one's part on what is under it, "Other" last
@@ -3588,7 +3648,7 @@ function ledProviderMore(p) {
     e.stopPropagation();
     if (b.classList.contains("open")) return closeProtoMenu();
     if (!p.deleted) {
-      openProtoMenu(b, merged.map((m) => ({ v: m.id, name: t("Separate {name}", { name: m.name }), literalName: true, note: "List its requests on their own again" })), "", async (id) => {
+      provCombo("provPop", b, { items: merged.map((m) => ({ id: m.id, name: t("Separate {name}", { name: m.name }), note: t("List its requests on their own again") })), head: "Merged providers", align: "right", pick: async (id) => {
         const m = merged.find((x) => x.id === id);
         try {
           await api("usage/deleted", { id, into: "" });
@@ -3597,7 +3657,7 @@ function ledProviderMore(p) {
           await reload();
           status(t("{name}'s requests are listed on their own again", { name: m.name }));
         } catch (err) { status(err.message, "err"); }
-      }, "Merged providers", "sess-menu", "right");
+      } });
       return;
     }
     openProtoMenu(b, [
@@ -3609,10 +3669,10 @@ function ledProviderMore(p) {
   const mergeInto = async () => {
     let into;
     try { into = await api("usage/deleted/into"); } catch (err) { return status(err.message, "err"); }
-    const opts = into.map((x) => ({ v: x.id, name: x.name, literalName: true, note: x.name === x.id ? "" : x.id }));
-    if (!opts.length) return status(t("No provider to merge into"), "err");
-    openProtoMenu(b, opts, "", async (id) => {
-      const to = opts.find((o) => o.v === id);
+    const items = into.map((x) => ({ id: x.id, name: x.name, icon: x.icon, note: x.name === x.id ? "" : x.id }));
+    if (!items.length) return status(t("No provider to merge into"), "err");
+    provCombo("provPop", b, { items, head: "Merge into", align: "right", pick: async (id) => {
+      const to = items.find((x) => x.id === id);
       try {
         await send({ into: id });
         ledProvider = id;
@@ -3620,7 +3680,7 @@ function ledProviderMore(p) {
         await reload();
         status(t("{from}'s requests are listed under {to} now", { from: p.name, to: to.name }));
       } catch (err) { status(err.message, "err"); }
-    }, "Merge into", "sess-menu", "right", false, opts.length > 8 ? "Search providers…" : "");
+    } });
   };
   // the filter's own button takes the name, as a key's row does
   const renameDeleted = () => {
@@ -3690,7 +3750,7 @@ function renderLedger() {
   $("#ledPurpose").title = t("Purpose");
   sessPick($("#ledComputer"), "All computers", ledComputer, computers, "Computer", (v) => { ledComputer = v; ledOwn("computer"); ledOffset = 0; loadLedger().catch((e) => status(e.message, "err")); });
   sessPick($("#ledAgent"), "All agents", ledAgent, l.agents.map((a) => ({ v: a.id, name: a.name, note: "", icon: a.icon || "generic" })), "Agent", (v) => { ledAgent = v; ledOwn("agent"); ledOffset = 0; loadLedger().catch((e) => status(e.message, "err")); });
-  sessPick($("#ledProvider"), "All providers", ledProvider, providers.map((p) => ({ v: p.id, name: t(p.name), note: p.deleted ? t("Deleted {date}", { date: new Date(p.deleted).toLocaleDateString(intlLang(), { year: "numeric", month: "short", day: "numeric" }) }) : "" })), "Provider", (v) => { ledProvider = v; ledOwn("provider"); ledOffset = 0; loadLedger().catch((e) => status(e.message, "err")); });
+  provCombo("provPick", $("#ledProvider"), { items: providers.map((p) => ({ id: p.id, name: t(p.name), icon: p.icon, note: p.deleted ? t("Deleted {date}", { date: new Date(p.deleted).toLocaleDateString(intlLang(), { year: "numeric", month: "short", day: "numeric" }) }) : "" })), value: ledProvider, all: "All providers", head: "Provider", pick: (v) => { ledProvider = v; ledOwn("provider"); ledOffset = 0; loadLedger().catch((e) => status(e.message, "err")); } });
   ledProviderMore(providers.find((p) => p.id === ledProvider));
   // a model beside the provider (OHHHHHH05 on X): the models the other filters keep, by tokens;
   // the page's totals, cells and chart are then that model's, gateway and session-log calls alike

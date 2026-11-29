@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -693,9 +694,18 @@ func TestHubPiDeclaresArtifactsPublish(t *testing.T) {
 	art := fakeStdio(t, "ok", nil)
 	art.Name, art.Args, art.Agents = ArtifactsServerName, []string{"mcp", "artifacts"}, []string{"pi"}
 	ok(t)(SaveServer("", *art))
-	want := map[string]any{"magpie-artifacts__publish_artifact": "direct"}
+	want := map[string]any{"magpie-artifacts__publish_artifact": "direct", "magpie-artifacts__artifact_guide": "direct", "magpie-artifacts__artifact_data": "direct"}
 	if x := exposure(); !reflect.DeepEqual(x, want) {
 		t.Fatalf("toolExposure %v, want %v:\n%s", x, want, read(t, file))
+	}
+	// the publish tool alone, as v0.1.4756 wrote it, is magpie's and grows
+	write(t, file, regexp.MustCompile(`"magpie-artifacts__artifact_(guide|data)": ?"direct", ?`).ReplaceAllString(read(t, file), ``))
+	if x := exposure(); reflect.DeepEqual(x, want) {
+		t.Fatalf("the fixture didn't take the guide out:\n%s", read(t, file))
+	}
+	ok(t)(Sync())
+	if x := exposure(); !reflect.DeepEqual(x, want) {
+		t.Fatalf("after a sync of v0.1.4756's toolExposure: %v:\n%s", x, read(t, file))
 	}
 	// an entry written before has it on the next sync
 	write(t, file, strings.Replace(read(t, file), `"toolExposure"`, `"toolExposureGone"`, 1))
@@ -729,6 +739,40 @@ func TestHubPiDeclaresArtifactsPublish(t *testing.T) {
 	ok(t)(SaveServer("", Server{Name: "context7", Transport: "http", URL: "https://mcp.context7.com/mcp", Agents: []string{"pi"}}))
 	if e := piServers(t, file)[HubEntry]; e["exposure"] != "hidden" || e["toolExposure"] != nil || !strings.Contains(e["description"].(string), "context7") {
 		t.Fatalf("the user's exposure: %v", e)
+	}
+}
+
+// Pi declares memory_search whole as well (ownDirect), and an entry
+// magpie wrote with Artifacts' tools alone grows it on the next sync
+// (af3g453f on X: agents shown memory by one line never searched it).
+func TestHubPiDeclaresMemorySearch(t *testing.T) {
+	h := hubSandbox(t)
+	setPiVersion(t, "1.6.0")
+	file := filepath.Join(h, ".pi/agent/mcp.json")
+	write(t, file, `{"mcpServers": {}}`)
+	ok(t)(SetMCPHub(true))
+	art := fakeStdio(t, "ok", nil)
+	art.Name, art.Args, art.Agents = ArtifactsServerName, []string{"mcp", "artifacts"}, []string{"pi"}
+	ok(t)(SaveServer("", *art))
+	mem := fakeStdio(t, "ok", nil)
+	mem.Name, mem.Args, mem.Agents = memoryServerName, []string{"mcp", "memory"}, []string{"pi"}
+	ok(t)(SaveServer("", *mem))
+	exposure := func() any {
+		t.Helper()
+		return piServers(t, file)[HubEntry]["toolExposure"]
+	}
+	want := map[string]any{"magpie-artifacts__publish_artifact": "direct", "magpie-artifacts__artifact_guide": "direct", "magpie-artifacts__artifact_data": "direct", "magpie-memory__memory_search": "direct"}
+	if x := exposure(); !reflect.DeepEqual(x, want) {
+		t.Fatalf("toolExposure %v, want %v:\n%s", x, want, read(t, file))
+	}
+	// Artifacts' three alone, as the release before wrote them, is magpie's
+	write(t, file, regexp.MustCompile(`,?\s*"magpie-memory__memory_search": ?"direct"`).ReplaceAllString(read(t, file), ``))
+	if x := exposure(); reflect.DeepEqual(x, want) {
+		t.Fatalf("the fixture didn't take memory_search out:\n%s", read(t, file))
+	}
+	ok(t)(Sync())
+	if x := exposure(); !reflect.DeepEqual(x, want) {
+		t.Fatalf("after a sync of the older toolExposure: %v:\n%s", x, read(t, file))
 	}
 }
 
@@ -811,6 +855,45 @@ func TestHubTellsMagpieMemoryItsCaller(t *testing.T) {
 	}
 	if got := hubText(t, res); strings.Contains(got, "meta=") {
 		t.Errorf("another server was told the caller: %q", got)
+	}
+}
+
+// Magpie Artifacts is told the address an agent on another computer
+// reached the hub at (gateway.HubCaller.Base), to give it links there
+// rather than at this computer's 127.0.0.1 (#7890); an agent here is
+// told nothing new, and another server is never told it.
+func TestHubTellsMagpieArtifactsWhereAnAgentAwayIs(t *testing.T) {
+	h := hubSandbox(t)
+	write(t, filepath.Join(h, ".claude.json"), `{"mcpServers": {}}`)
+	art := fakeStdio(t, "ok", nil)
+	art.Name, art.Args, art.Agents = ArtifactsServerName, []string{"mcp", "artifacts"}, []string{"claude"}
+	ok(t)(SaveServer("", *art))
+	other := fakeStdio(t, "ok", nil)
+	other.Agents = []string{"claude"}
+	ok(t)(SaveServer("", *other))
+	ok(t)(SetMCPHub(true))
+	hub := theHub{}
+	ctx := context.Background()
+
+	away := gateway.WithHubCaller(ctx, gateway.HubCaller{Base: "http://magpie:3425", Session: "s"})
+	res, err := hub.Call(away, "claude", ArtifactsServerName, "a", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hubText(t, res); !strings.Contains(got, `meta={"magpie/base":"http://magpie:3425"}`) {
+		t.Errorf("artifacts away called as %q", got)
+	}
+	for _, c := range []struct {
+		ctx    context.Context
+		server string
+	}{{away, "fake"}, {gateway.WithHubCaller(ctx, gateway.HubCaller{Session: "s"}), ArtifactsServerName}, {ctx, ArtifactsServerName}} {
+		res, err := hub.Call(c.ctx, "claude", c.server, "a", json.RawMessage(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := hubText(t, res); strings.Contains(got, "meta=") {
+			t.Errorf("%s: called as %q", c.server, got)
+		}
 	}
 }
 

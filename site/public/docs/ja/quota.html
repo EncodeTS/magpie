@@ -192,7 +192,8 @@ magpie quota history --days 7 --json</pre></div>
     <p>ゲートウェイはローカル API でも同じ内容を返します（ポートは設定のゲートウェイアドレス）。別のマシンからは、magpie をローカルネットワークで共有している間だけ、そのキーを API キー（Authorization: Bearer または x-api-key）として届きます。</p>
     <div class="code"><span class="lang">ターミナル</span><button class="copy" data-copy="q-api">コピー</button><pre id="q-api">curl http://127.0.0.1:3425/v1/magpie/quotas
 curl 'http://127.0.0.1:3425/v1/magpie/quotas/history?days=7&provider=codex'</pre></div>
-    <p>magpie 公式のスキル <code>magpie-quota</code> は、エージェントに <code>magpie quota --json</code> を読ませ、<code>magpie quota wait</code> で待たせます。ライブラリ のスキルマーケットの先頭にあります。</p>
+    <p>magpie 公式のスキル <code>magpie-quota</code> は、エージェントに <code>magpie quota --json</code> を読ませ、<code>magpie quota wait</code> で待たせます。ライブラリ のスキルマーケットの先頭にあります。隣の <code>magpie-api</code> スキルは、この API と <code>/v1/models</code>、<code>/v1/magpie/route</code>（ルーティンググループが選んだモデル）の読み方をエージェントに教えます。複数のモデルに作業を振り分けるエージェント向けです。</p>
+    <p>CLIProxyAPI hub の上限を読むツールもこれを読めます。ゲートウェイはその管理 API のアカウント一覧と使用量の読み取りにこのクォータから答え、ゲートウェイキー（読み取り専用で十分）が要り、ほかの管理ルートには答えません。T3 Code の <a href="/docs/ja/t3-code#limits">Add hub</a> はこの方法で設定します。</p>
     <h2 id="alert"><a class="anchor" href="#alert">通知</a></h2>
     <p>サブスクリプションやプランのどれかの枠が指定の割合まで使われたとき（枠ごとに一回）、または残高が指定額以下になったとき（その通貨かクレジットで、それを超えてチャージされるまで一回）、magpie アプリが通知します。どちらも既定はオフで、<code>off</code> で止めます。</p>
     <div class="code"><span class="lang">ターミナル</span><button class="copy" data-copy="q-alert">コピー</button><pre id="q-alert">magpie quota alert 80              # notify at 80% used, once per window
@@ -210,8 +211,9 @@ until codex exec …; do magpie quota wait codex || break; done</pre></div>
     <div class="code"><span class="lang">ターミナル</span><button class="copy" data-copy="q-reset">コピー</button><pre id="q-reset">magpie quota reset                 # spends one held reset; asks first
 magpie quota auto-reset on
 magpie quota auto-reset days 0-7
+magpie quota auto-reset wait 24h
 magpie quota credits off</pre></div>
-    <ul><li><code>magpie quota reset</code> は一回使って、アカウントの現在の枠を再開させます。取り消せないので先に確認します。<code>--yes</code> なら確認しません。</li><li><code>magpie quota auto-reset on</code> は、週の枠を使い切りほかのアカウントも受けられないときに自分で一回使います（週に一回まで、5 時間枠の使い切りでは使いません）。期限切れ間近のものは、枠を使っていれば期限の約 30 分前に使います。既定はオフです。</li><li><code>magpie quota auto-reset days 0-7</code> は、期限まで残り 0〜7 日（今から数えて）のものだけを自動で使います（<code>3-</code> は 3 日以上、<code>default</code> は制限なし）。範囲内で期限の早いものから使い、期限のないものは上限がないときだけ対象です。手動で使うときは制限されません。Codex エディタの詳細設定 › リセットでも設定できます。</li><li><code>magpie quota credits off</code> は、枠を使い切った Codex アカウントにクレジットを使わせません。ルーティングは使い切りとして扱い、リクエストはほかのアカウント、グループ、フォールバックへ回ります。既定のオンなら作業が続きます。</li></ul>
+    <ul><li><code>magpie quota reset</code> は一回使って、アカウントの現在の枠を再開させます。取り消せないので先に確認します。<code>--yes</code> なら確認しません。</li><li><code>magpie quota auto-reset on</code> は、週の枠を使い切りほかのアカウントも受けられないときに自分で一回使います（週に一回まで、5 時間枠の使い切りでは使いません）。期限切れ間近のものは、枠を使っていれば期限の約 30 分前に使います。既定はオフです。</li><li><code>magpie quota auto-reset days 0-7</code> は、期限まで残り 0〜7 日（今から数えて）のものだけを自動で使います（<code>3-</code> は 3 日以上、<code>default</code> は制限なし）。範囲内で期限の早いものから使い、期限のないものは上限がないときだけ対象です。手動で使うときは制限されません。Codex エディタの詳細設定 › リセットでも設定できます。</li><li><code>magpie quota auto-reset wait 24h</code> は、使い切った週の枠が 24 時間以内に戻るなら、その週のためにリセットを自動で使いません（1h〜168h、既定の <code>off</code> は待ちません）。戻る前に期限が切れるリセットは使います。戻るまでリクエストはアカウントのクレジットで進むか断られます。期限切れ間近のものと手動で使うものは対象外です。Codex エディタの詳細設定 › リセット ›「週の枠がまもなく戻るなら待つ」で設定します。</li><li><code>magpie quota credits off</code> は、枠を使い切った Codex アカウントにクレジットを使わせません。ルーティングは使い切りとして扱い、リクエストはほかのアカウント、グループ、フォールバックへ回ります。既定のオンなら作業が続きます。</li></ul>
 
     <p><a href="/docs/ja/usage">エージェントごとのトークン使用量とコスト</a>：エージェント・モデル・アカウント・セッションごとの費用と、中継サービスの実際の価格。</p>
 

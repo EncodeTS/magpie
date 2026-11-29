@@ -50,7 +50,7 @@ var claudeDesktopApp = desktopApp{id: "com.anthropic.claudefordesktop", names: [
 
 // restartApps are the agents whose desktop app the Agents row restarts.
 // macOS: Claude.app, WorkBuddy.app and WorkBuddy AI.app (both run an
-// executable named Electron) and OpenMausBot.app. Windows:
+// executable named Electron), OpenMausBot.app and PI-Desktop.app. Windows:
 // Claude Desktop is claude.exe, from Squirrel's %LOCALAPPDATA%\AnthropicClaude
 // (a claude.exe stub beside app-<version>\claude.exe) or its MSIX
 // (desktopdir's Claude_… and AnthropicPBC.Claude_…), never Claude
@@ -73,6 +73,18 @@ var restartApps = map[string]restartable{
 	// per-user NSIS, OpenMausBot.exe under Programs\openmausbot
 	"openmausbot": {mac: ombApp, winExe: "OpenMausBot.exe", win: func(image string) bool {
 		return winBase(image, "OpenMausBot.exe")
+	}},
+	// PI-Desktop's window lists the providers once at start
+	// (pidesktop.go); its Windows build (NSIS to a folder the user picks,
+	// or a portable exe run from a temporary folder) wasn't to hand, so it
+	// has no Restart there
+	"pi-desktop": {mac: piDesktopApp},
+	// the Antigravity app (2.x) reads agy's sign-in from the keyring at
+	// start, so a switch of agy's account (provider.AgySwitchedAt, #1908)
+	// reaches it once it starts again; on Windows it is electron-builder's
+	// per-user %LOCALAPPDATA%\Programs\antigravity\Antigravity.exe
+	"antigravity": {mac: desktopApps["antigravity"], winExe: "Antigravity.exe", win: func(image string) bool {
+		return winBase(image, "Antigravity.exe") && winHas(image, `\antigravity\`)
 	}},
 }
 
@@ -305,6 +317,17 @@ func (a *Agent) AppBehind() *AppRun {
 	if !ok || a.WSL != "" {
 		return nil
 	}
+	if a.ID == "antigravity" { // what it reads is agy's sign-in, which magpie switched
+		at := agySwitchedAt()
+		if at.IsZero() {
+			return nil
+		}
+		c, ok := findRestartable(r)
+		if !ok || !c.since.Before(at.Add(-time.Second)) {
+			return nil
+		}
+		return &AppRun{Since: c.since}
+	}
 	if !a.Wired() && !a.Disconnected() {
 		return nil
 	}
@@ -328,6 +351,8 @@ func (a *Agent) AppBehind() *AppRun {
 // applied and magpie's profile (or the user's for magpie's gateway), with the models the gateway lists it.
 // WorkBuddy: magpie's models in its models.json (workbuddyPart).
 // OpenMausBot: magpie's engine in its config.json (ombPart).
+// PI-Desktop: magpie's row in pi.sqlite, which magpie writes through
+// its WAL (piDesktopPart).
 // ZCode has none: it reads provider_config.json again while it runs
 // (zcode.go).
 func (a *Agent) appReads() (files []string, reads func() string) {
@@ -376,6 +401,8 @@ func (a *Agent) appReads() (files []string, reads func() string) {
 		return []string{a.Path}, func() string { return workbuddyPart(a.Path) }
 	case "openmausbot":
 		return []string{a.Path}, func() string { return ombPart(a.Path) }
+	case "pi-desktop":
+		return []string{a.Path, a.Path + "-wal"}, func() string { return piDesktopPart(a.Dir) }
 	}
 	return nil, nil
 }
@@ -385,6 +412,10 @@ var desktopSetsHere = func() []desktopPaths {
 	home, _ := os.UserHomeDir()
 	return desktopSets(desktopdir.OS, home, os.Getenv)
 }
+
+// agySwitchedAt is when magpie last switched agy's account; a var so
+// tests set it.
+var agySwitchedAt = provider.AgySwitchedAt
 
 // restarting holds one restart per agent at a time, so a second click
 // waits for the first instead of quitting the app it just opened.

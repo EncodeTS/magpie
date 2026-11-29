@@ -35,6 +35,13 @@ password, escaped and non-UTF-8 credentials, a login saved in the address
 before loading into the fields, masked addresses/status, clearing
 authentication, Tab and Escape, mode switches, and narrow windows in all
 five languages on Chromium and WebKit.
+
+`agy-usage-reason.test.cjs` checks that agy-cli's own reasons for no quota
+reading this time (sign-in due to be renewed, still reading, too slow, no
+agy, too old) are said in the user's words on the account's row, the Usage
+card and the tray card, and beside a kept reading's "As of" line, in all five
+languages on Chromium and WebKit. The API is faked.
+
 ## Installed desktop fonts
 
 `fonts.test.cjs` exercises the interface/code font controls with installed
@@ -971,6 +978,18 @@ window scrolled down, a click on 100% (the window then 1440×900 CSS pixels)
 leaves no `.view-room` and no blank under the page, nor scrolls it beyond
 the browser's own fit (#911). English and Chinese, light and dark;
 ARTIFACT_DIR gets screenshots at 100% and 150%.
+
+`web-text-size.test.cjs` checks the same row in a browser tab (`magpie
+web`, WeltAn_X on X), where the size is the browser's own: shown in all five
+languages with its tooltip, at 100% though the app's is 150%; a pick zooms
+the root (webzoom.js), is kept in localStorage and applied again before
+app.js on a reload, never posts to /api/settings/text-size, and Ctrl/Cmd
++ − 0 are left to the browser. At 150% the language menu opens at its
+anchor and inside a 1200px and a 420px tab, and a point read on the page
+finds what is drawn there; at 125% a 1200px tab loses the sidebar (960 CSS
+pixels, under 1024) and gets it back at 100%; at 150% no view runs off to
+the side at 840px or 420px. English and Chinese for those, light and dark;
+`MAGPIE_ASSETS` selects older assets, ARTIFACT_DIR gets screenshots.
 
 `settings-groups.test.cjs` puts the Settings page's warm-ups and check-in
 under a tab per service (#124): Codex, Claude Code and WorkBuddy tabs where a
@@ -2255,6 +2274,12 @@ line, the 2 days / Cycle control turning every card without moving the page,
 no curve without readings, the theme's chart colours in light and dark, and
 the tray card's thin current-cycle line, in Chinese and English.
 
+`quota-window-segments.test.cjs` checks that a quota window's figure keeps
+every " · " piece (#7396): a plugin's display with four, a text row, a
+metered window whose display has one of its own, one and two pieces as
+before, no readings, and a narrow window wrapping at a · rather than cut
+short. English and Chinese, Chromium and WebKit, the API faked.
+
 `balance-curve.test.cjs` checks a key's balance over time on the Usage page:
 its readings as a line, the least-squares line since the last top-up dashed
 on to zero, "Runs out in 3d at this pace" and the spend a day, a click (or
@@ -2891,6 +2916,21 @@ px below its count in the real app. Against the digits, headless Chromium
 and WebKit read the same row 0.4 to 1.3px apart by language (each picks
 its own font for the digits), so a screenshot bound of 1px held either way.
 
+`icon-text-top.test.cjs` holds the rule beside it (the owner, 11-28): an
+icon beside words of two or more lines, taller than the icon, meets the
+top of the first line's capitals, and beside one line it stays centred. It
+finds the pairs by geometry on eleven pages (Agents, Providers, the Add
+sheet, the three Plugins tabs, Library, Sessions, Usage, Settings and the
+tray panel), in Chromium and WebKit, all five languages, at 1180px and
+420px, with the Installed list the owner showed: a five-line Providers Hub
+among two- and three-line rows. It reads the capitals' top off an H put
+before the first line's words, at 4x, and allows 0.75px, as a row at a
+fractional height has its text and its picture snapped to device pixels
+apart. Its `ALLOW` leaves the Add sheet's partner tiles and the Usage rows
+to partner-tile-top and usage-row-logo-top, which hold a logo to its
+name's own letters. `SHOW=1` prints every pair; `PAGES`, `LANGS`, `WIDTHS` and
+`BROWSER` narrow a run.
+
 ## Requests' In without the cache
 
 `ledger-in-uncached.test.cjs` checks Settings › Usage › Advanced › In
@@ -2901,3 +2941,36 @@ is the vendor's in beside the cache columns and with them left out
 (`.led.tight`), and the header says so; with it off, the whole prompt as
 `ledger-in-whole` has it. Every language, 1100 and 390 wide, Chromium and
 WebKit; the API is faked.
+
+## A page whose frames are slow still scrolls
+
+`view-slow-frames.test.cjs` makes every frame take 400ms, the one right
+after a wheel or a lift too, as WebKitGTK drawing the Library's long MCP
+list on a slow Linux machine did (aublurer on X, Omarchy). The wheel still
+moves the Library's MCP list and the Agents page as far as it asks, the
+scrollbar's drag follows the pointer (lifted at once, as WebKit sends its
+scrolls only after the lift), the wheel goes back up once frames are
+fast again, a scroll by code at rest is still put back, and Page Down whose
+own frame takes 600ms (past the 400ms a key's window lasts) still scrolls
+the page, all of WebKit's animated scroll. Every language,
+Chromium and WebKit; the API is faked. `MAGPIE_SLOW_ASSETS` points it at an
+older assets folder, where the wheel leaves the page at 0.
+
+```sh
+node --test internal/gui/tests/view-slow-frames.test.cjs
+```
+
+## Controls laid out whole
+
+`button-text-center.test.cjs` walks Plugins, Library, Usage (its cards
+both ways and Requests' speed table by provider), Providers and Settings in
+all five languages, Chromium and WebKit, and holds every control's one line
+of words within 0.5px of its box's middle, against the same words centred
+in a box of that height in the same font (`btn-align.cjs`). Its third test
+reads app.css: no rule for a class given beside `text` comes before
+`.text`'s own, which would win over it. `control-overlap.test.cjs` walks
+the same pages (`app-pages.cjs`) at 1180px and 420px and fails when two
+controls a pointer can reach cross, opacity 0 included, or when a control's
+middle is under something else (`control-room.cjs`). `MAGPIE_ASSETS`
+selects older assets for the failing comparison; `BTN_LOG=1` prints every
+measurement. The API is faked.

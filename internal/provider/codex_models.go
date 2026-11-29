@@ -733,12 +733,12 @@ func CodexCatalog(shown []Entry) []catalog.Model {
 
 // CodexNativeHidden is the ChatGPT account's own model slugs the user took
 // out of Codex's list (HiddenModels), or didn't pick for it when it is
-// shown only the models picked (PickedModels): the backend lists them, and
-// the gateway drops them from its /models answer as it does the ones not
-// picked.
+// shown only the models picked (PickedModels), or turned off for every
+// agent (AgentsOff): the backend lists them, and the gateway drops them
+// from its /models answer as it does the ones not picked.
 func CodexNativeHidden() map[string]bool {
 	_, only := PickedModels("codex")
-	if !only && len(HiddenModels("codex")) == 0 {
+	if !only && len(HiddenModels("codex")) == 0 && len(AgentsOff()) == 0 {
 		return nil
 	}
 	off := ModelOff("codex")
@@ -869,6 +869,10 @@ func buildCodexListTag(kind string) string {
 	if n := settings.Load().ForAgent("codex").Compact(); n != settings.WorkingWindow {
 		ms = append(ms, catalog.Model{ID: "~compact", Context: n})
 	}
+	// and the percent of that window Codex compacts at (AgentCompactPcts)
+	if p := settings.Load().CompactPercent("codex"); p > 0 {
+		ms = append(ms, catalog.Model{ID: "~compactpct", Context: p})
+	}
 	// and the model Codex's auto-review runs on (#938)
 	if v := codexcat.AutoReviewModel(); v != "" {
 		ms = append(ms, catalog.Model{ID: "~autoreview:" + v})
@@ -895,7 +899,8 @@ func buildCodexListTag(kind string) string {
 // (Provider.Off): its picks are kept for when it is switched on again and
 // are not a narrowing now. Usage only narrows the visible native list to
 // none, as it does the general catalog; codexModels keeps hidden jobs. Best
-// in family narrows it to the newest of each family the account lists.
+// in family narrows it to the newest of each family the account lists, Free
+// only to the models it lists free.
 func CodexNativePicked() (map[string]bool, bool) {
 	p, ok := find(All(), "codex")
 	if !ok || p.Off {
@@ -912,6 +917,17 @@ func CodexNativePicked() (map[string]bool, bool) {
 		}
 		// with no list known, the account's own is left whole
 		return keep, len(keep) > 0
+	}
+	if len(p.Models) == 0 && p.FreeOnly {
+		// Free only: the models the account lists free, none when it lists
+		// none free, as Exposed has it; with no list known, the account's
+		// own is left whole
+		avail := p.Available()
+		keep := map[string]bool{}
+		for _, m := range p.FreeOf(settings.Shared(), avail) {
+			keep[m.ID] = true
+		}
+		return keep, len(avail) > 0
 	}
 	if len(p.Models) == 0 {
 		return nil, false

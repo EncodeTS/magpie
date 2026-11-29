@@ -20,16 +20,7 @@ func installedWindowsStorePackages() []string {
 }
 
 func installedWindowsStorePackageRoot(pkg string) string {
-	if pkg == "" {
-		return ""
-	}
-	key, err := registry.OpenKey(registry.CURRENT_USER, appxPackagesKey+`\`+pkg, registry.QUERY_VALUE)
-	if err != nil {
-		return ""
-	}
-	defer key.Close()
-	v, _, _ := key.GetStringValue("PackageRootFolder")
-	return v
+	return readRegistry("HKCU", appxPackagesKey+`\`+pkg, "PackageRootFolder")
 }
 
 // registeredWindowsApp reads what an electron-builder installer

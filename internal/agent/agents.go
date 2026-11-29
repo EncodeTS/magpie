@@ -196,11 +196,6 @@ func codexNoAccount() bool {
 var others = []*Agent{
 	{ID: "magpie", Name: "magpie", Icon: "magpie", UA: []string{"magpie"}},
 	{ID: "curl", Name: "curl", Icon: "curl", UA: []string{"curl"}},
-	// PI-Desktop (vastsa/PI-Desktop) runs Pi's own library, which says
-	// "pi (…)"; given a User-Agent of its own in its provider's settings
-	// ("pi-desktop/0.1.0"), it is told apart from Pi by that name, which
-	// Pi's "pi-" would take otherwise (#1966, dgmico)
-	{ID: "pi-desktop", Name: "PI-Desktop", Icon: "pi", UA: []string{"pi-desktop"}},
 	// FlowDown (wiki.qaq.flow) and Bob (com.hezongyidev.Bob) set no
 	// User-Agent of their own: FlowDown's sources have none, and Bob's
 	// requests go out through the system's networking, which names the
@@ -380,6 +375,7 @@ func onMachineAll(home, cfg string) []*Agent {
 		openClaw(home),
 		jcode(home),
 		vibe(home),
+		bub(home),
 		miniMax(home),
 		droid(home),
 		cline(home),
@@ -400,10 +396,12 @@ func onMachineAll(home, cfg string) []*Agent {
 		obsidian(home, cfg),
 		tuanjieCowork(home),
 		newMax(home),
+		piDesktop(home),
 		liveAgent(home),
 		raycast(home),
 		kiroCrew(home),
 		t3code(home),
+		orca(home, cfg),
 		openMausBot(home),
 		avibe(home),
 		kun(home),
@@ -1273,7 +1271,7 @@ func openCodeLike(at place, id, name, icon, bin, dir, auth string, ua []string, 
 			break
 		}
 	}
-	block := func() any { return magpieProviderJSONAt("opencode", id, at.gw()) }
+	block := func() any { return magpieProviderJSONAt("opencode", at.list(id), at.gw()) }
 	// the file as the agent reads it: in OpenCode 2's words for an
 	// OpenCode 2, asked each time, as an update may have come since
 	file := func() ocFile { return openCodeFileAt(at, path, id, block) }
@@ -1394,7 +1392,7 @@ func openCodeRefAt(at place, path, id, v string) (string, error) {
 		return openCodeJoin(own+"/"+ref, variant), nil
 	}
 	v = openCodeJoin(v, variant)
-	block := func() any { return magpieProviderJSONAt("opencode", id, at.gw()) }
+	block := func() any { return magpieProviderJSONAt("opencode", at.list(id), at.gw()) }
 	return v, openCodeFileAt(at, path, id, block).sync(true)
 }
 
@@ -1964,6 +1962,7 @@ func cursor(home string) *Agent {
 		// of the CLI: cli-config.json or the cursor-agent command does
 		// (@G_Z_Y on X saw a Cursor row that wasn't the CLI)
 		dirShared: true,
+		synced:    cursorSynced,
 		Fields: []Field{{
 			Key: "model", Label: "model",
 			Get: jsonGet(path, "model.modelId"),
@@ -2010,7 +2009,10 @@ func copilot(home, cfg string) *Agent {
 		}
 		return out
 	}
-	return &Agent{
+	get := jsonGet(path, "model")
+	joined := func() bool { return len(copilotProvider(provs)) != 0 }
+	drop := func() error { return copilotUnwrite(provs) }
+	return atomic(&Agent{
 		ID: "copilot", Name: "Copilot CLI", Icon: "githubcopilot", Aliases: []string{"gh-copilot"},
 		UA:  []string{"copilot", "github-copilot"},
 		Bin: "copilot", Dir: dir, Path: path,
@@ -2024,6 +2026,7 @@ func copilot(home, cfg string) *Agent {
 		// plugin's getCopilotCliHomePath): the Library's row is GitHub
 		// Copilot's, kept with VS Code or the plugin alone here
 		shared: "GitHub Copilot",
+		synced: copilotSynced,
 		sharedApp: func() bool {
 			return copilotJBInstalled(home) || vscode(home, cfg).Detected() || vscodeInsidersAgent(home, cfg).Detected()
 		},
@@ -2035,8 +2038,15 @@ func copilot(home, cfg string) *Agent {
 		// magpie/<model> is a model of the provider named magpie in providers.json
 		Spelled:  prefixed,
 		ListOnly: true,
+		Joined:   joined,
+		Unwire: func() error {
+			if !joined() || prefixed(get()) {
+				return nil
+			}
+			return drop()
+		},
 		Check: func() string {
-			if v, _ := edit.GetJSON(path, "model"); !prefixed(v) {
+			if !prefixed(get()) {
 				return ""
 			}
 			p := copilotProvider(provs)
@@ -2046,7 +2056,7 @@ func copilot(home, cfg string) *Agent {
 		Sync: func() error { return copilotSync(provs, gateway.URL()+"/v1", agentKey("copilot")) },
 		Fields: []Field{{
 			Key: "model", Label: "model",
-			Get: jsonGet(path, "model"),
+			Get: get,
 			Set: func(v string) error {
 				if ref, ok := strings.CutPrefix(v, magpieID+"/"); ok && isMagpie(ref) {
 					if err := copilotWrite(provs, gateway.URL()+"/v1", agentKey("copilot")); err != nil {
@@ -2054,10 +2064,12 @@ func copilot(home, cfg string) *Agent {
 					}
 				}
 				if v == "" {
-					if err := edit.DelJSON(path, "model"); err != nil {
-						return err
+					if prefixed(get()) {
+						if err := edit.DelJSON(path, "model"); err != nil {
+							return err
+						}
 					}
-					return copilotUnwrite(provs)
+					return drop()
 				}
 				return edit.SetJSON(path, edit.KV{Path: "model", Value: v})
 			},
@@ -2080,7 +2092,7 @@ func copilot(home, cfg string) *Agent {
 				return static("low", "medium", "high", "xhigh")
 			},
 		}},
-	}
+	}, path, provs)
 }
 
 // editorLauncher reports whether bin is a launcher an editor ships beside

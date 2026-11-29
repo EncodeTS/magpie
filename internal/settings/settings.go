@@ -62,6 +62,12 @@ var CodexClients = []string{"", "desktop"}
 // Codex asks) first.
 var CodexServiceTiers = []string{"", CodexTierStandard, "priority", "ultrafast"}
 
+// Contrast's values beside "", which follows the system.
+const (
+	ContrastMore   = "more"
+	ContrastNormal = "normal"
+)
+
 // Settings is what the user chose. "" and "system" both mean "follow the OS".
 type Settings struct {
 	Theme string `json:"theme,omitempty"` // system | light | dark
@@ -77,6 +83,11 @@ type Settings struct {
 	// Plugins page's README, for a small server where its watch for them
 	// is work enough to matter (Yayoi_no_yume on X). Off means shown.
 	NoBird bool `json:"noBird,omitempty"`
+	// Contrast is Increase contrast, as the system's: darker text, edges
+	// that read at 3:1 and plainer selection, for low vision
+	// (usrname1833 on Discord). "" follows the system's
+	// prefers-contrast, ContrastMore turns it on, ContrastNormal off.
+	Contrast string `json:"contrast,omitempty"`
 	// Accent is the colour picked for magpie's buttons, links and
 	// selection, as #rrggbb; "" keeps magpie's own (CHENGJIAHEGOXIS on
 	// X). Each theme draws it as dark or light as its text needs.
@@ -398,10 +409,10 @@ type Settings struct {
 	// ClaudeWarmup is CodexWarmup for the Claude accounts, the request
 	// sent through Claude Code.
 	ClaudeWarmup string `json:"claudeWarmup,omitempty"`
-	// AgyWarmup is CodexWarmup for the agy CLI's (Antigravity's) accounts,
-	// each pool of models (Gemini, Claude & GPT) started on its own: a
-	// pool's window starts at the first request to one of its models.
-	AgyWarmup string `json:"agyWarmup,omitempty"`
+	// There is no AgyWarmup: magpie sends the agy CLI (Antigravity) no
+	// request only to start a window (xuanwo on X), and a saved
+	// "agyWarmup" is left unread and dropped at the next save.
+
 	// CodexWarmAt starts each ChatGPT account's 5-hour window at a time of
 	// day of the user's choosing, local "15:04", with the same tiny
 	// request: an account whose 5-hour window isn't running then gets one,
@@ -458,6 +469,17 @@ type Settings struct {
 	// through ResetDays.
 	CodexResetDaysLeast int `json:"codexResetDaysLeast,omitempty"`
 	CodexResetDaysMost  int `json:"codexResetDaysMost,omitempty"`
+	// CodexResetWait is how many hours before a used-up week renews by
+	// itself no reset is spent for it (Steve055s on X: 重置前24h阻止自动使用
+	// 重置卡): the week comes back soon anyway, and a reset spent then is
+	// mostly wasted. Unless the reset that would be spent runs out by the
+	// renewal too, which costs nothing to spend now. It holds every route
+	// of the week's case (AutoUseCodexReset), never the one about to run
+	// out, nor one used by hand. 0, the default, is never: holding one
+	// back leaves the requests refused, or on the account's credits, until
+	// the week renews, which nobody who turned the week's case on asked
+	// for. From 1 to CodexResetWaitMost; read through ResetWait.
+	CodexResetWait int `json:"codexResetWait,omitempty"`
 	// CodexNoCredits are the ChatGPT accounts (lower-case) that don't
 	// spend their credits: once a usage window is used up, routing holds
 	// the account as used up and goes on to the user's other accounts,
@@ -888,6 +910,16 @@ type Settings struct {
 	BarkServer string `json:"barkServer,omitempty"`
 	BarkKey    string `json:"barkKey,omitempty"`
 	BarkDaily  string `json:"barkDaily,omitempty"`
+	// TelegramToken and TelegramChat are a Telegram bot's token and the
+	// chat it writes to (a numeric id or a public @name), and
+	// DiscordWebhook a Discord channel's webhook address: where every
+	// alert and the daily summary also go, as Bark's do (gandli on X). The
+	// token and the webhook are secrets, kept as BarkKey is: the Settings
+	// page is told only that one is set, and a backup or sync without keys
+	// leaves them out, the chat with its token.
+	TelegramToken  string `json:"telegramToken,omitempty"`
+	TelegramChat   string `json:"telegramChat,omitempty"`
+	DiscordWebhook string `json:"discordWebhook,omitempty"`
 	// PlainNames has the model lists magpie gives agents name each model
 	// by its name alone, without its provider's or "routing group" after it
 	// (#335) — but for two in one list that would read the same, which keep
@@ -1072,6 +1104,14 @@ type Settings struct {
 	// (molianyin4227 on Discord: models differ, so one size for every
 	// agent fits none). An agent with none follows those two (ForAgent).
 	AgentCompacts map[string]AgentCompact `json:"agentCompacts,omitempty"`
+	// AgentCompactPcts is where in its window an agent compacts, as a
+	// percent, by its kind (CompactPctAgents; moooyo on Discord: compact
+	// once 65% of the context is used). The window is the one Long
+	// conversations gives the agent (the working window, a size typed, a
+	// model's own Compact at, or the whole window under Full window), so
+	// 65 under Full window is 65% of the model's whole context. An agent
+	// with none compacts where it does by default. See CompactPercent.
+	AgentCompactPcts map[string]int `json:"agentCompactPcts,omitempty"`
 	// AgentContexts is the context window an agent is told for a model, when
 	// it is not the one every agent is told (ul3140773077392 on X: dsh
 	// compacts earlier than Codex does at the same window, so its window
@@ -1598,6 +1638,17 @@ func (s Settings) ResetDays() (least, most time.Duration) {
 	return day(s.CodexResetDaysLeast), day(s.CodexResetDaysMost)
 }
 
+// CodexResetWaitMost is the most hours CodexResetWait can be set to: a
+// week, the longest a used-up week can still have to run.
+const CodexResetWaitMost = 7 * 24
+
+// ResetWait is how long before a used-up week renews no Codex reset is
+// spent by itself for it (CodexResetWait): 0, none, when it is unset; one
+// written by hand below 0 counts as 0, and past CodexResetWaitMost as it.
+func (s Settings) ResetWait() time.Duration {
+	return time.Duration(min(max(s.CodexResetWait, 0), CodexResetWaitMost)) * time.Hour
+}
+
 // ResetInDays says whether a Codex reset that runs out at until (nil:
 // never) is in ResetDays' range at now, by the wall clock.
 func (s Settings) ResetInDays(until *time.Time, now time.Time) bool {
@@ -1703,7 +1754,7 @@ var (
 	Currencies = []string{"usd", "cny", CurrencyByProvider}
 	// TotalCurrencies are TotalCurrency's values, "" being usd.
 	TotalCurrencies = []string{"usd", "cny"}
-	// Warmups are CodexWarmup's, ClaudeWarmup's and AgyWarmup's values,
+	// Warmups are CodexWarmup's and ClaudeWarmup's values,
 	// off as "".
 	Warmups = []string{"", "week", "all"}
 	// TrayEvery are TrayUsageEvery's values, in minutes.
@@ -1869,6 +1920,34 @@ type AgentCompact struct {
 // model tables (auto_compact_threshold_percent of the model's window).
 // Only these take an AgentCompact.
 var CompactAgents = []string{"codex", "claude", "grok"}
+
+// CompactPctAgents are the agents that take a percent of their window to
+// compact at (AgentCompactPcts), each by a knob of its own read from its
+// source: Claude Code's CLAUDE_AUTOCOMPACT_PCT_OVERRIDE (a percent of its
+// auto-compact window, never past the window less 13K), Codex's
+// auto_compact_token_limit (tokens, so the percent of the window it is
+// given), Grok Build's auto_compact_threshold_percent and Qwen Code's
+// context.autoCompactThreshold (a fraction of the window).
+var CompactPctAgents = []string{"codex", "claude", "grok", "qwen"}
+
+// CompactPercent is the percent of its window the agent of that kind
+// compacts at (AgentCompactPcts), 0 for its own default.
+func (s Settings) CompactPercent(kind string) int {
+	if p := s.AgentCompactPcts[kind]; p > 0 && p <= 100 {
+		return p
+	}
+	return 0
+}
+
+// AtPercent is n tokens at p percent, rounded down so the agent never
+// compacts later than p, and n as it is for p of 0 (the agent's default)
+// or 100.
+func AtPercent(n, p int) int {
+	if p <= 0 || p >= 100 || n <= 0 {
+		return n
+	}
+	return max(1, n*p/100)
+}
 
 // ForAgent is s as the agent of that kind reads Long conversations: its
 // own AgentCompact in CompactAt and FullContext, when it has one.
@@ -2792,9 +2871,6 @@ func saveOwn(s Settings, recording, reads bool) error {
 	if !slices.Contains(Warmups, s.ClaudeWarmup) {
 		return fmt.Errorf("claude warm-up must be off, week or all, not %q", s.ClaudeWarmup)
 	}
-	if !slices.Contains(Warmups, s.AgyWarmup) {
-		return fmt.Errorf("agy warm-up must be off, week or all, not %q", s.AgyWarmup)
-	}
 	for _, at := range slices.Concat(s.CodexWarmAts, s.ClaudeWarmAts) {
 		if _, _, ok := Clock(at); !ok {
 			return fmt.Errorf("a warm-up's time of day must look like 06:00, not %q", at)
@@ -2861,6 +2937,12 @@ func saveOwn(s Settings, recording, reads bool) error {
 		return fmt.Errorf("a turn is said done after 1 to 86400 seconds, or 0 for off, not %d", s.TurnDoneAlert)
 	}
 	if err := CheckBark(s.BarkServer, s.BarkKey, s.BarkDaily); err != nil {
+		return err
+	}
+	if err := CheckTelegram(s.TelegramToken, s.TelegramChat); err != nil {
+		return err
+	}
+	if err := CheckDiscord(s.DiscordWebhook); err != nil {
 		return err
 	}
 	if math.IsNaN(s.BalanceAlert) || math.IsInf(s.BalanceAlert, 0) || s.BalanceAlert < 0 {
@@ -3146,9 +3228,6 @@ func (s Settings) normal() Settings {
 	if s.ClaudeWarmup == "off" {
 		s.ClaudeWarmup = ""
 	}
-	if s.AgyWarmup == "off" {
-		s.AgyWarmup = ""
-	}
 	if s.TrayUsageEvery == 0 {
 		s.TrayUsageEvery = 3
 	}
@@ -3186,6 +3265,8 @@ func (s Settings) normal() Settings {
 		s.CheckinAt = fmt.Sprintf("%02d:%02d", h, m)
 	}
 	s.BarkServer, s.BarkKey, s.BarkDaily = normalBark(s.BarkServer, s.BarkKey, s.BarkDaily)
+	s.TelegramToken, s.TelegramChat = strings.TrimSpace(s.TelegramToken), strings.TrimSpace(s.TelegramChat)
+	s.DiscordWebhook = strings.TrimSpace(s.DiscordWebhook)
 	// a reply's model name: memberModel, as a magpie before replyModel
 	// kept it, when replyModel isn't set, and kept beside it for that
 	// magpie

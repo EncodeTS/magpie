@@ -106,7 +106,11 @@ func dshAt(at place) *Agent {
 	if dir == "" {
 		dir = at.join(".dsh")
 	}
-	if at.spell != nil {
+	if at.gen {
+		// files made for another computer (gen.go): its models are the
+		// generation's, and nothing of it is kept past it
+		dshApps.Store(filepath.Clean(dir), at.list("dsh"))
+	} else if at.spell != nil {
 		// read by the distro's dsh, whose version its probe found
 		dshDistros.Store(filepath.Clean(dir), at.version)
 	}
@@ -136,7 +140,7 @@ func dshAt(at place) *Agent {
 		}
 		return ""
 	}
-	a := dshOn(at, dir, "dsh", fresh, lead)
+	a := dshOn(at, dir, at.list("dsh"), fresh, lead)
 	a.ID, a.Name, a.Icon, a.Aliases = "dsh", "DeepSeek Harness", "deepseek-color", []string{"deepseek-harness"}
 	a.UA = []string{"deepseek-harness"}
 	a.Bin = "dsh"
@@ -298,7 +302,7 @@ func dshOn(at place, dir, list string, fresh, lead func() string) *Agent {
 			},
 		}},
 	}
-	if list == "dsh" {
+	if genBase(list) == "dsh" {
 		a.Fields = append(a.Fields, dshCompactField(func() bool { return !at.cold && joined() }, list))
 	}
 	a.through = func(prefix string) error { return dshThrough(at, dir, prefix, fresh) }
@@ -365,7 +369,7 @@ func dshListFor(path string) string {
 
 // DshAppHome is whether dir is the home of an app that runs a dsh of its
 // own there (DS Bot's): that home is the app's, not dsh's (#5624).
-func DshAppHome(dir string) bool { return dshListFor(dir) != "dsh" }
+func DshAppHome(dir string) bool { return genBase(dshListFor(dir)) != "dsh" }
 
 // dshProfiles are the profiles' patch lists (dsh 0.1.5 on), web's first.
 func dshProfiles(dir string) []string {
@@ -1940,6 +1944,12 @@ func dshPutProviders(providers *yaml.Node, on bool, models []catalog.Model, gw s
 	for _, m := range models {
 		byRoute[dshRouteOf(m)] = append(byRoute[dshRouteOf(m)], m)
 	}
+	type routeOf struct {
+		key string
+		cfg dshPiRoute
+		cur *yaml.Node
+	}
+	var routes []routeOf
 	for _, k := range dshKinds {
 		ms := byRoute[k.key]
 		if len(ms) == 0 && (k.key != dshRoute || len(models) > 0) {
@@ -1952,10 +1962,16 @@ func dshPutProviders(providers *yaml.Node, on bool, models []catalog.Model, gw s
 		if v := yamlKey(yamlKey(providers, k.key), "api"); v != nil && v.Kind == yaml.ScalarNode {
 			api = v.Value
 		}
+		routes = append(routes, routeOf{k.key, dshKindConfig(k, ms, api, gw), yamlKey(providers, k.key)})
+	}
+	cfgs, curs := make([]*dshPiRoute, len(routes)), make([]*yaml.Node, len(routes))
+	for i := range routes {
+		cfgs[i], curs[i] = &routes[i].cfg, routes[i].cur
+	}
+	dshOutputsKept(cfgs, curs)
+	for _, r := range routes {
 		var route yaml.Node
-		cfg := dshKindConfig(k, ms, api, gw)
-		cur := yamlKey(providers, k.key)
-		dshOutputsKept(&cfg, cur)
+		cfg, cur := r.cfg, r.cur
 		if err := route.Encode(cfg); err != nil {
 			return err
 		}
@@ -1970,7 +1986,7 @@ func dshPutProviders(providers *yaml.Node, on bool, models []catalog.Model, gw s
 				yamlSetKey(cur, route.Content[j].Value, route.Content[j+1])
 			}
 		} else {
-			yamlSetKey(providers, k.key, &route)
+			yamlSetKey(providers, r.key, &route)
 		}
 	}
 	return nil
@@ -2020,21 +2036,32 @@ func dshKeepCompat(cur, route *yaml.Node) {
 }
 
 // dshOutputsKept keeps a maxTokens the user typed into one of magpie's
-// models on route cur, in dsh's Models page or by hand, in r, the route as
-// magpie writes it (outputsKept). One record serves every file dsh keeps
-// the route in: what magpie wanted for a model is the same in each.
-func dshOutputsKept(r *dshPiRoute, cur *yaml.Node) {
+// models on routes curs, in dsh's Models page or by hand, in rs, the
+// routes as magpie writes them (outputsKept), rs[i] the one curs[i] is in
+// the file now. One record serves every route and every file dsh keeps
+// them in: what magpie wanted for a model is the same in each. Every
+// route goes in one call: a call a route wrote the record with only its
+// own models, so each sync wrote stash.json once a route, each dropping
+// what the routes before had recorded (and every cache built on the files
+// read with it), and a maxTokens typed into a model of any route but the
+// last had no record to stay by, and was written over.
+func dshOutputsKept(rs []*dshPiRoute, curs []*yaml.Node) {
 	want := map[string]int{}
-	for _, m := range r.Models {
-		if m.MaxTokens > 0 {
-			want[m.ID] = m.MaxTokens
+	for _, r := range rs {
+		for _, m := range r.Models {
+			if m.MaxTokens > 0 {
+				want[m.ID] = m.MaxTokens
+			}
 		}
 	}
 	if len(want) == 0 {
 		return
 	}
 	have := map[string]int{}
-	if cur != nil && cur.Kind == yaml.MappingNode {
+	for _, cur := range curs {
+		if cur == nil || cur.Kind != yaml.MappingNode {
+			continue
+		}
 		if ms := yamlKey(cur, "models"); ms != nil && ms.Kind == yaml.SequenceNode {
 			for _, m := range ms.Content {
 				id, mt := yamlKey(m, "id"), yamlKey(m, "maxTokens")
@@ -2046,9 +2073,11 @@ func dshOutputsKept(r *dshPiRoute, cur *yaml.Node) {
 		}
 	}
 	kept := outputsKept("dsh:routes", want, have)
-	for i := range r.Models {
-		if n := kept[r.Models[i].ID]; n > 0 {
-			r.Models[i].MaxTokens = n
+	for _, r := range rs {
+		for i := range r.Models {
+			if n := kept[r.Models[i].ID]; n > 0 {
+				r.Models[i].MaxTokens = n
+			}
 		}
 	}
 }
@@ -2460,7 +2489,7 @@ func dshBundledVersion(app desktopApp) string {
 // read fails its whole config, where a Gemini on the Chat route is only
 // translated.
 func dshSpeaksGemini(path string) bool {
-	if path == "" || dshListFor(path) != "dsh" {
+	if path == "" || genBase(dshListFor(path)) != "dsh" {
 		return false
 	}
 	p := filepath.Clean(path)

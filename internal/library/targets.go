@@ -31,14 +31,8 @@ type Target struct {
 	// Field, when it is set, says the instructions are not the file itself
 	// but the string at this key path of the JSON file Instructions names
 	// (WorkBuddy's personalization.customPrompt): instr_field.go.
-	Field string
-	MCP   *mcpFile
-	// MCP2 is a second MCP file for an agent that runs more than one
-	// runtime, each reading its own format: Cindy's Pi reads
-	// pi-agent-home/mcp.json (fmtPiNative) beside its Codex config.toml.
-	// syncMCP2 writes the same servers there, tracked by the applied list
-	// MCP shares.
-	MCP2   *mcpFile
+	Field  string
+	MCP    *mcpFile
 	Skills string // the folder the agent finds skills in
 	// SkillsAlso are agents whose skills this one reads as well, as
 	// OpenCode reads Claude Code's.
@@ -302,7 +296,7 @@ func targetOf(a *agent.Agent) *Target {
 		d := a.Dir
 		t.Instructions = firstThere(d, "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD")
 		t.Override = filepath.Join(d, "AGENTS.override.md")
-		t.MCP = &mcpFile{Path: filepath.Join(d, "mcp.json"), Format: fmtPiNative}
+		t.MCP = &mcpFile{Path: filepath.Join(d, "mcp.json"), Format: fmtPiNative, Call: &omoCallKey}
 		t.Skills = filepath.Join(d, "skills")
 	case "mu":
 		// mu is Pi 1.4.0 (packages/coding-agent, qybaihe/mu b71cd18) on
@@ -433,13 +427,18 @@ func targetOf(a *agent.Agent) *Target {
 		t.Override = filepath.Join(pd, "AGENTS.override.md")
 		if a.Dir != "" {
 			t.MCP = &mcpFile{Path: filepath.Join(a.Dir, "codex-home", "config.toml"), Format: fmtCodex}
-			// Cindy's Pi runs with PI_CODING_AGENT_DIR at pi-agent-home in
-			// the same folder (reconcilePiDurableRuns, the CINDY_PI_API_KEY
-			// env block in Cindy 0.1.94's app.asar); native Pi reads its
-			// servers from mcp.json there (pimcp.go), its own JSON shape, so
-			// the Codex-only write never reached a Cindy Pi session, Cindy's
-			// default runtime (POM_JUMPING on X, v0.1.4777).
-			t.MCP2 = &mcpFile{Path: filepath.Join(a.Dir, "pi-agent-home", "mcp.json"), Format: fmtPiNative}
+			// Cindy's Pi gets no file: each session runs with
+			// PI_CODING_AGENT_DIR at a folder of its own,
+			// pi-agent-home/run-tmp/<random hex>, made and removed by
+			// Cindy, and with --no-extensions unless the user installed a
+			// Pi package (startSession in maker-core's agents/pi/index.ts,
+			// Cindy 0.1.148). Its bundled Pi is 0.84.4, older than 0.99,
+			// the first to read mcp.json itself (pimcp.go). Its MCP servers
+			// come only from Cindy's cindy-bridge extension, given them in
+			// CINDY_PI_MCP_BRIDGE from Cindy's own database
+			// (custom_mcp_servers), which magpie never writes.
+			// pi-agent-home/mcp.json, written from v0.1.4777, was read by
+			// nothing (cindyLeftovers takes magpie's servers out of it).
 		}
 	case "craft-agents":
 		// Craft Agents reads user-wide skills from ~/.agents/skills
@@ -566,7 +565,7 @@ func targetOf(a *agent.Agent) *Target {
 		// names, or its URL's origin) is listed as needing approval until it
 		// is switched on in WorkBuddy, which magpie leaves to the user
 		// (#1266). Its skills are in skills/ there.
-		t.MCP = &mcpFile{Path: filepath.Join(a.Dir, "mcp.json"), Format: fmtClaude}
+		t.MCP = &mcpFile{Path: filepath.Join(a.Dir, "mcp.json"), Format: fmtClaude, NoCallKey: true}
 		t.Skills = filepath.Join(a.Dir, "skills")
 		// Its instructions are the Custom Instructions of its
 		// Personalization settings: personalization.customPrompt in
@@ -585,7 +584,7 @@ func targetOf(a *agent.Agent) *Target {
 		// 2.162.0); mcpServers as Claude Code's, and no approval for a
 		// user's server (isAllowed asks only of a project's). Its skills
 		// are in skills/ in its folder (getHomeSkillsDir) (#1266).
-		t.MCP = &mcpFile{Path: codebuddyMCP(a.Dir), Format: fmtClaude}
+		t.MCP = &mcpFile{Path: codebuddyMCP(a.Dir), Format: fmtClaude, NoCallKey: true}
 		t.Skills = filepath.Join(a.Dir, "skills")
 		// Its user-wide instructions are CODEBUDDY.md in its folder, else
 		// CODEBUDDY.mdc there (MemoryLoader.loadUserMemories, 2.164.0)
@@ -640,13 +639,25 @@ func targetOf(a *agent.Agent) *Target {
 		// config.toml, a shape the library doesn't write.
 		t.Instructions = filepath.Join(a.Dir, "AGENTS.md")
 		t.Skills = filepath.Join(a.Dir, "skills")
+	case "bub":
+		// Bub reads a project's skills from <cwd>/.agents/skills and the
+		// user's from ~/.agents/skills, before its built-in ones
+		// (bub/skills.py, iter_skill_roots). Its MCP servers are
+		// mcp.json's mcpServers in its folder ($BUB_HOME, else ~/.bub),
+		// fastmcp's MCPConfig shape (url and transport, or command, args
+		// and env), read by the bub-mcp plugin (bub-contrib packages/
+		// bub-mcp, MCPSettings.config_path). It has no user-wide
+		// instructions file: AGENTS.md is read in the workspace only
+		// (bub/builtin/hook_impl.py).
+		t.Skills = sharedSkillsDir()
+		t.MCP = &mcpFile{Path: filepath.Join(a.Dir, "mcp.json"), Format: fmtKimi}
 	case "atomcode":
 		// AtomCode reads ~/.atomcode/ATOMCODE.md before every conversation
 		// (its ATOMCODE.md, beside AGENTS.md and CLAUDE.md), its MCP servers
 		// from mcp.json in its folder (`atomcode mcp add --global`, the same
 		// mcpServers as omp's) and its skills from skills/ there
 		t.Instructions = filepath.Join(a.Dir, "ATOMCODE.md")
-		t.MCP = &mcpFile{Path: filepath.Join(a.Dir, "mcp.json"), Format: fmtOmp}
+		t.MCP = &mcpFile{Path: filepath.Join(a.Dir, "mcp.json"), Format: fmtOmp, Call: &atomCallKey}
 		t.Skills = filepath.Join(a.Dir, "skills")
 	case "qwen":
 		// Qwen Code reads QWEN.md (and AGENTS.md) in its global folder,
@@ -655,8 +666,17 @@ func targetOf(a *agent.Agent) *Target {
 		// writes itself (getGlobalQwenDir in packages/core/src/config/
 		// storage.ts, getMemoryFilePaths in memory/memoryDiscovery.ts,
 		// getCurrentMemoryFilename in utils/memory-constants.ts,
-		// QwenLM/qwen-code c5098a27)
+		// QwenLM/qwen-code c5098a27). Its MCP servers are mcpServers in
+		// the same folder's settings.json (fmtQwen), and its skills are
+		// skills/ there in every version (getSkillsBaseDirs in packages/
+		// core/src/skills/skill-manager.ts, 0011d3aa; createUserResourcePaths
+		// in packages/resource/src/resource/paths/resourcePaths.ts,
+		// v1.0.0-preview.2). 0.29 reads ~/.agents/skills too, 1.0 only once
+		// a setting turns it on, so it isn't one of readsShared. Andykpa's
+		// qwen-mcp plugin (magpie-community/plugins#1686) found both missing
 		t.Instructions = filepath.Join(a.Dir, contextFile(a.Path, "QWEN.md"))
+		t.MCP = &mcpFile{Path: a.Path, Format: fmtQwen}
+		t.Skills = filepath.Join(a.Dir, "skills")
 	case "reasonix":
 		// Reasonix reads every one there is of REASONIX.md, AGENTS.md and
 		// CLAUDE.md in its state folder; REASONIX.md is its own
@@ -706,6 +726,23 @@ func targetOf(a *agent.Agent) *Target {
 		t.MCP = &mcpFile{Path: filepath.Join(a.Dir, liveAgentMCP), Format: fmtLiveAgent}
 		t.Skills = filepath.Join(a.Dir, "skills")
 		t.Copy = true
+	case "pi-desktop":
+		// PI-Desktop's host reads its user-wide MCP servers, a file each,
+		// from servers and its skills from skills in $PI_DESKTOP_AGENTS_DIR,
+		// else ~/.agents, and puts ~/.pi/agent/AGENTS.md before a
+		// project's instructions in every session, that file alone
+		// (pidesktop.go). That is Pi's own file, shared with the pi target
+		// (instrOwner writes it once); while it isn't there and Pi reads a
+		// CLAUDE.md of the user's there, an AGENTS.md of magpie's would
+		// take its place in Pi, so PI-Desktop gets none.
+		if d, err := piDesktopAgentsDir(h); err == nil {
+			t.MCP = &mcpFile{Path: filepath.Join(d, "servers"), Format: fmtPIDesktop}
+			t.Skills = filepath.Join(d, "skills")
+		}
+		pd := filepath.Join(h, ".pi", "agent")
+		if own := firstThere(pd, "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"); filepath.Base(own) == "AGENTS.md" || filepath.Clean(agent.PiDir(h)) != pd {
+			t.Instructions = filepath.Join(pd, "AGENTS.md")
+		}
 	case "openclaw":
 		// OpenClaw keeps its MCP servers under mcp.servers in the
 		// openclaw.json magpie sets its model in (agent.openClawPaths),
@@ -886,7 +923,7 @@ func wslTargetOf(a *agent.Agent) *Target {
 		d := j(h, ".omo", "agent")
 		t.Instructions = firstThere(d, "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD")
 		t.Override = filepath.Join(d, "AGENTS.override.md")
-		t.MCP = &mcpFile{Path: filepath.Join(d, "mcp.json"), Format: fmtPiNative}
+		t.MCP = &mcpFile{Path: filepath.Join(d, "mcp.json"), Format: fmtPiNative, Call: &omoCallKey}
 		t.Skills = filepath.Join(d, "skills")
 	case "mu":
 		d := j(h, ".mu", "agent")
@@ -919,7 +956,7 @@ func wslTargetOf(a *agent.Agent) *Target {
 		t.MCP = &mcpFile{Path: filepath.Join(filepath.Dir(a.Path), "cline_mcp_settings.json"), Format: fmtCline}
 		t.Skills = filepath.Join(a.Dir, "skills")
 	case "codebuddy":
-		t.MCP = &mcpFile{Path: codebuddyMCPIn(a.Dir, h), Format: fmtClaude}
+		t.MCP = &mcpFile{Path: codebuddyMCPIn(a.Dir, h), Format: fmtClaude, NoCallKey: true}
 		t.Skills = filepath.Join(a.Dir, "skills")
 		t.Instructions = firstThere(a.Dir, "CODEBUDDY.md", "CODEBUDDY.mdc")
 	case "kimi":

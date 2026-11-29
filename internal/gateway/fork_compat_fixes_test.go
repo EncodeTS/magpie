@@ -13,52 +13,6 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-func TestForkForVendorDropsOtherInputItems(t *testing.T) {
-	p := provider.Provider{ID: "copilot", Name: "Copilot"}
-	in := []byte(`{"model":"gpt-6.1-sol","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},{"type":"other"},{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"enc1"},{"type":"other","extra":1},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}`)
-	got := forVendor(p, in, false)
-	if strings.Contains(string(got), `"other"`) {
-		t.Fatalf("expected type=other items to be stripped: %s", got)
-	}
-	items := gjson.GetBytes(got, "input").Array()
-	if len(items) != 3 {
-		t.Fatalf("expected 3 remaining items, got %d: %s", len(items), got)
-	}
-	if items[0].Get("type").String() != "message" || items[1].Get("type").String() != "reasoning" || items[2].Get("type").String() != "message" {
-		t.Fatalf("unexpected item order: %s", got)
-	}
-
-	// Requests without type=other stay byte-for-byte untouched even if text mentions "other".
-	clean := []byte(`{"model":"gpt-6.1-sol","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"some other word"}]}]}`)
-	if gotClean := forVendor(p, clean, false); string(gotClean) != string(clean) {
-		t.Fatalf("clean request changed:\n got %s\nwant %s", gotClean, clean)
-	}
-}
-
-func TestForkInputKindWordsMatchesCopilotEnumRefusal(t *testing.T) {
-	wantMatch := []string{
-		`Copilot: Invalid value: 'other'. Supported values are: 'additional_tools', 'message', 'reasoning'.`,
-		`{"error":{"message":"Invalid value: 'legacy_item'. Supported values are: 'compaction', 'message', 'reasoning'."}}`,
-		`unsupported input item type`,
-		`unknown item type: foo`,
-	}
-	for _, s := range wantMatch {
-		if !inputKindWords.MatchString(s) {
-			t.Errorf("expected inputKindWords match for %q", s)
-		}
-	}
-	wantNoMatch := []string{
-		`Invalid value: 'ultra'. Supported values are: 'low', 'medium', 'high'.`,
-		`Invalid value for reasoning.effort`,
-		`context_length_exceeded`,
-	}
-	for _, s := range wantNoMatch {
-		if inputKindWords.MatchString(s) {
-			t.Errorf("expected no inputKindWords match for %q", s)
-		}
-	}
-}
-
 func TestForkSamplingDeprecatedStripsAndRetriesResponses(t *testing.T) {
 	for _, msg := range []string{
 		"Unsupported parameter: 'temperature' is not supported with this model.",

@@ -153,7 +153,8 @@ func healthKey(s *Server, own ownSignIns) string {
 	}
 	// and the agents signed in to it themselves: one signed in since
 	// isn't left as "needs sign-in"
-	return fmt.Sprintf("%s|%v|%v|%d|%q|%q", b, st.SignedIn, st.Dead, st.At, sides, own.of(s))
+	// and the renewal wait: checked again once it is over
+	return fmt.Sprintf("%s|%v|%v|%d|%d|%v|%q|%q", b, st.SignedIn, st.Dead, st.At, st.RetryAt, st.RetryUnavailable, sides, own.of(s))
 }
 
 // CheckServers checks the library's servers called names (every one when
@@ -315,10 +316,12 @@ func timedOut(ctx context.Context) ServerHealth {
 type rpcMsg struct {
 	ID     json.RawMessage `json:"id"`
 	Method string          `json:"method"`
+	Params json.RawMessage `json:"params"`
 	Result json.RawMessage `json:"result"`
 	Error  *struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
+		Code    int             `json:"code"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
 	} `json:"error"`
 }
 
@@ -333,14 +336,69 @@ func request(id int, method string, params any) []byte {
 	return b
 }
 
-func initializeReq() []byte { return request(1, "initialize", initParams()) }
+func initializeReq() []byte { return initializeAt(1, mcpProtocol) }
 
-func initParams() map[string]any {
+// initializeAt is initialize under id, asking for protocol version v.
+func initializeAt(id int, v string) []byte { return request(id, "initialize", initParamsAt(v)) }
+
+func initParams() map[string]any { return initParamsAt(mcpProtocol) }
+
+func initParamsAt(v string) map[string]any {
 	return map[string]any{
-		"protocolVersion": mcpProtocol,
+		"protocolVersion": v,
 		"capabilities":    map[string]any{},
 		"clientInfo":      map[string]any{"name": "magpie", "version": gateway.Version},
 	}
+}
+
+// initAgainID is the id initialize is asked again under, at the version
+// the server named (versionAsked): an id is used once in a session.
+const initAgainID = 1000
+
+// versionAsked is the protocol version to ask initialize again with, when
+// the server refused the one sent: the spec's error for that ("Unsupported
+// protocol version") names the versions it supports in data.supported.
+// Affinity's server (cpp-mcp) takes its one version alone, 2025-11-25,
+// and refuses every other with that error (Vokeeeeee on X). The newest
+// version named, other than sent; "" when the error names none.
+func versionAsked(m *rpcMsg, sent string) string {
+	if m == nil || m.Error == nil || len(m.Error.Data) == 0 {
+		return ""
+	}
+	var d struct {
+		Supported json.RawMessage `json:"supported"`
+	}
+	if json.Unmarshal(m.Error.Data, &d) != nil {
+		return ""
+	}
+	var named []string
+	if json.Unmarshal(d.Supported, &named) != nil {
+		var one string
+		if json.Unmarshal(d.Supported, &one) != nil {
+			return ""
+		}
+		named = []string{one}
+	}
+	best := ""
+	for _, v := range named {
+		// a version is a date, YYYY-MM-DD, so the newest sorts last
+		if isProtocolVersion(v) && v != sent && v > best {
+			best = v
+		}
+	}
+	return best
+}
+
+func isProtocolVersion(v string) bool {
+	if len(v) != 10 || v[4] != '-' || v[7] != '-' {
+		return false
+	}
+	for i, c := range v {
+		if i != 4 && i != 7 && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
 }
 
 var initializedNote = []byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
@@ -804,6 +862,14 @@ func checkStdioIn(ctx context.Context, s *Server, distro, dir string) ServerHeal
 	if h != nil {
 		return *h
 	}
+	if v := versionAsked(m, mcpProtocol); v != "" {
+		if err := send(initializeAt(initAgainID, v)); err != nil {
+			return failed("start", err.Error())
+		}
+		if m, h = await(initAgainID); h != nil {
+			return *h
+		}
+	}
 	if h := initError(m); h != nil {
 		return *h
 	}
@@ -846,11 +912,25 @@ func remoteHeaders(ctx context.Context, s *Server) (http.Header, *ServerHealth) 
 	if s.Transport == "http" && mcpauth.SignedIn(s.Name, s.URL) {
 		tok, err := mcpauth.Token(ctx, s.Name)
 		if err != nil {
-			return nil, &ServerHealth{State: "auth", OAuth: true, Detail: err.Error()}
+			return nil, renewHealth(err, 0)
 		}
 		h.Set("Authorization", "Bearer "+tok)
 	}
 	return h, nil
+}
+
+// renewHealth distinguishes a renewal waiting to retry from a sign-in
+// that needs the user to act.
+func renewHealth(err error, code int) *ServerHealth {
+	if errors.Is(err, mcpauth.ErrRateLimited) {
+		h := failed("ratelimited", err.Error())
+		return &h
+	}
+	if errors.Is(err, mcpauth.ErrRenewalUnavailable) {
+		h := failed("renewal-unavailable", err.Error())
+		return &h
+	}
+	return &ServerHealth{State: "auth", Code: code, OAuth: true, Detail: err.Error()}
 }
 
 // netHealth puts a failed request in the page's words.
@@ -937,7 +1017,8 @@ func (c *httpSession) post(ctx context.Context, body []byte) (*http.Response, er
 }
 
 // call posts a request and reads its reply, as JSON or from an event
-// stream.
+// stream; what else the stream says about it goes to ctx's call
+// (mcp_hub_notes.go).
 func (c *httpSession) call(ctx context.Context, id int, body []byte) (*rpcMsg, *ServerHealth) {
 	res, err := c.post(ctx, body)
 	if err != nil {
@@ -955,7 +1036,7 @@ func (c *httpSession) call(ctx context.Context, id int, body []byte) (*rpcMsg, *
 			io.Copy(io.Discard, io.LimitReader(res.Body, 1<<16))
 			fresh, err := mcpauth.Renew(ctx, c.s.Name, tok)
 			if err != nil {
-				return nil, &ServerHealth{State: "auth", Code: 401, OAuth: true, Detail: err.Error()}
+				return nil, renewHealth(err, 401)
 			}
 			c.mu.Lock()
 			c.renewed, c.tok = true, fresh
@@ -977,7 +1058,7 @@ func (c *httpSession) call(ctx context.Context, id int, body []byte) (*rpcMsg, *
 		c.session = sid
 		c.mu.Unlock()
 	}
-	m, err := replyOf(res, id)
+	m, err := replyOf(res, id, notesOf(ctx))
 	if err != nil {
 		if ctx.Err() != nil {
 			h := timedOut(ctx)
@@ -995,6 +1076,13 @@ func (c *httpSession) initialize(ctx context.Context, init []byte) *ServerHealth
 	if h != nil {
 		return h
 	}
+	asked := mcpProtocol
+	if v := versionAsked(m, mcpProtocol); v != "" {
+		if m, h = c.call(ctx, initAgainID, initializeAt(initAgainID, v)); h != nil {
+			return h
+		}
+		asked = v
+	}
 	if h := initError(m); h != nil {
 		return h
 	}
@@ -1003,6 +1091,7 @@ func (c *httpSession) initialize(ctx context.Context, init []byte) *ServerHealth
 	}
 	c.mu.Lock()
 	c.init = m.Result
+	c.version = asked
 	if json.Unmarshal(m.Result, &r) == nil && r.ProtocolVersion != "" {
 		c.version = r.ProtocolVersion
 	}
@@ -1060,7 +1149,7 @@ func endSession(u string, hdr http.Header, session string) {
 
 // replyOf is the reply to id in a response: its JSON body, or the event
 // stream's message that carries it.
-func replyOf(res *http.Response, id int) (*rpcMsg, error) {
+func replyOf(res *http.Response, id int, notes *callNotes) (*rpcMsg, error) {
 	ct := res.Header.Get("Content-Type")
 	if strings.HasPrefix(ct, "text/event-stream") {
 		done := make(chan struct{})
@@ -1070,8 +1159,15 @@ func replyOf(res *http.Response, id int) (*rpcMsg, error) {
 				continue
 			}
 			var m rpcMsg
-			if json.Unmarshal([]byte(e.data), &m) == nil && m.is(id) {
+			if json.Unmarshal([]byte(e.data), &m) != nil {
+				continue
+			}
+			if m.is(id) {
 				return &m, nil
+			}
+			if m.Method != "" && len(m.ID) == 0 {
+				// sent on this request's stream: about it
+				notes.take(&m)
 			}
 		}
 		return nil, errors.New("the event stream ended without a reply")
@@ -1234,6 +1330,14 @@ func checkSSE(ctx context.Context, s *Server) ServerHealth {
 	m, h := await(1)
 	if h != nil {
 		return *h
+	}
+	if v := versionAsked(m, mcpProtocol); v != "" {
+		if h := post(initializeAt(initAgainID, v)); h != nil {
+			return *h
+		}
+		if m, h = await(initAgainID); h != nil {
+			return *h
+		}
 	}
 	if h := initError(m); h != nil {
 		return *h

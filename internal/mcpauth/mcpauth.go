@@ -42,6 +42,7 @@ import (
 	"github.com/yetone/magpie/internal/filelock"
 	"github.com/yetone/magpie/internal/lastgood"
 	"github.com/yetone/magpie/internal/netproxy"
+	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/redact"
 	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/steady"
@@ -64,6 +65,42 @@ var Changed func(name string)
 // renewLead is how long before it runs out a token is renewed.
 var renewLead = 2 * time.Minute
 
+// A renewal turned away with 429 (#7451) or a token endpoint outage
+// (#7915) waits out Retry-After when given (at most maxRetryAfter). With
+// none, the wait doubles from retryBase with each failure up to retryMax.
+const (
+	retryBase     = 30 * time.Second
+	retryMax      = 15 * time.Minute
+	maxRetryAfter = 24 * time.Hour
+)
+
+// clockFn is what the package reads the time from; a test moves it past
+// a wait (SetClockForTest).
+var (
+	clockMu sync.RWMutex
+	clockFn = time.Now
+)
+
+func clock() time.Time {
+	clockMu.RLock()
+	defer clockMu.RUnlock()
+	return clockFn()
+}
+
+// SetClockForTest has mcpauth read the time from fn until the returned
+// function puts the clock back.
+func SetClockForTest(fn func() time.Time) (restore func()) {
+	clockMu.Lock()
+	was := clockFn
+	clockFn = fn
+	clockMu.Unlock()
+	return func() {
+		clockMu.Lock()
+		clockFn = was
+		clockMu.Unlock()
+	}
+}
+
 // signInTimeout is how long a sign-in waits for the browser.
 var signInTimeout = 10 * time.Minute
 
@@ -72,6 +109,62 @@ var ErrNotSignedIn = errors.New("magpie isn't signed in to this server")
 
 // ErrExpired is a sign-in the server no longer takes: it has to be done again.
 var ErrExpired = errors.New("magpie's sign-in to this server has run out: sign in again in the Library")
+
+// ErrRateLimited is a sign-in whose token endpoint turned its renewal away
+// with 429: it isn't asked again until the wait is over. A RateLimitError
+// says when.
+var ErrRateLimited = errors.New("the server is limiting how often magpie renews its sign-in")
+
+// RateLimitError is a renewal magpie won't ask for before At: the token
+// endpoint answered 429 (Cause, when this request was the one turned away).
+type RateLimitError struct {
+	At    time.Time
+	Cause error
+}
+
+// Wait is how long is left of the wait, a second at least.
+func (e *RateLimitError) Wait() time.Duration {
+	return retryWait(e.At)
+}
+
+func (e *RateLimitError) Error() string {
+	s := ErrRateLimited.Error() + ": magpie renews it in " + e.Wait().String() + ", and until then can't use it"
+	if e.Cause != nil {
+		s += " (" + e.Cause.Error() + ")"
+	}
+	return s
+}
+
+func (e *RateLimitError) Is(target error) bool { return target == ErrRateLimited }
+func (e *RateLimitError) Unwrap() error        { return e.Cause }
+
+// ErrRenewalUnavailable is a renewal waiting after a token endpoint outage.
+var ErrRenewalUnavailable = errors.New("sign-in renewal is temporarily unavailable")
+
+// RenewalUnavailableError gives the retry time and, on the failed request,
+// the token endpoint's error.
+type RenewalUnavailableError struct {
+	At    time.Time
+	Cause error
+}
+
+// Wait is how long is left of the wait, a second at least.
+func (e *RenewalUnavailableError) Wait() time.Duration { return retryWait(e.At) }
+
+func (e *RenewalUnavailableError) Error() string {
+	s := ErrRenewalUnavailable.Error() + ": retry in " + e.Wait().String()
+	if e.Cause != nil {
+		s += " (" + e.Cause.Error() + ")"
+	}
+	return s
+}
+
+func (e *RenewalUnavailableError) Is(target error) bool { return target == ErrRenewalUnavailable }
+func (e *RenewalUnavailableError) Unwrap() error        { return e.Cause }
+
+func retryWait(at time.Time) time.Duration {
+	return max(at.Sub(clock()).Round(time.Second), time.Second)
+}
 
 // ErrNoSignIn is a server that answered an agent's first request without
 // asking for a sign-in: it works as it is. One that takes a key as a header
@@ -144,6 +237,13 @@ type Record struct {
 	// Dead is a sign-in the server refused to renew: the page asks for it
 	// again
 	Dead bool `json:"dead,omitempty"`
+	// RetryAt is when a failed renewal can be tried again, unix ms.
+	// RateLimits counts consecutive transient failures (saved under its
+	// original name). A renewal or a new sign-in clears the account's wait.
+	// Older records with a wait and no RetryUnavailable are for 429s.
+	RetryAt          int64 `json:"retryAt,omitempty"`
+	RateLimits       int   `json:"rateLimits,omitempty"`
+	RetryUnavailable bool  `json:"retryUnavailable,omitempty"`
 
 	// More than one sign-in to a server (Elorynth on X: several accounts,
 	// one in use). This record is always the one in use, so every reader of
@@ -243,6 +343,28 @@ func Get(name string) (Record, bool) {
 	return c, true
 }
 
+// Server is a server magpie is signed in to, as its sign-in names it:
+// never a token or a client's secret.
+type Server struct {
+	Name string `json:"name"`
+	URL  string `json:"url"`
+}
+
+// Servers are the servers magpie is signed in to, by name.
+func Servers() []Server {
+	fileMu.Lock()
+	m := load()
+	fileMu.Unlock()
+	out := make([]Server, 0, len(m))
+	for name, r := range m {
+		if r != nil {
+			out = append(out, Server{Name: name, URL: r.URL})
+		}
+	}
+	slices.SortFunc(out, func(a, b Server) int { return strings.Compare(a.Name, b.Name) })
+	return out
+}
+
 // SignedIn says whether magpie holds a sign-in to the server by that name
 // at that URL: one to give the agents magpie's address for. One the server
 // refused to renew still is, so the agents get magpie's word to sign in
@@ -257,6 +379,10 @@ type Status struct {
 	SignedIn bool  `json:"signedIn"`
 	Dead     bool  `json:"dead,omitempty"`
 	At       int64 `json:"at,omitempty"`
+	// RetryAt is when a failed renewal is tried again, unix ms, while it
+	// is still to come. RetryUnavailable identifies a token endpoint outage.
+	RetryAt          int64 `json:"retryAt,omitempty"`
+	RetryUnavailable bool  `json:"retryUnavailable,omitempty"`
 	// Accounts are the sign-ins, when there is more than one
 	Accounts []Account `json:"accounts,omitempty"`
 }
@@ -268,6 +394,9 @@ func StatusOf(name, serverURL string) Status {
 		return Status{}
 	}
 	st := Status{SignedIn: true, Dead: r.Dead, At: r.At}
+	if !r.Dead && cooling(r) {
+		st.RetryAt, st.RetryUnavailable = r.RetryAt, r.RetryUnavailable
+	}
 	if l := Accounts(name); len(l) > 1 {
 		st.Accounts = l
 	}
@@ -486,20 +615,44 @@ func Token(ctx context.Context, name string) (string, error) {
 	if !due(r) {
 		return r.Access, nil
 	}
-	return renew(ctx, name, func(cur Record) bool { return due(cur) })
+	// Use a token that still lasts during the renewal's wait.
+	if cooling(r) {
+		return waiting(r, true, nil)
+	}
+	return renew(ctx, name, func(cur Record) bool { return due(cur) }, true)
 }
 
 // Renew renews the sign-in the server just refused stale, unless another
 // request renewed it meanwhile: then the new token is returned.
 func Renew(ctx context.Context, name, stale string) (string, error) {
-	return renew(ctx, name, func(cur Record) bool { return cur.Access == stale })
+	return renew(ctx, name, func(cur Record) bool { return cur.Access == stale }, false)
 }
 
 func due(r Record) bool {
-	return r.Expires != 0 && time.Now().Add(renewLead).UnixMilli() >= r.Expires
+	return r.Expires != 0 && clock().Add(renewLead).UnixMilli() >= r.Expires
 }
 
-func renew(ctx context.Context, name string, still func(Record) bool) (string, error) {
+// cooling says the wait before trying a renewal again isn't over.
+func cooling(r Record) bool { return r.RetryAt > clock().UnixMilli() }
+
+// waiting is what a request gets while r's renewal waits: its token while
+// it hasn't run out, when the server hasn't refused it (good), else
+// the wait.
+func waiting(r Record, good bool, cause error) (string, error) {
+	if good && r.Expires > clock().UnixMilli() {
+		return r.Access, nil
+	}
+	at := time.UnixMilli(r.RetryAt)
+	if r.RetryUnavailable {
+		return "", &RenewalUnavailableError{At: at, Cause: cause}
+	}
+	return "", &RateLimitError{At: at, Cause: cause}
+}
+
+// renew renews the sign-in while still holds for it; good says its token
+// hasn't been refused, so it is used, while it lasts, when the renewal
+// has to wait.
+func renew(ctx context.Context, name string, still func(Record) bool, good bool) (string, error) {
 	mu := lockOf(name)
 	mu.Lock()
 	defer mu.Unlock()
@@ -517,6 +670,9 @@ func renew(ctx context.Context, name string, still func(Record) bool) (string, e
 	if !still(r) {
 		return r.Access, nil
 	}
+	if cooling(r) {
+		return waiting(r, good, nil)
+	}
 	if r.Refresh == "" {
 		markDead(name, r.Access)
 		return "", ErrExpired
@@ -528,9 +684,22 @@ func renew(ctx context.Context, name string, still func(Record) bool) (string, e
 	t, err := tokenRequest(ctx, r, form)
 	if err != nil {
 		var te *tokenError
-		if errors.As(err, &te) && (dead(te.Code) || te.Status == http.StatusUnauthorized) {
-			markDead(name, r.Access)
-			return "", ErrExpired
+		if errors.As(err, &te) {
+			switch {
+			case te.Status == http.StatusTooManyRequests || te.Status/100 == 5:
+				r.RetryUnavailable = te.Status/100 == 5
+				r.RetryAt = markRetry(name, r, te.RetryAfter)
+				return waiting(r, good, err)
+			case dead(te.Code) || te.Status == http.StatusUnauthorized:
+				markDead(name, r.Access)
+				return "", ErrExpired
+			}
+		}
+		// A caller that stopped waiting says nothing about the endpoint.
+		if errors.Is(err, errTokenTransport) && ctx.Err() == nil {
+			r.RetryUnavailable = true
+			r.RetryAt = markRetry(name, r, 0)
+			return waiting(r, good, err)
 		}
 		return "", err
 	}
@@ -544,6 +713,7 @@ func renew(ctx context.Context, name string, still func(Record) bool) (string, e
 			cur.Refresh = t.Refresh
 		}
 		cur.Expires = t.expires()
+		cur.RetryAt, cur.RateLimits, cur.RetryUnavailable = 0, 0, false
 		return true
 	})
 	return t.Access, err
@@ -577,6 +747,53 @@ func markDead(name, access string) {
 	})
 }
 
+// markRetry records the failure a renewal of r's sign-in got, and is when
+// it may be tried again (unix ms): after the wait the server named, or the
+// next step of the backoff, counted from the failures in a row on record
+// when it gave none. A sign-in redone meanwhile is left as it is.
+func markRetry(name string, r Record, after time.Duration) int64 {
+	now := clock()
+	at := now.Add(max(after, time.Second)).UnixMilli() // never tried again at once
+	_ = update(func(m map[string]*Record) bool {
+		cur := m[name]
+		if cur == nil || cur.Access != r.Access {
+			return false
+		}
+		if after <= 0 {
+			at = now.Add(backoff(cur.RateLimits)).UnixMilli()
+		}
+		cur.RateLimits++
+		cur.RetryAt, cur.RetryUnavailable = at, r.RetryUnavailable
+		return true
+	})
+	return at
+}
+
+// backoff is the wait after n transient failures when the endpoint gives none.
+func backoff(n int) time.Duration {
+	d := retryBase
+	for ; n > 0 && d < retryMax; n-- {
+		d *= 2
+	}
+	return min(d, retryMax)
+}
+
+// retryAfter reads a Retry-After header, seconds or an HTTP date, as the
+// wait from now, at most maxRetryAfter; 0 when it names none.
+func retryAfter(v string, now time.Time) time.Duration {
+	v = strings.TrimSpace(v)
+	var d time.Duration
+	if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+		if n > int64(maxRetryAfter/time.Second) {
+			return maxRetryAfter
+		}
+		d = time.Duration(n) * time.Second
+	} else if at, err := http.ParseTime(v); err == nil {
+		d = at.Sub(now)
+	}
+	return min(max(d, 0), maxRetryAfter)
+}
+
 type tokens struct {
 	Access    string `json:"access_token"`
 	Refresh   string `json:"refresh_token"`
@@ -588,13 +805,15 @@ func (t tokens) expires() int64 {
 	if t.ExpiresIn <= 0 {
 		return 0
 	}
-	return time.Now().Add(time.Duration(t.ExpiresIn) * time.Second).UnixMilli()
+	return clock().Add(time.Duration(t.ExpiresIn) * time.Second).UnixMilli()
 }
 
 type tokenError struct {
-	Status      int
-	Code        string `json:"error"`
-	Description string `json:"error_description"`
+	Status int
+	// RetryAfter is the wait a 429 or 5xx named in Retry-After.
+	RetryAfter  time.Duration `json:"-"`
+	Code        string        `json:"error"`
+	Description string        `json:"error_description"`
 }
 
 func (e *tokenError) Error() string {
@@ -607,6 +826,8 @@ func (e *tokenError) Error() string {
 	}
 	return s
 }
+
+var errTokenTransport = errors.New("token endpoint request failed")
 
 // tokenRequest posts form to the record's token endpoint, as its client.
 func tokenRequest(ctx context.Context, r Record, form url.Values) (tokens, error) {
@@ -627,14 +848,20 @@ func tokenRequest(ctx context.Context, r Record, form url.Values) (tokens, error
 	}
 	resp, err := Client.Do(req)
 	if err != nil {
-		return tokens{}, err
+		return tokens{}, fmt.Errorf("%w: %w", errTokenTransport, err)
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	b, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode/100 != 2 {
 		te := &tokenError{Status: resp.StatusCode}
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode/100 == 5 {
+			te.RetryAfter = retryAfter(resp.Header.Get("Retry-After"), clock())
+		}
 		_ = json.Unmarshal(b, te)
 		return tokens{}, te
+	}
+	if readErr != nil {
+		return tokens{}, fmt.Errorf("%w: %w", errTokenTransport, readErr)
 	}
 	var t tokens
 	// GitHub's answers its errors with a 200 too
@@ -1101,6 +1328,9 @@ func start(ctx context.Context, name, serverURL string, app *App, add *string) (
 	}
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
+		if port != 0 && proc.PortReserved(err) {
+			return State{}, fmt.Errorf("the OAuth app's callback port %d is reserved by Windows for Hyper-V, WSL or Docker: register the app with another callback port, %s: %w", port, proc.ReservedFix, err)
+		}
 		if port != 0 {
 			return State{}, fmt.Errorf("the OAuth app's callback port %d is in use by another program: %w", port, err)
 		}
@@ -1194,7 +1424,7 @@ func start(ctx context.Context, name, serverURL string, app *App, add *string) (
 			return
 		}
 		r2 := rec
-		r2.Access, r2.Refresh, r2.Expires, r2.At = t.Access, t.Refresh, t.expires(), time.Now().UnixMilli()
+		r2.Access, r2.Refresh, r2.Expires, r2.At = t.Access, t.Refresh, t.expires(), clock().UnixMilli()
 		if t.Scope != "" {
 			r2.Scope = t.Scope
 		}

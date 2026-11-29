@@ -682,6 +682,18 @@ func pluginProviderServing(pp plugin.Provider, l pluginLogin, keys []string) Pro
 
 // pluginAPIs are the APIs a plugin provider's model is spoken to on, its
 // own first (pluginProtocols).
+//
+// A model the plugin doesn't list is spoken to on the provider's own API,
+// as pluginFetch sends it (its npm the provider's), when that API isn't
+// chat completions and the provider speaks it. With nothing said, every API
+// the provider speaks could take it, chat first, and a plugin whose models
+// are on Messages speaks chat too once it lists one model there: agy-cli
+// 0.1.141 listed an image model on openai-compatible beside its Messages
+// models, and a chat client's gemini-4-hydrogen-medium (an effort's own
+// id, under the gemini-4-hydrogen family it lists) went to the plugin as
+// it came, its Anthropic SSE relayed to the client as it was and recorded
+// as 0 in, 0 out (629409ddd on X, #7889). A provider on chat completions
+// (or with no package said) leaves such a model to any API, as before.
 func (p Provider) pluginAPIs(model string) []Protocol {
 	pp := p.Account.plugin
 	if cur, ok := PluginOf(p.ID); ok {
@@ -689,6 +701,11 @@ func (p Provider) pluginAPIs(model string) []Protocol {
 	}
 	if m, ok := pluginModel(*pp, model); ok {
 		return pluginProtocols(pp.ID, m)
+	}
+	if pp.NPM != "" {
+		if own := pluginProtocol(pp.ID, plugin.Model{ID: model, NPM: pp.NPM}); own != Chat && p.Base(own) != "" {
+			return []Protocol{own}
+		}
 	}
 	return nil
 }
@@ -1012,19 +1029,29 @@ func init() {
 	plugin.ListingOff = pluginsOff
 	// a models hook saying its account's sign-in expired marks it, as a
 	// built-in whose model list the vendor refused marked the account
-	plugin.OnSignIn(func(id, account, said string) {
-		pp, ok := pluginOfAgent("plugin:" + id)
-		if !ok {
-			// told while the providers were first read: wait for them
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			defer cancel()
-			_, _ = plugin.Providers(ctx)
-			if pp, ok = pluginOfAgent("plugin:" + id); !ok {
-				pp = plugin.Provider{ID: id}
-			}
+	plugin.OnSignIn(signInToldByHost)
+}
+
+// signInToldByHost is what a plugin said, outside an answer, of its
+// account's sign-in (plugin.OnSignIn): the account is marked or cleared.
+// A provider not listed yet (told while the providers were first read)
+// waits for the listing under way, the paced one every caller shares
+// (plugin.WaitListed), a minute at most, and asks nothing when the
+// listing kept is the plugins' answer already. It asked the plugins
+// directly before: a full listing of every plugin, outside the pace the
+// host's changes are listed at (c83193bd4), for each thing a host said
+// of an account whose provider no listing named yet (#8064).
+func signInToldByHost(id, account, said string) {
+	pp, ok := pluginOfAgent("plugin:" + id)
+	if !ok {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		plugin.WaitListed(ctx)
+		if pp, ok = pluginOfAgent("plugin:" + id); !ok {
+			pp = plugin.Provider{ID: id}
 		}
-		notePluginSaid(pp, account, said, 0)
-	})
+	}
+	notePluginSaid(pp, account, said, 0)
 }
 
 func modelAPIID(m plugin.Model) string {

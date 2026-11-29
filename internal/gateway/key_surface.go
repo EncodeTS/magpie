@@ -30,8 +30,9 @@ var keyModelRoutes = map[string]bool{
 	"GET /api/hello": true, "GET /api/version": true, "GET /api/tags": true,
 	"POST /api/show": true, "POST /api/chat": true, "POST /api/generate": true,
 	"GET /v1/magpie/quotas": true, "GET /v1/magpie/quotas/history": true, "GET " + AccountsPath: true,
+	mgmtAuthFilesPattern: true, mgmtAPICallPattern: true, mgmtPattern: true,
 	"GET " + provider.RemoteCardsPath: true, "POST " + provider.RemoteRefreshPath: true,
-	"POST " + provider.RemoteCodexResetPath: true, "GET " + provider.RemoteAgentModelsPath: true,
+	"POST " + provider.RemoteCodexResetPath: true, "GET " + provider.RemoteAgentModelsPath: true, "POST " + AgentConfigPath: true,
 	"GET /v1/magpie/route": true, "GET " + StatuslinePath: true, "POST " + StatuslinePath: true,
 	"GET /v1/magpie/trace": true, "GET " + routeSnapshotPath: true, "GET " + routeEventsPath: true,
 	"GET " + ChatPagePath + "/models":                     true,
@@ -40,6 +41,13 @@ var keyModelRoutes = map[string]bool{
 	"DELETE " + ChatPagePath + "/anthropic/v1/files/{id}": true,
 	"POST " + ChatPagePath + "/v1/tools/asr":              true,
 	"POST " + ChatPagePath + "/v1/tools/tts":              true,
+
+	// an artifact page's own calls on a model: sample, speech, dictation,
+	// and a comment sent to its agent
+	"POST " + ArtifactPagePath + "{ref}/_api/dictation": true,
+	"POST " + ArtifactPagePath + "{ref}/_api/tts":       true,
+	"POST " + ArtifactPagePath + "{ref}/_api/comments":  true,
+	"POST " + ArtifactPagePath + "{ref}/_api/sample":    true,
 
 	"POST /v1/chat/completions": true, "POST /chat/completions": true,
 	"POST /v1/responses": true, "POST /responses": true, "GET /v1/responses": true, "GET /responses": true,
@@ -71,7 +79,8 @@ var keyMCPRoutes = map[string]bool{
 	BrowserMCPPath: true, MemoryMCPPath: true, SessionsMCPPath: true, ArtifactsMCPPath: true,
 	ToolsMCPPath: true, ToolsMCPOne + "{plugin}": true,
 	HubMCPPath + "{agent}": true, HubMCPAll: true,
-	"GET " + OwnMCPPath: true,
+	"GET " + OwnMCPPath:                           true,
+	"POST " + ArtifactPagePath + "{ref}/_api/mcp": true,
 }
 
 // KeyNoModelsCode is the error code a key for MCP servers only is refused
