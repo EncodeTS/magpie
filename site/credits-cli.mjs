@@ -31,13 +31,15 @@
 // handle is that GitHub person; a user it can't read joins nobody (and
 // `wall` keeps the accounts its last output knew). contributors-aliases.txt
 // names GitHub logins with no credit of their own whose profiles are read
-// too, for the one X account each line names. Names in
+// too, for the one X account each line names. contributors-same.txt joins
+// the names one Discord account is credited under. Names in
 // contributors-exclude.txt are never given.
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { credit, everyone, thanks, wall, refKey, commitRefs, renderWall, logins, handlesOf, checkedX, replay, cards, anchors, PLUGINS } from "./credits.mjs";
+import { isMain } from "./entry.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const warn = (m) => process.stderr.write(`credits: ${m}\n`);
@@ -253,6 +255,26 @@ export function xOfLink(url) {
   return m && !X_PATHS.has(m[1].toLowerCase()) ? m[1] : "";
 }
 
+// contributors-same.txt: names one person is credited under, a line, the
+// first the one listed; lines after # are comments. Lowercased name → the
+// first name. A name already on another line stays on that one.
+export function same(file = join(here, "contributors-same.txt")) {
+  let text = "";
+  try { text = readFileSync(file, "utf8"); } catch { return {}; }
+  const out = {};
+  for (const l of text.split("\n")) {
+    const names = l.replace(/#.*/, "").trim().split(/\s+/).filter(Boolean);
+    if (!names.length) continue;
+    if (names.length < 2) { warn(`contributors-same.txt: "${l.trim()}" names one name; left out`); continue; }
+    for (const n of names) {
+      const k = n.toLowerCase();
+      if (Object.hasOwn(out, k) && out[k] !== names[0]) { warn(`contributors-same.txt: ${n} is on two lines; the first is kept`); continue; }
+      out[k] = names[0];
+    }
+  }
+  return out;
+}
+
 export function excluded(file = join(here, "contributors-exclude.txt")) {
   try {
     return readFileSync(file, "utf8").split("\n").map((l) => l.replace(/#.*/, "").trim()).filter(Boolean);
@@ -357,10 +379,11 @@ async function cmdThanks(range) {
   const refs = commits.flatMap(commitRefs);
   const issueAuthors = await authors(refs);
   const exclude = excluded();
-  const credited = logins(credit(commits, { issueAuthors, exclude }));
+  const sm = same();
+  const credited = logins(credit(commits, { issueAuthors, exclude, same: sm }));
   const al = aliases();
   const x = honoured(await xAccounts(toLookUp(credited, al)), credited, al);
-  const people = everyone(credit(commits, { issueAuthors, exclude, xAccounts: x }));
+  const people = everyone(credit(commits, { issueAuthors, exclude, xAccounts: x, same: sm }));
   const en = thanks(people, "en");
   if (en) process.stdout.write(en + "\n" + thanks(people, "zh") + "\n");
 }
@@ -399,7 +422,8 @@ async function cmdWall(out = join(here, "public", "contributors.json")) {
   const refs = released.flatMap(commitRefs);
   const issueAuthors = await authors(refs, { known: before.issueAuthors || {} });
   const exclude = excluded();
-  const credited = logins(credit(released, { issueAuthors, exclude }));
+  const sm = same();
+  const credited = logins(credit(released, { issueAuthors, exclude, same: sm }));
   const al = aliases();
   const x = honoured(await xAccounts(toLookUp(credited, al), { known: before.xAccounts || {} }), credited, al);
   let checked = new Map();
@@ -408,7 +432,7 @@ async function cmdWall(out = join(here, "public", "contributors.json")) {
   const tags = commits.flatMap((c) => c.tags.map((t) => ({ v: t.slice(1), t: c.time })));
   const times = { ...plug.times };
   for (const g of tags) if (!(g.v in times)) times[g.v] = g.t;
-  const people = wall(released, { issueAuthors, exclude, xAccounts: x, checkedX: checked, times });
+  const people = wall(released, { issueAuthors, exclude, xAccounts: x, checkedX: checked, times, same: sm });
   const data = { generated: new Date().toISOString(), head: commits.length ? commits.at(-1).sha : "", pluginsHead: plug.head, plugins: plug.plugins, issueAuthors, xAccounts: x, people };
   const put = (file, text) => { writeFileSync(file + ".tmp", text); renameSync(file + ".tmp", file); };
   put(out, JSON.stringify(data) + "\n");
@@ -424,7 +448,7 @@ async function cmdWall(out = join(here, "public", "contributors.json")) {
   warn(`${people.length} people over ${own.length} released commits and ${plug.commits.length} of ${PLUGINS} → ${out}`);
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (isMain(import.meta.url)) {
   const [cmd, arg] = process.argv.slice(2);
   const run = cmd === "thanks" ? cmdThanks(arg) : cmd === "wall" ? cmdWall(arg) : Promise.reject(new Error("usage: credits-cli.mjs thanks <range> | wall [out]"));
   run.catch((e) => { warn(e.message); process.exit(cmd === "wall" ? 0 : 1); });

@@ -429,6 +429,7 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	in.CodexSubagentModel = cur.CodexSubagentModel
 	in.CodexOpen = cur.CodexOpen // set on its own (codex-open)
 	in.DesktopSubagentModel = cur.DesktopSubagentModel
+	in.AgySubagentModel = cur.AgySubagentModel // and Antigravity CLI's, in its row
 	in.DesktopGateway = cur.DesktopGateway     // Desktop's address, set in its row
 	in.CodexServiceTier = cur.CodexServiceTier // codex-service-tier
 	in.CodexClient = cur.CodexClient           // codex-client
@@ -454,6 +455,12 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	in.CodexCreditsFirst = cur.CodexCreditsFirst // and which before another account
 	// and each Codex account's own daily warm-up (codex-warm-at)
 	in.CodexWarmAtOf = cur.CodexWarmAtOf
+	// the zones the times of day were typed in: the browser's, sent as
+	// clockZone (not a setting), for each this save changes. The CLI
+	// sends none, so a time it sets is on this computer's clock.
+	var zone string
+	_ = json.Unmarshal(fields["clockZone"], &zone)
+	in.ClocksSetIn(cur, zone)
 	// and the text size, which the keyboard changes too (text-size)
 	in.TextSize = cur.TextSize
 	// and the quick panel's shortcut, set on its own (panel-shortcut)

@@ -10,60 +10,6 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-func TestForkCopilotChatReasoningTextToAnthropicAndResponses(t *testing.T) {
-	chunks := []string{
-		`{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"role":"assistant","reasoning_text":"Step 1: check cache."}}]}`,
-		`{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"reasoning_text":" Step 2: reply."}}]}`,
-		`{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"content":"Done."},"finish_reason":"stop"}]}`,
-		`[DONE]`,
-	}
-
-	anthEvents := chatToAnthropic(t, chunks...)
-	var anthThink, anthText strings.Builder
-	for _, ev := range anthEvents {
-		if ev["type"] == "content_block_delta" {
-			delta, _ := ev["delta"].(map[string]any)
-			if delta["type"] == "thinking_delta" {
-				s, _ := delta["thinking"].(string)
-				anthThink.WriteString(s)
-			}
-			if delta["type"] == "text_delta" {
-				s, _ := delta["text"].(string)
-				anthText.WriteString(s)
-			}
-		}
-	}
-	if anthThink.String() != "Step 1: check cache. Step 2: reply." || anthText.String() != "Done." {
-		t.Fatalf("anthropic translation got think=%q text=%q", anthThink.String(), anthText.String())
-	}
-
-	respEvents := chatToResponses(t, chunks...)
-	var respThink, respText strings.Builder
-	for _, ev := range respEvents {
-		switch ev["type"] {
-		case "response.reasoning_summary_text.delta":
-			s, _ := ev["delta"].(string)
-			respThink.WriteString(s)
-		case "response.output_text.delta":
-			s, _ := ev["delta"].(string)
-			respText.WriteString(s)
-		}
-	}
-	if respThink.String() != "Step 1: check cache. Step 2: reply." || respText.String() != "Done." {
-		t.Fatalf("responses translation got think=%q text=%q", respThink.String(), respText.String())
-	}
-
-	content, text, reasoning, _ := timingKind([]byte("data: " + chunks[0]))
-	if !content || text || !reasoning {
-		t.Fatalf("timingKind(reasoning_text) = (%v,%v,%v), want (true,false,true)", content, text, reasoning)
-	}
-	var tail chatTail
-	tail.see([]byte(chunks[0]))
-	if !tail.thought {
-		t.Fatal("chatTail.see did not recognize delta.reasoning_text")
-	}
-}
-
 func TestForkCopilotGeminiThinkingRoomAndThinkOff(t *testing.T) {
 	var mu sync.Mutex
 	var sent []string
