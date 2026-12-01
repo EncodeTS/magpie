@@ -528,8 +528,8 @@ type Provider struct {
 	// HTTP1 has magpie speak HTTP/1.1 to the provider's own hosts, never
 	// HTTP/2 (kepner_53726 on Discord: a company gateway whose HTTP/2
 	// connections broke mid-reply with "tls: bad record MAC" while
-	// HTTP/1.1 to it held). Only a provider the user added takes it
-	// (TakesInsecureTLS), for the hosts of its own base URLs
+	// HTTP/1.1 to it held). A provider the user added and Remote magpie
+	// take it (TakesHTTP1), for the hosts of their own base URLs
 	// (UncheckedHosts); see Via.
 	HTTP1 bool `json:"http1,omitempty"`
 
@@ -1156,6 +1156,17 @@ func (p Provider) clone() Provider {
 		}
 		p.AccountModels = m
 	}
+	p.RateWindows = slices.Clone(p.RateWindows)
+	p.Addresses = slices.Clone(p.Addresses)
+	p.HiddenDrawers = slices.Clone(p.HiddenDrawers)
+	p.HiddenVideomakers = slices.Clone(p.HiddenVideomakers)
+	if p.Resolve != nil {
+		m := make(map[string][]string, len(p.Resolve))
+		for k, v := range p.Resolve {
+			m[k] = slices.Clone(v)
+		}
+		p.Resolve = m
+	}
 	if p.MaxConcurrency != nil {
 		v := *p.MaxConcurrency
 		p.MaxConcurrency = &v
@@ -1186,8 +1197,10 @@ var AllBuiltAt atomic.Int64
 func allProviders() []Provider {
 	AllBuilt.Add(1)
 	AllBuiltAt.Store(time.Now().UnixNano())
-	f := load()
-	out, picks := ownOf(f)
+	own := ownStored()
+	// the kept list is every build's: a list of this build's own, which
+	// the accounts are added to and ordered
+	out, picks := slices.Clone(own.own), own.picks
 	for _, a := range Accounts() {
 		if _, taken := find(out, a.ID); taken || picks[a.ID].Hidden {
 			continue
@@ -1201,7 +1214,41 @@ func allProviders() []Provider {
 		}
 		out = append(out, a)
 	}
-	return ordered(out, f.Order)
+	return ordered(out, own.order)
+}
+
+// ownFile is providers.json's own providers, normalized, the picks it
+// keeps for signed-in accounts, and its order.
+type ownFile struct {
+	own   []Provider
+	picks map[string]Provider
+	order []string
+}
+
+// ownStored is ownOf the file, parsed and normalized once until the file
+// changes (filememo), not at each build of the list: a build is asked
+// for by every request and every poll, and the whole file's parse and
+// normalize were most of what it allocated (~10 MB of the ~110 MB two
+// minutes of an open Usage page allocated). What it returns is shared:
+// no caller changes it, nor a list or map in it. A file that is missing
+// or doesn't decode is read's way, its last good generation.
+func ownStored() ownFile {
+	f, err := filememo.Read("providers-own", Path(), parseOwn)
+	if err != nil {
+		f := load()
+		own, picks := ownOf(f)
+		return ownFile{own, picks, f.Order}
+	}
+	return f
+}
+
+func parseOwn(b []byte) (ownFile, error) {
+	f, err := parseProviders(b)
+	if err != nil {
+		return ownFile{}, err
+	}
+	own, picks := ownOf(f)
+	return ownFile{own, picks, f.Order}, nil
 }
 
 // ownOf is f's providers of the user's own, and the model picks it keeps
@@ -1472,8 +1519,8 @@ func Save(p Provider) error {
 		if err := p.checkAddresses(); err != nil {
 			return err
 		}
-		if p.HTTP1 && !p.TakesInsecureTLS() {
-			return fmt.Errorf("%s is a preset's: only a provider you added with your own base URL can be held to HTTP/1.1", p.Name)
+		if p.HTTP1 && !p.TakesHTTP1() {
+			return fmt.Errorf("%s: only a provider you added with your own base URL or Remote magpie can be held to HTTP/1.1", p.Name)
 		}
 		if v := strings.TrimSpace(p.ServerPin); v != "" {
 			if p.ServerPin = netproxy.NormalPin(v); p.ServerPin == "" {
@@ -2058,6 +2105,67 @@ func ownNetwork(hostport string) bool {
 	return ip != nil && (ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || cgnat.Contains(ip))
 }
 
+// openAIEndpoints are the paths magpie asks under an OpenAI base (Chat's
+// and Responses'), which a base given whole is cut of (openAIBase).
+var openAIEndpoints = [...]string{"/chat/completions", "/responses"}
+
+// openAIBase is u, an OpenAI base URL (Chat's or Responses'), without the
+// endpoint it was given with: …/v1/responses or …/v1/chat/completions,
+// any case, a trailing slash or none, is …/v1, which magpie asks
+// /responses and /chat/completions under. Only an address with a host
+// left is cut (https://host/responses is https://host). A base is never
+// given back with a trailing slash, which would have its path asked as
+// …/v1//responses. Every result is a part of u, so a base already right
+// costs no allocation (Base is asked on every look, TestHostBuildsNoList).
+func openAIBase(u string) string {
+	t := trimBase(u)
+	for _, end := range openAIEndpoints {
+		if len(t) <= len(end) || !strings.EqualFold(t[len(t)-len(end):], end) {
+			continue
+		}
+		if b := trimBase(t[:len(t)-len(end)]); hasHost(b) {
+			return b
+		}
+	}
+	return t
+}
+
+// anthropicBase is u, an Anthropic base URL, as the root /v1/messages is
+// asked at: one given as …/v1 or …/v1/messages, as vendors' docs often
+// show it, would have the version sent twice and every message turned
+// away (404) while the model list, asked at both, still answers.
+func anthropicBase(u string) string {
+	t := trimBase(u)
+	for _, end := range [...]string{"/v1/messages", "/v1"} {
+		if len(t) <= len(end) || !strings.EqualFold(t[len(t)-len(end):], end) {
+			continue
+		}
+		if b := trimBase(t[:len(t)-len(end)]); hasHost(b) {
+			return b
+		}
+		break
+	}
+	return t
+}
+
+// trimBase is u without the slashes it ends in, unless they are all the
+// address has after its scheme ("https://" stays as it is).
+func trimBase(u string) string {
+	if t := strings.TrimRight(u, "/"); t != "" && !strings.HasSuffix(t, ":") {
+		return t
+	}
+	return u
+}
+
+// hasHost reports whether u, a URL with its path cut, still names a host:
+// a scheme with something after it, or with no scheme, anything at all.
+func hasHost(u string) bool {
+	if i := strings.Index(u, "://"); i >= 0 {
+		return len(u) > i+len("://")
+	}
+	return u != ""
+}
+
 func normalize(p Provider) Provider {
 	p.ID = strings.ToLower(strings.TrimSpace(p.ID))
 	p.Name = strings.TrimSpace(p.Name)
@@ -2127,16 +2235,13 @@ func normalize(p Provider) Provider {
 		// saved twice by an older editor is one again
 		*u = strings.TrimRight(WithScheme(*u, "https"), "/")
 	}
-	// the Anthropic base is the root /v1/messages is asked at: one given as
-	// .../v1 or .../v1/messages, as vendors' docs often show it, would have
-	// the version sent twice and every message turned away (404) while the
-	// model list, asked at both, still answers
-	for _, suf := range []string{"/v1/messages", "/v1"} {
-		if b, ok := strings.CutSuffix(p.Anthropic, suf); ok && strings.Contains(b, "://") && len(b) > len("https://") {
-			p.Anthropic = b
-			break
-		}
-	}
+	// an OpenAI base given as the endpoint itself (…/v1/responses,
+	// …/v1/chat/completions), as a relay's docs often show it, would have
+	// the endpoint asked twice (@roeaeor on X: POST /v1/responses/responses,
+	// a 404, whatever was typed); and the Anthropic base is the root
+	// /v1/messages is asked at (anthropicBase)
+	p.Chat, p.Responses = openAIBase(p.Chat), openAIBase(p.Responses)
+	p.Anthropic = anthropicBase(p.Anthropic)
 	p.Gemini = GeminiBase(p.Gemini)
 	p.MediaAPI = MediaAPIOf(p.MediaAPI)
 	p.aiStudioNative()
@@ -2393,6 +2498,11 @@ func (p Provider) baseOf(api string) string {
 }
 
 // Base returns the base URL for a protocol, or "" when the vendor lacks it.
+// A provider of the user's own is asked at its base however the URL was
+// given, saved (normalize) or only typed in the editor and asked unsaved
+// (a Test, a Detect, a list): an endpoint pasted whole is cut to its base
+// (openAIBase, anthropicBase), so every request, probe and list that joins
+// its path to Base asks it once.
 func (p Provider) Base(proto Protocol) string {
 	switch proto {
 	case Chat:
@@ -2404,9 +2514,15 @@ func (p Provider) Base(proto Protocol) string {
 			}
 			return ""
 		}
-		return p.Chat
+		if p.Account != nil {
+			return p.Chat
+		}
+		return openAIBase(p.Chat)
 	case Responses:
-		return p.Responses
+		if p.Account != nil {
+			return p.Responses
+		}
+		return openAIBase(p.Responses)
 	case Anthropic:
 		// Vertex AI's Claude models, on Anthropic's Messages API at the
 		// project, each at a path of its own (VertexClaudeRequest)
@@ -2416,7 +2532,10 @@ func (p Provider) Base(proto Protocol) string {
 			}
 			return p.vertexBase()
 		}
-		return p.Anthropic
+		if p.Account != nil {
+			return p.Anthropic
+		}
+		return anthropicBase(p.Anthropic)
 	case CodeAssist:
 		if p.Account != nil {
 			return p.Account.codeAssist

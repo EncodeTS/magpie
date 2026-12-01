@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/agent"
+	"github.com/yetone/magpie/internal/agentplug"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -105,6 +106,11 @@ type agentModelJSON struct {
 	// (provider.AgentsOff), so it is hidden and not to be ticked here; the
 	// agent's own pick of it is kept for when it is turned on there
 	Off bool `json:"off,omitempty"`
+	// Server: its provider is a server of the user's own, one on their
+	// computers (Ollama, LM Studio, ...: KindLocal) or another magpie
+	// (KindRemote), so by maker its models stand under its name, as the
+	// routing groups do, not among the makers' (maohy915 on X)
+	Server bool `json:"server,omitempty"`
 }
 
 // takesCatalog reports whether an agent picks among magpie's catalog: some
@@ -144,9 +150,19 @@ func fieldsOf(a *agent.Agent, vals map[string]string, own bool) []fieldJSON {
 			opts = []agent.Option{}
 		}
 		out = append(out, fieldJSON{Key: f.Key, Label: f.Label, Value: vals[f.Key], Options: opts,
-			Unserved: unservedIn(opts, i == 0 && !own, unserved)})
+			Unserved: unservedIn(opts, i == 0 && !own, unserved), Setting: settingOf(f.Setting)})
 	}
 	return out
+}
+
+// settingOf is a plugin agent's setting as its row is drawn, nil for any
+// other field.
+func settingOf(s *agentplug.Setting) *settingJSON {
+	if s == nil {
+		return nil
+	}
+	return &settingJSON{Type: s.Type, Label: s.Label, Labels: s.Labels, Hint: s.Hint, Hints: s.Hints, Default: s.DefaultText(),
+		Advanced: s.Advanced, File: s.File, Path: s.Path, Options: s.Options}
 }
 
 // unservedIn are the user's routing groups a field's picker shows, not to
@@ -318,10 +334,11 @@ func agentModelList(a *agent.Agent) []agentModelJSON {
 		if e.Group != "" {
 			// a group shows its providers' icons, as it does everywhere else
 			m.Group, m.Icons, m.Logo, m.Maker = agent.RoutingGroups, e.Icons, "", ""
-		} else if m.Logo == "" {
-			if p := provider.Preset(e.Provider.Preset); p != nil && p.Kind == provider.KindVendor {
+		} else if p := provider.Preset(e.Provider.Preset); p != nil {
+			if m.Logo == "" && p.Kind == provider.KindVendor {
 				m.Logo = e.Provider.Icon
 			}
+			m.Server = p.Kind == provider.KindLocal || p.Kind == provider.KindRemote
 		}
 		out = append(out, m)
 	}

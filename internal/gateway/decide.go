@@ -25,7 +25,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tidwall/gjson"
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/usage"
@@ -189,6 +188,9 @@ func jevState(prev before, effort bool, text string) map[string]string {
 	if effort && prev.Effort != "" {
 		st["previous_message_reasoning"] = prev.Effort
 	}
+	if prev.Task != "" {
+		st["opening_task"] = prev.Task
+	}
 	if prev.User != "" {
 		st["previous_user_message"] = prev.User
 	}
@@ -219,6 +221,9 @@ func intentAsk(prev before) string {
 // naming only the state's keys that are there.
 func priorAsk(prev before) string {
 	var keys []string
+	if prev.Task != "" {
+		keys = append(keys, "`opening_task` (the user's first message in the conversation, the task it began with)")
+	}
 	if prev.User != "" {
 		keys = append(keys, "`previous_user_message` (the user's message before it)")
 	}
@@ -502,7 +507,7 @@ func (s *Server) askJev(ctx context.Context, wait time.Duration, p provider.Prov
 	// remote Jev is none of those members
 	if !p.SkipsRedaction() {
 		var err error
-		if text, prev.User, prev.Reply, err = maskedState(ctx, text, prev.User, prev.Reply); err != nil {
+		if text, prev.Task, prev.User, prev.Reply, prev.Tools, err = maskedState(ctx, text, prev.Task, prev.User, prev.Reply, prev.Tools); err != nil {
 			return verdict{}, err // fails closed: never sent unmasked
 		}
 	}
@@ -520,9 +525,11 @@ func (s *Server) askJev(ctx context.Context, wait time.Duration, p provider.Prov
 	return readJev(b, intents, l.levels, prev, effort)
 }
 
-// maskedState masks what Jev is told of a turn, each as maskedText does.
-func maskedState(ctx context.Context, text, user, reply string) (string, string, string, error) {
-	out := [3]string{text, user, reply}
+// maskedState masks what Jev is told of a turn, each as maskedText does:
+// the message, the turn before, and the latest tool calls with what they
+// gave back (a command's token, a printed .env).
+func maskedState(ctx context.Context, text, task, user, reply, tools string) (string, string, string, string, string, error) {
+	out := [5]string{text, task, user, reply, tools}
 	var all maskHits
 	for i, v := range out {
 		if v == "" {
@@ -530,13 +537,13 @@ func maskedState(ctx context.Context, text, user, reply string) (string, string,
 		}
 		_, m, h, err := maskTextHits(ctx, v)
 		if err != nil {
-			return "", "", "", err
+			return "", "", "", "", "", err
 		}
 		out[i] = m
 		all.add(h)
 	}
 	noteMasked(nil, "decide", all, strings.Join(out[:], "\n"), 0, "", "")
-	return out[0], out[1], out[2], nil
+	return out[0], out[1], out[2], out[3], out[4], nil
 }
 
 // systemOne posts body to p's System One API and returns the answer,
@@ -567,7 +574,7 @@ func (s *Server) systemOne(ctx context.Context, p provider.Provider, model strin
 		rec.Status, rec.Error, out = http.StatusBadGateway, err.Error(), err
 	case status >= 300:
 		rec.Error = provider.APIError(b, fmt.Sprintf("%d %s", status, http.StatusText(status)))
-		out = decideRefused{fmt.Errorf("%s: %s", p.Name, rec.Error), status, header, b}
+		out = decideRefused{errors.New(nameOnce(p, rec.Error)), status, header, b}
 	default:
 		var use struct {
 			Model string `json:"model"` // the one that answered, when the reply says
@@ -993,7 +1000,7 @@ func levelBeside(body []byte, oc map[string]any, level string) map[string]any {
 	if effortOfBudget(budgetOf(level)) == level {
 		return nil
 	}
-	if model := gjson.GetBytes(body, "model").String(); !adaptiveOnly(model) {
+	if model := topGet(body, "model").String(); !adaptiveOnly(model) {
 		if _, _, claude := claudeVersionOf(model); claude {
 			return nil
 		}

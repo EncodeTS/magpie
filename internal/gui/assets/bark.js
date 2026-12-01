@@ -1,12 +1,15 @@
 // Settings › Usage's Bark rows (EV_John_Liu on X): the server and device key
 // every alert also goes to, a Telegram bot and a Discord webhook beside it
-// (gandli on X), and a daily summary to each. app.js imports this when
+// (gandli on X), a Pushover app (VersunPan on X), and a daily summary to
+// each; under Advanced, the Bot API server Telegram's go to where
+// api.telegram.org is blocked (Hexguu on X). app.js imports this when
 // renderSettings draws them (renderBark), so it weighs nothing on the core.
 // The page never has a key, token or webhook back: each is written here,
 // and settings tell only that one is set.
 
 let barkDraft = { server: "", key: "" };
-let chatDraft = { telegramToken: "", telegramChat: "", discordWebhook: "" };
+let chatDraft = { telegramToken: "", telegramChat: "", discordWebhook: "", pushoverUser: "", pushoverToken: "" };
+let tgApiDraft = null;
 
 const barkSaved = (ns) => { prefs = ns; if (state) state.settings = ns; renderSettings(); status(t("Saved"), "ok", 1500); };
 
@@ -91,9 +94,14 @@ window.barkPaint = function (s) {
   chatPaint("discord", t("Sent to Discord"), !!s.discordSet, "", [
     chatField("discordWebhook", t("Webhook URL"), "password", t("Webhook URL")),
   ], ["discordWebhook"]);
+  chatPaint("pushover", t("Sent to Pushover"), !!s.pushoverSet, "", [
+    chatField("pushoverUser", t("User key"), "password", t("User key")),
+    chatField("pushoverToken", t("API token"), "password", t("API token")),
+  ], ["pushoverUser", "pushoverToken"]);
+  tgApiPaint(s);
   // the daily summary, with its time of day, once there is somewhere for it
   // to go; taking the last one away turns it off
-  const any = set || !!s.telegramSet || !!s.discordSet;
+  const any = set || !!s.telegramSet || !!s.discordSet || !!s.pushoverSet;
   $("#barkDailyRow").hidden = !any;
   const daily = $("#barkDailySegs");
   daily.replaceChildren();
@@ -111,3 +119,21 @@ window.barkPaint = function (s) {
   }
   daily.append(segs([["off", t("Off")], ["on", t("On")]], at ? "on" : "off", (v) => save({ daily: v === "on" ? "21:00" : "", zone })));
 };
+
+// Advanced's Telegram Bot API server: "" is Telegram's own, and a saved one
+// opens the fold, so it is seen
+function tgApiPaint(s) {
+  const box = $("#telegramApiBox");
+  const saved = s.telegramAPI || "";
+  if (saved) $("#alertMore").open = true;
+  const i = input(tgApiDraft ?? saved, "https://api.telegram.org", "url");
+  i.className = "words tg-api-input";
+  i.setAttribute("aria-label", t("Telegram API server"));
+  i.oninput = () => { tgApiDraft = i.value; };
+  const go = el("button", "text bark-save", t("Save"));
+  go.onclick = () => writingPrefs(api("settings/alert-channels", { telegramAPI: i.value.trim() }))
+    .then((ns) => { tgApiDraft = null; barkSaved(ns); })
+    .catch((e) => statusTErr(e));
+  i.addEventListener("keydown", (e) => { if (e.key === "Enter") go.onclick(); });
+  box.replaceChildren(i, go);
+}

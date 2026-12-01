@@ -264,6 +264,10 @@ func claudeUnonboard(file string) {
 // A tier that has none follows the main model.
 var claudeTiers = []string{"opus", "sonnet", "haiku", "fable"}
 
+// ClaudeTier reports whether v is one of Claude Code's aliases
+// (claudeTiers), as a subagent's file names its model.
+func ClaudeTier(v string) bool { return slices.Contains(claudeTiers, v) }
+
 // claudeEfforts are the levels Claude Code starts with: settings.json
 // keeps the first four, max is claudeEffortEnv.
 var claudeEfforts = []string{"low", "medium", "high", "xhigh", "max"}
@@ -963,7 +967,8 @@ func claudeIn(at place) *Agent {
 	// picked since stands for another model, or none of magpie's
 	wroteAlias := func() bool {
 		m, _ := edit.GetJSON(path, "model")
-		if at.id != "" || !contains(claudeTiers, strings.TrimSuffix(m, "[1m]")) {
+		alias := strings.TrimSuffix(m, "[1m]")
+		if at.id != "" || (!contains(claudeTiers, alias) && claudeVersionedTierAlias(alias) == "") {
 			return false
 		}
 		was := strings.TrimSuffix(stashShared()[mainKey], "[1m]")
@@ -3497,7 +3502,11 @@ func claudeAsk(at place, path, u string) {
 func claudeMain(path string) string {
 	env := func(k string) string { v, _ := edit.GetJSON(path, "env."+k); return v }
 	m, _ := edit.GetJSON(path, "model")
-	if t := strings.TrimSuffix(m, "[1m]"); contains(claudeTiers, t) {
+	t := strings.TrimSuffix(m, "[1m]")
+	if !contains(claudeTiers, t) {
+		t = claudeVersionedTierAlias(t)
+	}
+	if t != "" {
 		m = env(tierEnv(t))
 	}
 	if m == "" {
@@ -3508,6 +3517,19 @@ func claudeMain(path string) string {
 	}
 	m, _ = tierAt(claudeReadOwn(m))
 	return m
+}
+
+// Claude Code 2.1.316 migrates tier aliases to dated model names once. Only
+// those exact family/version/date spellings still name their tier in magpie.
+var claudeVersionedTierAliasRE = lazyre.New(`^(opus|sonnet|haiku|fable)-[0-9]+(?:-[0-9]+)?-[0-9]{8}$`)
+
+func claudeVersionedTierAlias(model string) string {
+	model = strings.TrimSuffix(model, "[1m]")
+	m := claudeVersionedTierAliasRE.FindStringSubmatch(strings.ToLower(model))
+	if len(m) != 2 {
+		return ""
+	}
+	return m[1]
 }
 
 // claudeReadOwn is a model as settings.json says it, read as magpie serves

@@ -145,6 +145,7 @@ func TestSettingsSaveKeepsWhatItDoesNotSend(t *testing.T) {
 		ModelHeaders:         map[string]map[string]string{"p/m": {"X-Endpoint": "ep-1"}},
 		ModelSystemPrompts:   map[string]string{"p/m": "Answer in Chinese."},
 		ModelTiers:           map[string]string{"p/m": "ultrafast"},
+		ModelUpstreams:       map[string]string{"p/m": "deepinfra/fp4"},
 		ModelEffortOverrides: map[string][]string{"p/m": {"low", "high"}},
 		ModelFastOffered:     map[string]bool{"p/m": true},
 		RedactRules:          []redact.Rule{{Kind: "prefix", Prefix: "oc_sk_"}},
@@ -261,8 +262,12 @@ func TestSettingsSaveKeepsWhatItDoesNotSend(t *testing.T) {
 	// routes (plugins#1346); a theme save sends the browser's zone and
 	// changes neither time
 	was.ClockZones = map[string]string{settings.ClockBarkDaily: "Asia/Tokyo", settings.ClockCodexWarmOf("me@example.com"): "America/New_York"}
-	// and Telegram and Discord theirs (settings/alert-channels)
+	// and Telegram, Discord and Pushover theirs (settings/alert-channels)
 	was.TelegramToken, was.TelegramChat, was.DiscordWebhook = "1:kept", "12345", "https://discord.com/api/webhooks/1/kept"
+	was.PushoverToken, was.PushoverUser = "aKeptPushoverTokenForTests0001", "uKeptPushoverUserKeyForTest001"
+	was.TelegramAPI = "https://tg.example.com/bot-api"
+	// and the update webhook a container calls, its own (settings/update-hook)
+	was.UpdateHook, was.UpdateHookToken = "http://watchtower:8080/v1/update?key=kept", "kept-watchtower-token"
 	// the Routing groups page's defaults for every group (groups/defaults)
 	was.GroupSink, was.GroupFirstToken, was.GroupPatience = true, 30, 120
 	if err := settings.Save(was); err != nil {

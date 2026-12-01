@@ -126,8 +126,10 @@ func GetTOMLTable(path, name string) (map[string]string, error) {
 	return out, nil
 }
 
-// SetTOMLTable replaces table `name` with the given keys, or appends it.
-// An existing array table with that name is rejected.
+// SetTOMLTable replaces table `name` with the given keys where it is, the
+// comments after its last key kept, or adds it at the end of the file, but
+// before a block a comment leads into there (tomlTail). An existing array
+// table with that name is rejected.
 //
 // A key whose value is an Inline table is merged into the spelling the file
 // already has for it, rather than written inline beside it, which would
@@ -169,15 +171,20 @@ func SetTOMLTable(path, name string, kvs ...KV) error {
 		}
 		block = append(block, kv.Path+" = "+tomlLiteral(kv.Value))
 	}
+	// the comments after the table's last key lead into the next header,
+	// and stay where they are
 	from, to := table.from, table.to
+	if from >= 0 {
+		to = tomlLead(lines, table)
+	}
 	var out []string
 	if from < 0 {
-		out = trimBlank(lines)
-		if len(out) > 0 {
-			out = append(out, "")
+		// new: at the end, but never after a block a comment leads into
+		doc, err := parseTOMLFile(lines)
+		if err != nil {
+			return fmt.Errorf("%s: %w", path, err)
 		}
-		out = append(out, block...)
-		out = append(out, "")
+		out = tomlInsert(lines, tomlTail(lines, doc, nil), block)
 	} else {
 		out = append(out, lines[:from]...)
 		out = append(out, block...)
@@ -237,8 +244,9 @@ func tomlKeyNamed(table tomlTableSpan, name string) tomlKeySpan {
 
 // SetTOMLKey sets one key of table `name` and leaves the table's other
 // lines as they are. Replacing a value preserves its surrounding whitespace
-// and trailing comment. New keys go after the last complete value; missing
-// tables are appended, while an array table with the same name is rejected.
+// and trailing comment. New keys go after the last complete value; a missing
+// table is added as SetTOMLTable adds one, while an array table with the
+// same name is rejected.
 func SetTOMLKey(path, name, key string, value any) error {
 	raw, err := Read(path)
 	if err != nil {
@@ -255,16 +263,17 @@ func SetTOMLKey(path, name, key string, value any) error {
 // names it, quotes taken off) is set, and a new one is written as `spelled`.
 func setTOMLKeyLines(lines []string, name, key, spelled string, value any) ([]string, error) {
 	line := spelled + " = " + tomlLiteral(value)
-	table, err := parseTOMLTable(lines, name)
+	doc, err := parseTOMLFile(lines)
+	if err != nil {
+		return nil, err
+	}
+	table, err := tomlOrdinaryTable(doc.tables, name)
 	if err != nil {
 		return nil, err
 	}
 	if table.from < 0 {
-		out := trimBlank(lines)
-		if len(out) > 0 {
-			out = append(out, "")
-		}
-		return append(out, "["+name+"]", line, ""), nil
+		// new: at the end, but never after a block a comment leads into
+		return tomlInsert(lines, tomlTail(lines, doc, nil), []string{"[" + name + "]", line}), nil
 	}
 	from, to := table.from+1, table.from+1
 	for _, kv := range table.keys {
@@ -301,10 +310,14 @@ func DelTOMLKey(path, name, key string) error {
 			at = kv.to
 		}
 	}
-	out = append(out, lines[at:table.to]...)
+	// the comments after the table's last key lead into the next header:
+	// they are not what keeps the table, and stay as they are
+	// (at is never past it: the key taken out is the last one at most)
+	lead := tomlLead(lines, table)
+	out = append(out, lines[at:lead]...)
 	for _, line := range out[table.from+1:] {
-		if strings.TrimSpace(line) != "" {
-			out = append(out, lines[table.to:]...)
+		if strings.TrimSpace(line) != "" && !IsNote(line) {
+			out = append(out, lines[lead:]...)
 			return writeTOML(path, out)
 		}
 	}
@@ -312,7 +325,8 @@ func DelTOMLKey(path, name, key string) error {
 }
 
 // DelTOMLTable removes table `name` (header and body) if present.
-// Child table and array-table blocks are outside that range and remain.
+// Child table and array-table blocks are outside that range and remain, and
+// so do the comments after its last key, which lead into the next header.
 func DelTOMLTable(path, name string) error {
 	raw, err := Read(path)
 	if err != nil || raw == nil {
@@ -323,10 +337,12 @@ func DelTOMLTable(path, name string) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
-	from, to := table.from, table.to
+	from := table.from
 	if from < 0 {
 		return nil
 	}
+	// the comments after its last key lead into the next header, and stay
+	to := tomlLead(lines, table)
 	// Take the blank lines before the header with it so no gap is left.
 	for from > 0 && strings.TrimSpace(lines[from-1]) == "" {
 		from--
@@ -519,6 +535,11 @@ func parseTOMLTable(lines []string, name string) (tomlTableSpan, error) {
 	if err != nil {
 		return tomlTableSpan{}, err
 	}
+	return tomlOrdinaryTable(tables, name)
+}
+
+// tomlOrdinaryTable is parseTOMLTable of tables already parsed.
+func tomlOrdinaryTable(tables []tomlTableSpan, name string) (tomlTableSpan, error) {
 	if table, ok := tomlTableNamed(tables, name); ok {
 		if table.array {
 			return tomlTableSpan{}, fmt.Errorf("line %d, column %d: %q is an array table, expected an ordinary table", table.from+1, table.column, name)
@@ -824,6 +845,24 @@ func validateTOML(data []byte) error {
 	return nil
 }
 
+// tomlLead is where the comments after block's body start: the first line
+// past its last key (past its header, when it has none) that isn't blank,
+// or block.to when only blank lines are left there. Those comments lead
+// into the next header, as another tool's comment-delimited block in Kimi
+// Code's config.toml does (# moshi-hook: managed Kimi hook - do not edit,
+// kimi-plugin-cc's # === BEGIN ... ===), so a table taken out or written
+// again ends here and they stay (#5614).
+func tomlLead(lines []string, block tomlTableSpan) int {
+	from := block.from + 1
+	if n := len(block.keys); n > 0 && block.keys[n-1].to > from {
+		from = block.keys[n-1].to
+	}
+	for from < block.to && strings.TrimSpace(lines[from]) == "" {
+		from++
+	}
+	return from
+}
+
 func trimBlank(lines []string) []string {
 	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
 		lines = lines[:len(lines)-1]
@@ -913,26 +952,40 @@ type Table struct {
 	KVs  []KV
 }
 
-// SetTOMLTables replaces every ordinary or array table whose name begins with
-// one of the prefixes by the given tables, appended at the end in one write: a set of
-// tables magpie owns as a whole (one per model of its catalog), which would
-// otherwise be rewritten once per table. With no tables it only removes.
+// SetTOMLTables makes the ordinary and array tables whose names begin with
+// one of the prefixes the given tables, in one write: a set of tables magpie
+// owns as a whole (one per model of its catalog), which would otherwise be
+// rewritten once per table. With no tables it only removes. See
+// SetTOMLTablesMatching for where each one goes.
 func SetTOMLTables(path string, prefixes []string, tables []Table) error {
 	return SetTOMLTablesMatching(path, nil, prefixes, tables)
 }
 
-// SetTOMLTablesMatching replaces tables whose names are exact matches or
-// begin with one of prefixes, then appends the given tables in one write.
+// SetTOMLTablesMatching makes the tables whose names are exact matches or
+// begin with one of prefixes the given tables, in one write.
+//
+// Each given table already in the file is written again where it is, and
+// one no longer given is taken out; the comments after a table's last key
+// stay, as they lead into the next header (#5614). A given table new to the
+// file goes right after the last of these tables, else where tomlTail says.
+// One that sits after where tomlTail says, which every write before this put
+// there, is moved before it once, and stays there from then on. Nothing of
+// magpie's is moved to the end of the file: a tool that keeps a
+// block of its own at the end and checks that it is the file's tail
+// (moshi-hook's "# moshi-hook: managed Kimi hook - do not edit" in Kimi
+// Code's config.toml, @CNSA0422 on X) found magpie's tables after it on
+// every sync, said "kimi: hooks out of date" and wrote its block again.
 func SetTOMLTablesMatching(path string, names, prefixes []string, tables []Table) error {
 	raw, err := Read(path)
 	if err != nil {
 		return err
 	}
 	lines := splitLines(string(raw))
-	blocks, err := parseTOMLTables(lines)
+	doc, err := parseTOMLFile(lines)
 	if err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
+	blocks := doc.tables
 	owned := func(name string) bool {
 		for _, n := range names {
 			if name == n {
@@ -946,40 +999,149 @@ func SetTOMLTablesMatching(path string, names, prefixes []string, tables []Table
 		}
 		return false
 	}
+	given := map[string]int{}
+	for i, t := range tables {
+		if _, ok := given[t.Name]; !ok {
+			given[t.Name] = i
+		}
+	}
+	placed := make([]bool, len(tables))
+	tail := tomlTail(lines, doc, owned)
 	top := len(lines)
 	if len(blocks) > 0 {
 		top = blocks[0].from
 	}
 	out := append([]string{}, lines[:top]...)
-	drop, found := false, false
+	// at is where the given tables new to the file go: past the body of
+	// the last owned table, before the comments after it
+	at, found, gap := -1, false, false
 	for _, block := range blocks {
-		was := drop
-		drop = owned(block.name)
-		if drop {
-			found = true
-			out = trimBlank(out)
-		} else if was && len(out) > 0 {
-			out = append(out, "")
-		}
-		if !drop {
+		if !owned(block.name) {
+			if gap && len(out) > 0 {
+				out = append(out, "")
+			}
+			gap = false
 			out = append(out, lines[block.from:block.to]...)
+			continue
+		}
+		found = true
+		past := block.from >= tail
+		if i, ok := given[block.name]; ok && !placed[i] && !block.array && !past {
+			// written again where it is, after whatever was above it
+			placed[i] = true
+			if n := len(out); n > 0 && !tomlBlankOrComment(out[n-1]) {
+				out = append(out, "")
+			}
+			out = append(out, tomlTableLines(tables[i])...)
+		} else {
+			out = trimBlank(out)
+		}
+		if !past {
+			at = len(out)
+		}
+		gap = true
+		if lead := tomlLead(lines, block); lead < block.to {
+			if len(out) > 0 {
+				out = append(out, "")
+			}
+			out = append(out, lines[lead:block.to]...)
+			gap = false
 		}
 	}
 	if !found && len(tables) == 0 {
 		return nil
 	}
-	out = trimBlank(out)
-	for _, t := range tables {
-		if len(out) > 0 {
-			out = append(out, "")
-		}
-		out = append(out, "["+t.Name+"]")
-		for _, kv := range t.KVs {
-			out = append(out, kv.Path+" = "+tomlLiteral(kv.Value))
+	var fresh [][]string
+	for i, t := range tables {
+		if !placed[i] {
+			fresh = append(fresh, tomlTableLines(t))
 		}
 	}
+	if at < 0 {
+		// nothing of these before tail: out is lines as they were up to it
+		at = tail
+	}
+	if len(fresh) > 0 {
+		out = tomlInsert(out, at, fresh...)
+	}
+	out = trimBlank(out)
 	if len(out) > 0 {
 		out = append(out, "")
 	}
 	return writeTOML(path, out)
+}
+
+// tomlTableLines is t as written: its header, then each key.
+func tomlTableLines(t Table) []string {
+	out := []string{"[" + t.Name + "]"}
+	for _, kv := range t.KVs {
+		out = append(out, kv.Path+" = "+tomlLiteral(kv.Value))
+	}
+	return out
+}
+
+// tomlBlankOrComment says whether line is blank or a comment of its own.
+func tomlBlankOrComment(line string) bool {
+	s := strings.TrimSpace(line)
+	return s == "" || strings.HasPrefix(s, "#")
+}
+
+// tomlTail is the line a table new to the file goes before: the end of the
+// file, or, when a comment leads straight into a header, the first line of
+// the last such comment. Such a comment is how a tool marks a block of
+// its own (moshi-hook's "# moshi-hook: managed Kimi hook - do not edit",
+// kimi-plugin-cc's "# === BEGIN ... ===" in Kimi Code's config.toml), and
+// moshi-hook wants its block to stay the file's tail. So a new table goes
+// before the last header a comment leads into, and everything from that
+// comment to the end of the file stays as it was. The comment is the run of
+// comment lines right above the header, with no blank line between, after
+// the previous table's last key; magpie's own notes are not one, and
+// neither is the comment over a table skip says is magpie's.
+func tomlTail(lines []string, doc tomlFile, skip func(string) bool) int {
+	for i := len(doc.tables) - 1; i >= 0; i-- {
+		if skip != nil && skip(doc.tables[i].name) {
+			continue
+		}
+		prev := doc.root
+		prev.from = -1
+		if i > 0 {
+			prev = doc.tables[i-1]
+		}
+		floor := prev.from + 1
+		if n := len(prev.keys); n > 0 && prev.keys[n-1].to > floor {
+			floor = prev.keys[n-1].to
+		}
+		j := doc.tables[i].from
+		for j > floor {
+			s := strings.TrimSpace(lines[j-1])
+			if !strings.HasPrefix(s, "#") || IsNote(s) {
+				break
+			}
+			j--
+		}
+		if j < doc.tables[i].from {
+			return j
+		}
+	}
+	return len(lines)
+}
+
+// tomlInsert is lines with tables put in before line at, one blank line
+// around each.
+func tomlInsert(lines []string, at int, tables ...[]string) []string {
+	out := trimBlank(append([]string{}, lines[:at]...))
+	for _, t := range tables {
+		if len(out) > 0 {
+			out = append(out, "")
+		}
+		out = append(out, t...)
+	}
+	rest := lines[at:]
+	for len(rest) > 0 && strings.TrimSpace(rest[0]) == "" {
+		rest = rest[1:]
+	}
+	if len(rest) == 0 {
+		return append(out, "")
+	}
+	return append(append(out, ""), rest...)
 }
