@@ -2202,7 +2202,7 @@ func modelCooledDown(why string, body []byte) bool {
 // model it limited (modelNamed), or Antigravity's quota of the model's
 // pool is used up (antigravityPoolSpent).
 func modelLimited(c candidate, why string, body []byte) bool {
-	return modelCooledDown(why, body) || modelNamed(c, why, body) || antigravityPoolSpent(c, why, body)
+	return modelCooledDown(why, body) || modelNamed(c, why, body) || antigravityPoolSpent(c, why, body) || thisModelRateLimited(c, why, body)
 }
 
 // antigravityPoolQuota is Antigravity's refusal of a model whose quota pool
