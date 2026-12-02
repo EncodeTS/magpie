@@ -204,7 +204,7 @@ func (s *Server) budgetFitOpts(p provider.Provider, to provider.Protocol, convKe
 			dropTrigger: refitTarget,
 		}
 	} else {
-		hardCap, perImg := knownBodyCap(p, to, body)
+		hardCap := knownBodyCap(p, to, body)
 		n := s.bodyCaps.of(bodyCapKey(p, to))
 		if hardCap > 0 {
 			opts.hardCap = hardCap
@@ -220,9 +220,8 @@ func (s *Server) budgetFitOpts(p provider.Provider, to provider.Protocol, convKe
 			opts.protTarget = minPositive(opts.protTarget, capRoom(n))
 			opts.dropTrigger = minPositive(opts.dropTrigger, capNear(n))
 		}
-		opts.perImageMax = perImg
 	}
-	if (opts.hardCap > 0 || opts.perImageMax > 0) && s.imageStickies.hasConv(p.ID, to, convKey) {
+	if opts.hardCap > 0 && s.imageStickies.hasConv(p.ID, to, convKey) {
 		opts.stickyTier = func(msgIdx int, hash [sha256.Size]byte) int {
 			return s.imageStickies.get(p.ID, to, convKey, msgIdx, hash)
 		}
@@ -231,14 +230,31 @@ func (s *Server) budgetFitOpts(p provider.Provider, to provider.Protocol, convKe
 	return opts
 }
 
+// normalizeChatMedia converts image media types rejected by a Chat upstream
+// (currently image/gif on Copilot Gemini models, which returns HTTP 400
+// "image media type not supported") into PNG frame 0 before byte budgeting.
+// Same-API Copilot Auto repicks rewrite body's model before forwardOnce so
+// modelOf(body) matches what signing sends.
+func normalizeChatMedia(ctx context.Context, p provider.Provider, to provider.Protocol, path string, body []byte) []byte {
+	if countsTokens(path) || to != provider.Chat || !copilotAccount(p) {
+		return body
+	}
+	model := modelOf(body)
+	if !strings.Contains(strings.ToLower(model), "gemini") && model != provider.CopilotAuto {
+		return body
+	}
+	return transcodeChatGIFsToPNG(ctx, body)
+}
+
 // withinCap is body as it goes to p: fitted under any built-in endpoint cap or
 // learned provider cap when body comes near it, returning any sticky tier updates
 // to commit if the upstream responds with success.
 func (s *Server) withinCap(ctx context.Context, p provider.Provider, to provider.Protocol, path, convKey string, body []byte) ([]byte, []stickyTierUpdate) {
+	body = normalizeChatMedia(ctx, p, to, path, body)
 	out, left, updates := s.capFit(ctx, p, to, path, convKey, body)
 	if left > 0 {
 		capBytes := s.bodyCaps.of(bodyCapKey(p, to))
-		if hard, _ := knownBodyCap(p, to, body); hard > 0 && (capBytes == 0 || hard < capBytes) {
+		if hard := knownBodyCap(p, to, body); hard > 0 && (capBytes == 0 || hard < capBytes) {
 			capBytes = hard
 		}
 		log.Printf("%s: the request is %s, over the %s it takes in one request; the %d oldest images left out (%s)", p.Name, mb(len(body)), mb(capBytes), left, mb(len(out)))
@@ -255,17 +271,13 @@ func (s *Server) capFit(ctx context.Context, p provider.Provider, to provider.Pr
 		return body, 0, nil
 	}
 	opts := s.budgetFitOpts(p, to, convKey, body, 0, imageProvenanceOf(ctx))
-	if opts.stickyTier == nil && opts.hardCap <= 0 && opts.perImageMax <= 0 {
+	if opts.stickyTier == nil && opts.hardCap <= 0 {
 		return body, 0, nil
 	}
-	if opts.hardCap > 0 || opts.perImageMax > 0 {
+	if opts.hardCap > 0 {
 		opts.onFail = func(reason string, totalImgs, protImgs int, elapsed time.Duration) {
-			capShown := opts.hardCap
-			if capShown <= 0 || reason == "over_per_image_cap" {
-				capShown = opts.perImageMax
-			}
 			log.Printf("%s: image budget could not fit %s under %s (%s; imgs=%d prot=%d elapsed=%dms)",
-				p.Name, mb(len(body)), mb(capShown), reason, totalImgs, protImgs, elapsed.Milliseconds())
+				p.Name, mb(len(body)), mb(opts.hardCap), reason, totalImgs, protImgs, elapsed.Milliseconds())
 		}
 	}
 	out, left, updates, ok := fitImageBudgetWithOptions(to, body, opts)
@@ -289,10 +301,8 @@ func (s *Server) refitOverCap(ctx context.Context, p provider.Provider, to provi
 			return res, nil
 		}
 		b := peekError(res)
-		// body as it came is never smaller than what was sent: a page
-		// to a small one is ruled out before body is fitted
 		page := !byteCapRefusal(res.StatusCode, b)
-		if page && !pageOverSize(res.StatusCode, b, len(body)) {
+		if page && !pageOverSize(res.StatusCode, b, pageCapLeast) {
 			return res, nil
 		}
 		sent := sentLenOf(ctx)
@@ -316,20 +326,25 @@ func (s *Server) refitOverCap(ctx context.Context, p provider.Provider, to provi
 			n = s.bodyCaps.learn(key, n)
 		}
 		target := capRoom(n)
-		if hardCap, _ := knownBodyCap(p, to, body); hardCap > 0 && hardCap < target {
+		if hardCap := knownBodyCap(p, to, body); hardCap > 0 && hardCap < target {
 			target = hardCap * 4 / 5
 		}
 		fitBody, fitCtx := s.withinImageCapCtx(ctx, p, to, path, body)
+		fitBody = normalizeChatMedia(fitCtx, p, to, path, fitBody)
 		fitProv := imageProvenanceOf(fitCtx)
 		opts := s.budgetFitOpts(p, to, convKey, fitBody, target, fitProv)
 		fitted, left, updates, nextProv, ok := fitImageBudgetWithProvenance(to, fitBody, opts)
 		if !ok || len(fitted) >= sent {
 			res.Body.Close()
-			capVal := statedCap(b, len(body))
-			if capVal == 0 {
-				capVal, _ = knownBodyCap(p, to, body)
+			reqSize := sent
+			if reqSize == 0 {
+				reqSize = len(fitBody)
 			}
-			return overCap(res, b, p, len(body), capVal, historyImagesCount(to, body, imageProvenanceOf(ctx)), page), nil
+			capVal := statedCap(b, reqSize)
+			if capVal == 0 {
+				capVal = knownBodyCap(p, to, fitBody)
+			}
+			return overCap(res, b, p, reqSize, capVal, historyImagesCount(to, fitBody, fitProv), page), nil
 		}
 		if left > 0 {
 			log.Printf("%s refused a request of %s (HTTP %d: %s); asking again with the %d oldest images left out (%s)", p.Name, mb(sent), res.StatusCode, provider.APIError(b, ""), left, mb(len(fitted)))
@@ -341,6 +356,9 @@ func (s *Server) refitOverCap(ctx context.Context, p provider.Provider, to provi
 		if nextProv != nil {
 			fitCtx = withImageProvenance(fitCtx, nextProv)
 		}
+		// fitted was already normalized/trimmed for the previous model; do not
+		// restart from it if signing repicks a different Auto model mid-retry.
+		fitCtx = context.WithValue(fitCtx, autoSignRestartKey{}, true)
 		if res, err = s.forwardOnce(fitCtx, p, to, path, fitted, in); err != nil {
 			return res, err
 		}
@@ -355,15 +373,21 @@ func (s *Server) refitOverCap(ctx context.Context, p provider.Provider, to provi
 		if sent == 0 {
 			sent = s.capSent(ctx, p, to, path, convKey, body)
 		}
-		if !page || pageOverSize(res.StatusCode, b, len(body)) && sent >= pageCapLeast {
+		if !page || pageOverSize(res.StatusCode, b, sent) {
 			// refused as often as it was asked smaller: said as a 413, so
 			// Codex's compaction asks as text (summaryTooLarge)
 			res.Body.Close()
-			capVal := statedCap(b, len(body))
-			if capVal == 0 {
-				capVal, _ = knownBodyCap(p, to, body)
+			reqSize := sent
+			if reqSize == 0 {
+				reqSize = len(body)
 			}
-			return overCap(res, b, p, len(body), capVal, historyImagesCount(to, body, imageProvenanceOf(ctx)), page), nil
+			capVal := statedCap(b, reqSize)
+			if capVal == 0 {
+				capVal = knownBodyCap(p, to, body)
+			}
+			fitBody, fitCtx := s.withinImageCapCtx(ctx, p, to, path, body)
+			fitBody = normalizeChatMedia(fitCtx, p, to, path, fitBody)
+			return overCap(res, b, p, reqSize, capVal, historyImagesCount(to, fitBody, imageProvenanceOf(fitCtx)), page), nil
 		}
 	}
 	return res, nil
@@ -372,6 +396,7 @@ func (s *Server) refitOverCap(ctx context.Context, p provider.Provider, to provi
 // capSent is how many bytes forwardOnce sent for body.
 func (s *Server) capSent(ctx context.Context, p provider.Provider, to provider.Protocol, path, convKey string, body []byte) int {
 	fitBody, fitCtx := s.withinImageCapCtx(ctx, p, to, path, codexImagesFit(p, to, body))
+	fitBody = normalizeChatMedia(fitCtx, p, to, path, fitBody)
 	was, _, _ := s.capFit(fitCtx, p, to, path, convKey, fitBody)
 	return len(was)
 }

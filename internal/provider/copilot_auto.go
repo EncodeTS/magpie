@@ -373,6 +373,41 @@ func (p Provider) AutoNext(ctx context.Context) string {
 	return a.Model
 }
 
+// ResolveAutoNext resolves Copilot Auto's next pick in a single lookup for a
+// request ctx already carrying an Auto session, returning the bound ctx and
+// model. Non-Auto requests return (ctx, "", false, nil).
+func (p Provider) ResolveAutoNext(ctx context.Context) (context.Context, string, bool, error) {
+	if _, ok := ctx.Value(copilotAutoKey{}).(copilotAutoSession); !ok || p.Account == nil || p.Account.auto == nil {
+		return ctx, "", false, nil
+	}
+	a, err := p.Account.auto(p.Via(ctx))
+	if err != nil {
+		return ctx, "", true, err
+	}
+	return context.WithValue(ctx, copilotAutoKey{}, a), a.Model, true, nil
+}
+
+type autoSignedState struct {
+	session  copilotAutoSession
+	model    string
+	repicked bool
+}
+
+type autoSignedKey struct{}
+
+// WithAutoSigned attaches a request-local probe so callers can observe whether
+// copilotAutoSign repicked a fresh Auto session during signing (independent of
+// optional WithAutoPicks route telemetry).
+func WithAutoSigned(ctx context.Context) (context.Context, func(base context.Context) (context.Context, string, bool)) {
+	st := &autoSignedState{}
+	return context.WithValue(ctx, autoSignedKey{}, st), func(base context.Context) (context.Context, string, bool) {
+		if !st.repicked || st.model == "" {
+			return base, st.model, false
+		}
+		return context.WithValue(base, copilotAutoKey{}, st.session), st.model, true
+	}
+}
+
 // CopilotRefusal is Copilot saying the account may not call the model it
 // was asked for, which Auto, having picked it, picks another for.
 func CopilotRefusal(body []byte) bool { return copilotNotServed.Match(body) }
@@ -410,6 +445,11 @@ func copilotAutoSign(ctx context.Context, app copilotApp, req *http.Request, bod
 	SetBody(req, nb)
 	if a.Token != "" {
 		req.Header.Set("Copilot-Session-Token", a.Token)
+	}
+	if st, ok := ctx.Value(autoSignedKey{}).(*autoSignedState); ok {
+		st.session = a
+		st.model = a.Model
+		st.repicked = true
 	}
 	notePick(ctx, a, req)
 	return a.Model, nil

@@ -7191,12 +7191,20 @@ func (s *Server) forward(ctx context.Context, p provider.Provider, to provider.P
 			if !p.Retry(ctx, body, res.StatusCode, b) {
 				break
 			}
-			if m := p.AutoNext(ctx); m != "" && !slices.Contains(s.usable(p, m), to) {
-				// Auto's next pick isn't served on this API (gpt-4.1 on
-				// chat alone, after gpt-5.3-codex on /responses, #256): the
-				// refusal is passed on, and the request made again for it
-				// on its own API (the candidates' loop)
-				break
+			nextCtx, nextModel, isAuto, rerr := p.ResolveAutoNext(ctx)
+			if rerr != nil {
+				return nil, rerr
+			}
+			if isAuto {
+				if !slices.Contains(s.usable(p, nextModel), to) {
+					// Auto's next pick isn't served on this API (gpt-4.1 on
+					// chat alone, after gpt-5.3-codex on /responses, #256): the
+					// refusal is passed on, and the request made again for it
+					// on its own API (the candidates' loop)
+					break
+				}
+				ctx = nextCtx
+				body = rewriteModel(body, nextModel)
 			}
 			if res, err = s.forwardOnce(ctx, p, to, path, body, in); err != nil || res.StatusCode != http.StatusForbidden && res.StatusCode != http.StatusBadRequest {
 				return res, err
@@ -7225,9 +7233,12 @@ func (s *Server) forward(ctx context.Context, p provider.Provider, to provider.P
 	return res, err
 }
 
+type autoSignRestartKey struct{}
+
 // forwardOnce is one request to the provider, as forward makes it.
 func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provider.Protocol, path string, body []byte, in http.Header) (*http.Response, error) {
 	reqCtx := ctx
+	rawBody := body
 	ctx = s.metered(p.Via(ctx), p, "")
 	body = deepseekToolPatterns(p, to, body)
 	body = grokToolPatterns(p, to, body)
@@ -7550,8 +7561,23 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 		passOnUA(req, ua)
 		markSearching(ctx, req)
 	}
-	if err := p.Sign(ctx, req, to, body); err != nil {
+	signCtx, autoSigned := provider.WithAutoSigned(ctx)
+	if err := p.Sign(signCtx, req, to, body); err != nil {
 		return nil, err
+	}
+	if nextCtx, signedModel, repicked := autoSigned(reqCtx); repicked && signedModel != "" && signedModel != modelOf(body) {
+		provider.LetGo(req)
+		if reqCtx.Value(autoSignRestartKey{}) == nil && slices.Contains(s.usable(p, signedModel), to) {
+			// Signing repicked a fresh Auto model after the bound session went stale;
+			// restart forwardOnce from rawBody so tool shapes, image caps, GIF
+			// transcoding, and 5 MiB fitting all run cleanly for signedModel.
+			nextCtx = context.WithValue(nextCtx, autoSignRestartKey{}, true)
+			return s.forwardOnce(nextCtx, p, to, path, rewriteModel(rawBody, signedModel), in)
+		}
+		return nil, fmt.Errorf("copilot auto repicked %s during signing; cannot send %s body on %s", signedModel, modelOf(body), to)
+	}
+	if req.ContentLength > 0 {
+		noteSentLen(ctx, int(req.ContentLength))
 	}
 	// the turn's routing goes on to the account that was given it, as
 	// Codex's own client sends it (codex_turnstate.go)

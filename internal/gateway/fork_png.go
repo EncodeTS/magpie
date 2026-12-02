@@ -6,6 +6,8 @@ import (
 	"errors"
 	"hash/crc32"
 	"image"
+	"image/draw"
+	"image/gif"
 	"image/jpeg"
 	"image/png"
 	"math"
@@ -230,6 +232,37 @@ func decodeBoundedImage(raw []byte, mime string, decodeUsed *int64) (image.Image
 		format = decFmt
 	}
 	return img, format, rgbaBytes, nil
+}
+
+// gifCanvasAdmission checks a GIF's logical screen dimensions against the
+// cumulative decode budget without decoding pixel data, so cache hits and
+// cold decodes enforce the exact same admission cap.
+func gifCanvasAdmission(raw []byte, decodeUsed *int64) (w, h int, rgbaBytes int64, err error) {
+	cfg, err := gif.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	rgbaBytes, err = checkDecodeBudget(cfg.Width, cfg.Height, decodeUsed)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	return cfg.Width, cfg.Height, rgbaBytes, nil
+}
+
+// decodeGIFFrame0 decodes frame 0 of a GIF and composites sub-frame offsets
+// onto a transparent logical canvas when frame 0 does not fill (0, 0)-(w, h).
+func decodeGIFFrame0(raw []byte, w, h int) (image.Image, error) {
+	img, err := gif.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	canvasRect := image.Rect(0, 0, w, h)
+	if img.Bounds() != canvasRect {
+		canvas := image.NewNRGBA(canvasRect)
+		draw.Draw(canvas, img.Bounds(), img, img.Bounds().Min, draw.Src)
+		return canvas, nil
+	}
+	return img, nil
 }
 
 func isOpaqueImage(img image.Image) bool {

@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"container/list"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -11,6 +12,7 @@ import (
 	"hash/crc32"
 	"image"
 	"image/color"
+	"image/gif"
 	"image/jpeg"
 	"image/png"
 	"io"
@@ -267,9 +269,6 @@ func TestForkCopilotChat5MiBBoundaryAllModels(t *testing.T) {
 	// Generate uncompressed noisy PNG so lossless stays PNG or Tier 2 converts to small JPEG.
 	rawPNG := makeTestOpaquePNG(420, 420, 9, png.NoCompression)
 	dataURL := toDataURL("image/png", rawPNG)
-	if len(rawPNG) >= copilotChatPerImageMax {
-		t.Fatalf("expected rawPNG under perImageMax, got %d", len(rawPNG))
-	}
 
 	models := []string{
 		"gemini-4-carbon",
@@ -295,7 +294,7 @@ func TestForkCopilotChat5MiBBoundaryAllModels(t *testing.T) {
 			// For gateway exact byte test, check fitImageBudget directly at 5,242,880 B and 5,242,881 B,
 			// AND test gateway with copilot/<m> accounting for "copilot/" removal!
 			directExact := makePaddedChatImageRequest(m, dataURL, copilotChatHardCap)
-			gotExact, _, ok := fitImageBudget(provider.Chat, directExact, copilotChatHardCap, copilotChatPerImageMax)
+			gotExact, _, ok := fitImageBudget(provider.Chat, directExact, copilotChatHardCap)
 			if !ok || !bytes.Equal(gotExact, directExact) {
 				t.Fatalf("exact %d B must stay byte-for-byte untouched (ok=%v, gotLen=%d)", copilotChatHardCap, ok, len(gotExact))
 			}
@@ -439,7 +438,7 @@ func TestForkImageBudgetTier1LosslessPNGMetadata(t *testing.T) {
 	body := makePaddedChatImageRequest("gemini-4-carbon", toDataURL("image/png", rawPNG), len(toDataURL("image/png", rawPNG))+2000)
 	hardCap := len(body) - 10_000 // Tier 1 lossless alone saves far more than 10 KB
 
-	out, dropped, ok := fitImageBudget(provider.Chat, body, hardCap, 0)
+	out, dropped, ok := fitImageBudget(provider.Chat, body, hardCap)
 	if !ok || dropped != 0 || len(out) > hardCap {
 		t.Fatalf("Tier 1 lossless failed: ok=%v dropped=%d len=%d hardCap=%d", ok, dropped, len(out), hardCap)
 	}
@@ -476,7 +475,7 @@ func TestForkImageBudgetTier2OpaqueJPEGvsAlphaAndHDRPreserved(t *testing.T) {
 	// 1. Opaque non-HDR PNG -> JPEG Q85 in Tier 2.
 	opaquePNG := makeTestOpaquePNG(500, 500, 22, png.BestCompression)
 	req1 := makePaddedChatImageRequest("gemini-4-carbon", toDataURL("image/png", opaquePNG), len(toDataURL("image/png", opaquePNG))+500)
-	out1, dropped1, ok1 := fitImageBudget(provider.Chat, req1, len(req1)/2, 0)
+	out1, dropped1, ok1 := fitImageBudget(provider.Chat, req1, len(req1)/2)
 	if !ok1 || dropped1 != 0 {
 		t.Fatalf("opaque Tier 2 failed: ok=%v dropped=%d", ok1, dropped1)
 	}
@@ -528,7 +527,7 @@ func TestForkImageBudgetTier2OpaqueJPEGvsAlphaAndHDRPreserved(t *testing.T) {
 	req2 := []byte(fmt.Sprintf(`{"model":"gemini-4-carbon","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}},{"type":"image_url","image_url":{"url":%q}}]}]}`,
 		toDataURL("image/png", alphaPNG), toDataURL("image/png", hdrPNG)))
 	// Force Tier 3 resize (alpha+HDR skip Tier 2).
-	out2, dropped2, ok2 := fitImageBudget(provider.Chat, req2, len(req2)*9/10, 0)
+	out2, dropped2, ok2 := fitImageBudget(provider.Chat, req2, len(req2)*9/10)
 	if !ok2 || dropped2 != 0 {
 		t.Fatalf("alpha/HDR resize failed: ok=%v dropped=%d", ok2, dropped2)
 	}
@@ -572,7 +571,7 @@ func TestForkImageBudgetTier5HistoryDropProtectsCurrentTurn(t *testing.T) {
 		`{"role":"tool","tool_call_id":"t2","content":[{"type":"image_url","image_url":{"url":%q}}]}`+
 		`]}`, histShot0, histShot1, currUserShot, currToolShot))
 
-	out, dropped, ok := fitImageBudget(provider.Chat, body, 1_800_000, 0)
+	out, dropped, ok := fitImageBudget(provider.Chat, body, 1_800_000)
 	if !ok || dropped != 2 || len(out) > 1_800_000 {
 		t.Fatalf("Tier 5 failed: ok=%v dropped=%d len=%d", ok, dropped, len(out))
 	}
@@ -639,7 +638,7 @@ func TestForkImageBudgetStepwiseRollback(t *testing.T) {
 	// and creates enough headroom for stepwise rollback to revert prot back to original!
 	hardCap := afterT1Len - 100
 
-	out, dropped, ok := fitImageBudget(provider.Chat, body, hardCap, 0)
+	out, dropped, ok := fitImageBudget(provider.Chat, body, hardCap)
 	if !ok || dropped != 0 || len(out) > hardCap {
 		t.Fatalf("rollback scenario failed: ok=%v dropped=%d len=%d hardCap=%d", ok, dropped, len(out), hardCap)
 	}
@@ -655,37 +654,42 @@ func TestForkImageBudgetStepwiseRollback(t *testing.T) {
 	}
 }
 
-func TestForkImageBudgetLRUCacheAndPerImageCap(t *testing.T) {
+func TestForkImageBudgetSingleLargeImageUnder5MiBPassesUntouched(t *testing.T) {
 	resetImageBudgetCacheForTest()
 
-	// 1030x1030 NoCompression 3-byte RGB PNG is ~3.18 MB raw (> 3 MiB copilotChatPerImageMax),
-	// while its base64 JSON is ~4.25 MB (< 5 MiB total body cap).
-	bigRawPNG := makeTestOpaquePNG(1030, 1030, 77, png.NoCompression)
-	if len(bigRawPNG) <= copilotChatPerImageMax {
+	// 1080x1080 NoCompression 3-byte RGB PNG is ~3.34 MiB raw (~4.45 MiB base64 JSON, < 5 MiB).
+	// Upstream Copilot Chat accepts >3 MiB single images whenever total wire <= 5 MiB, so
+	// the request must pass byte-for-byte untouched without preemptively degrading quality.
+	bigRawPNG := makeTestOpaquePNG(1080, 1080, 77, png.NoCompression)
+	if len(bigRawPNG) <= 3*1024*1024 {
 		t.Fatalf("fixture should exceed 3 MiB raw, got %d", len(bigRawPNG))
 	}
 	dataURL := toDataURL("image/png", bigRawPNG)
-	body := []byte(fmt.Sprintf(`{"model":"gemini-4-carbon","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}}]}]}`, dataURL))
+	body := []byte(fmt.Sprintf(`{"model":"gemini-4-neon","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}}]}]}`, dataURL))
 	if len(body) > copilotChatHardCap {
-		t.Fatalf("fixture body=%d should be under 5 MiB to specifically test perImageMax trigger", len(body))
+		t.Fatalf("fixture body=%d should be under 5 MiB", len(body))
 	}
 
-	out1, dropped1, ok1 := fitImageBudget(provider.Chat, body, copilotChatHardCap, copilotChatPerImageMax)
-	if !ok1 || dropped1 != 0 {
-		t.Fatalf("perImageMax fit failed: ok=%v dropped=%d", ok1, dropped1)
+	out, dropped, ok := fitImageBudget(provider.Chat, body, copilotChatHardCap)
+	if !ok || dropped != 0 || !bytes.Equal(out, body) {
+		t.Fatalf("expected >3 MiB single image under 5 MiB body cap to pass untouched (ok=%v dropped=%d eq=%v)", ok, dropped, bytes.Equal(out, body))
 	}
-	urls1 := extractChatDataURLs(t, out1)
-	if len(urls1) != 1 {
-		t.Fatalf("expected 1 image, got %d", len(urls1))
-	}
-	_, b64, _ := parseSupportedDataURL(urls1[0])
-	rawOut, _ := base64.StdEncoding.DecodeString(b64)
-	if len(rawOut) > copilotChatPerImageMax {
-		t.Fatalf("re-encoded image still exceeds 3 MiB perImageMax: %d", len(rawOut))
+}
+
+func TestForkImageBudgetLRUCacheReuse(t *testing.T) {
+	resetImageBudgetCacheForTest()
+
+	bigRawPNG := makeTestOpaquePNG(1030, 1030, 77, png.NoCompression)
+	dataURL := toDataURL("image/png", bigRawPNG)
+	body := makePaddedChatImageRequest("gemini-4-carbon", dataURL, copilotChatHardCap+100_000)
+
+	out1, dropped1, ok1 := fitImageBudget(provider.Chat, body, copilotChatHardCap)
+	if !ok1 || dropped1 != 0 || len(out1) > copilotChatHardCap || bytes.Equal(out1, body) {
+		t.Fatalf("expected compression under 5 MiB: ok=%v dropped=%d len=%d", ok1, dropped1, len(out1))
 	}
 
 	// Second identical request hits LRU cache and yields byte-identical JSON for prefix caching.
-	out2, dropped2, ok2 := fitImageBudget(provider.Chat, body, copilotChatHardCap, copilotChatPerImageMax)
+	out2, dropped2, ok2 := fitImageBudget(provider.Chat, body, copilotChatHardCap)
 	if !ok2 || dropped2 != 0 || !bytes.Equal(out1, out2) {
 		t.Fatalf("cache hit produced non-identical output (ok=%v dropped=%d eq=%v)", ok2, dropped2, bytes.Equal(out1, out2))
 	}
@@ -716,7 +720,7 @@ func TestForkImageBudgetSafetyGuards(t *testing.T) {
 			var used int64
 			body := []byte(fmt.Sprintf(`{"model":"gemini-4-carbon","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}}]}]}`, tc.url))
 			// Latest user message protected -> Tiers 1..4 must skip cleanly without panicking, Tier 5 cannot drop -> ok=false, body untouched.
-			out, dropped, ok := fitImageBudget(provider.Chat, body, len(body)-100, 0)
+			out, dropped, ok := fitImageBudget(provider.Chat, body, len(body)-100)
 			_ = used
 			if ok || dropped != 0 || !bytes.Equal(out, body) {
 				t.Fatalf("%s unexpectedly modified or crashed: ok=%v dropped=%d", tc.name, ok, dropped)
@@ -1069,7 +1073,6 @@ func TestForkImageBudgetSoftTargetUnreachableStillMeetsHardCap(t *testing.T) {
 		softTarget:  copilotChatSoftCap,
 		protTarget:  copilotChatHardCap,
 		dropTrigger: copilotChatHardCap,
-		perImageMax: copilotChatPerImageMax,
 	})
 	if !ok {
 		t.Fatalf("expected ok=true when total <= hardCap despite exceeding softTarget")
@@ -1106,7 +1109,6 @@ func TestForkImageBudgetProtectedLosslessBeforeHistoryTouch(t *testing.T) {
 		softTarget:  copilotChatSoftCap,
 		protTarget:  copilotChatHardCap,
 		dropTrigger: copilotChatHardCap,
-		perImageMax: copilotChatPerImageMax,
 	})
 	if !ok || dropped != 0 || len(out) > copilotChatSoftCap {
 		t.Fatalf("Pass 0 protected lossless failed: ok=%v dropped=%d len=%d softCap=%d", ok, dropped, len(out), copilotChatSoftCap)
@@ -1198,7 +1200,6 @@ func TestForkImageBudgetFourLargeProtectedPNGsFitFastUnder5MiB(t *testing.T) {
 		softTarget:  copilotChatSoftCap,
 		protTarget:  copilotChatHardCap,
 		dropTrigger: copilotChatHardCap,
-		perImageMax: copilotChatPerImageMax,
 		prov:        prov,
 	})
 
@@ -1249,7 +1250,6 @@ func TestForkImageBudgetDropsOldHistoryBeforeLossyProtected(t *testing.T) {
 		softTarget:  copilotChatSoftCap,
 		protTarget:  copilotChatHardCap,
 		dropTrigger: copilotChatHardCap,
-		perImageMax: copilotChatPerImageMax,
 	})
 	if !ok || len(out) > copilotChatHardCap {
 		t.Fatalf("expected fit under 5 MiB: ok=%v len=%d", ok, len(out))
@@ -1297,7 +1297,6 @@ func TestForkImageBudgetProtectedDecodeNotStarvedByHistoryDecodeBudget(t *testin
 		softTarget:      copilotChatSoftCap,
 		protTarget:      copilotChatHardCap,
 		dropTrigger:     copilotChatHardCap,
-		perImageMax:     copilotChatPerImageMax,
 		prov:            &imageProvenance{roles: roles},
 		historyDeadline: 30 * time.Second,
 	})
@@ -1376,56 +1375,10 @@ func TestForkImageBudgetProtectedRescueSurvivesExpiredHistoryDeadline(t *testing
 		softTarget:      copilotChatSoftCap,
 		protTarget:      copilotChatHardCap,
 		dropTrigger:     copilotChatHardCap,
-		perImageMax:     copilotChatPerImageMax,
 		historyDeadline: time.Nanosecond,
 	})
 	if !ok || dropped != 0 || len(out) > copilotChatHardCap {
 		t.Fatalf("protected rescue failed after expired history deadline: ok=%v dropped=%d len=%d", ok, dropped, len(out))
-	}
-}
-
-func TestForkImageBudgetHistoryWorkDoesNotSpendProtectedRescueBudget(t *testing.T) {
-	resetImageBudgetCacheForTest()
-	// Request requires BOTH protected Phase A (prot0 > 3 MiB raw) AND protected Pass 3
-	// (prot1 + prot2 + text still > 5 MiB after Phase A and history passes).
-	// Simulate an intervening history encode that overruns wall clock by 10s (> 3s rescueBudget):
-	// Pass 3 must still receive the remaining protected budget and succeed.
-	histURL := toDataURL("image/png", makeTexturedOpaquePNG(900, 900, 901, png.DefaultCompression))
-	prot0URL := toDataURL("image/png", makeTestOpaquePNG(1030, 1030, 65, png.NoCompression))
-	prot1URL := toDataURL("image/png", makeTexturedOpaquePNG(1254, 1254, 903, png.DefaultCompression))
-	prot2URL := toDataURL("image/png", makeTexturedOpaquePNG(1254, 1254, 904, png.DefaultCompression))
-	body := []byte(fmt.Sprintf(`{"model":"gemini-4-neon","messages":[`+
-		`{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}}]},`+
-		`{"role":"user","content":[{"type":"text","text":%q},`+
-		`{"type":"image_url","image_url":{"url":%q}},`+
-		`{"type":"image_url","image_url":{"url":%q}},`+
-		`{"type":"image_url","image_url":{"url":%q}}]}]}`,
-		histURL, strings.Repeat("b", 2_600_000), prot0URL, prot1URL, prot2URL))
-
-	base := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
-	calls := 0
-	fakeNow := func() time.Time {
-		calls++
-		// Calls 1..5 cover start + Phase A protected (~0.4s spent); then jump +10s during history passes.
-		if calls <= 5 {
-			return base.Add(time.Duration(calls) * 100 * time.Millisecond)
-		}
-		return base.Add(10*time.Second + time.Duration(calls)*10*time.Millisecond)
-	}
-
-	out, _, _, _, ok := fitImageBudgetWithProvenance(provider.Chat, body, budgetFitOptions{
-		hardCap:         copilotChatHardCap,
-		triggerCap:      copilotChatHardCap,
-		softTarget:      copilotChatSoftCap,
-		protTarget:      copilotChatHardCap,
-		dropTrigger:     copilotChatHardCap,
-		perImageMax:     copilotChatPerImageMax,
-		historyDeadline: 2 * time.Second,
-		rescueDeadline:  3 * time.Second,
-		now:             fakeNow,
-	})
-	if !ok || len(out) > copilotChatHardCap {
-		t.Fatalf("history wall-clock overrun starved Pass 3 protected rescue: ok=%v len=%d", ok, len(out))
 	}
 }
 
@@ -1461,7 +1414,6 @@ func TestForkImageBudgetUncompressedAlphaPNGAtFloorFitsLosslessly(t *testing.T) 
 		softTarget:  copilotChatSoftCap,
 		protTarget:  copilotChatHardCap,
 		dropTrigger: copilotChatHardCap,
-		perImageMax: copilotChatPerImageMax,
 	})
 	if !ok || dropped != 0 || len(out) > copilotChatHardCap {
 		t.Fatalf("uncompressed 720x720 alpha PNG failed to fit: ok=%v dropped=%d len=%d", ok, dropped, len(out))
@@ -1481,101 +1433,6 @@ func TestForkImageBudgetUncompressedAlphaPNGAtFloorFitsLosslessly(t *testing.T) 
 	}
 	if isOpaqueImage(decImg) {
 		t.Fatal("expected alpha transparency to be preserved")
-	}
-}
-
-func TestForkImageBudgetProtectedPerImageCapSurvivesExpiredHistoryDeadline(t *testing.T) {
-	resetImageBudgetCacheForTest()
-	// Two >3 MiB raw PNGs (one history, one protected). With an expired historyDeadline,
-	// dropping history leaves ~4.25 MiB (< 5 MiB hardCap), so protected perImageMax rescue
-	// must STILL run and bring the protected image <= 3 MiB.
-	histRaw := makeTestOpaquePNG(1030, 1030, 61, png.NoCompression)
-	protRaw := makeTestOpaquePNG(1030, 1030, 62, png.NoCompression)
-	if len(histRaw) <= copilotChatPerImageMax || len(protRaw) <= copilotChatPerImageMax {
-		t.Fatalf("expected both fixtures > 3 MiB raw, got %d / %d", len(histRaw), len(protRaw))
-	}
-	body := []byte(fmt.Sprintf(`{"model":"gemini-4-neon","messages":[`+
-		`{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}}]},`+
-		`{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}}]}]}`,
-		toDataURL("image/png", histRaw), toDataURL("image/png", protRaw)))
-
-	out, dropped, _, _, ok := fitImageBudgetWithProvenance(provider.Chat, body, budgetFitOptions{
-		hardCap:         copilotChatHardCap,
-		triggerCap:      copilotChatHardCap,
-		softTarget:      copilotChatSoftCap,
-		protTarget:      copilotChatHardCap,
-		dropTrigger:     copilotChatHardCap,
-		perImageMax:     copilotChatPerImageMax,
-		historyDeadline: time.Nanosecond,
-	})
-	if !ok || len(out) > copilotChatHardCap {
-		t.Fatalf("protected perImageMax rescue failed: ok=%v dropped=%d len=%d", ok, dropped, len(out))
-	}
-	urls := extractChatDataURLs(t, out)
-	if len(urls) == 0 {
-		t.Fatal("expected protected image preserved")
-	}
-	for i, u := range urls {
-		_, b64, _ := parseSupportedDataURL(u)
-		raw, err := base64.StdEncoding.DecodeString(b64)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(raw) > copilotChatPerImageMax {
-			t.Fatalf("image %d still exceeds perImageMax (%d > %d)", i, len(raw), copilotChatPerImageMax)
-		}
-	}
-
-	// Uncompressible protected image > perImageMax (e.g. animated APNG) must fail honestly with over_per_image_cap.
-	actl := makeRawPNGChunk("acTL", []byte{0, 0, 0, 2, 0, 0, 0, 0})
-	hugeAPNG := makeTestOpaquePNG(1030, 1030, 63, png.NoCompression, actl)
-	badBody := []byte(fmt.Sprintf(`{"model":"gemini-4-neon","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}}]}]}`, toDataURL("image/png", hugeAPNG)))
-	var failReason string
-	_, _, _, _, badOK := fitImageBudgetWithProvenance(provider.Chat, badBody, budgetFitOptions{
-		hardCap:     copilotChatHardCap,
-		triggerCap:  copilotChatHardCap,
-		perImageMax: copilotChatPerImageMax,
-		onFail: func(reason string, _, _ int, _ time.Duration) {
-			failReason = reason
-		},
-	})
-	if badOK || failReason != "over_per_image_cap" {
-		t.Fatalf("expected ok=false reason=over_per_image_cap, got ok=%v reason=%q", badOK, failReason)
-	}
-}
-
-func TestForkImageBudgetMandatoryProtectedPerImageDoesNotDropHistory(t *testing.T) {
-	resetImageBudgetCacheForTest()
-	// Protected >3 MiB raw (~4.25 MiB wire) PNG + 3.8 MiB text + 0.3 MiB uncompressible history.
-	// Mandatory protected perImageMax compression shrinks protected to ~0.15 MiB, leaving ~4.25 MiB
-	// (<= 5 MiB hardCap, > 4 MiB softTarget). History must NOT be dropped.
-	histURL := "data:image/png;base64,HIST_" + strings.Repeat("H", 300_000)
-	protRaw := makeTestOpaquePNG(1030, 1030, 64, png.NoCompression)
-	if len(protRaw) <= copilotChatPerImageMax {
-		t.Fatalf("expected protRaw > 3 MiB, got %d", len(protRaw))
-	}
-	body := []byte(fmt.Sprintf(`{"model":"gemini-4-neon","messages":[`+
-		`{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}}]},`+
-		`{"role":"user","content":[{"type":"text","text":%q},{"type":"image_url","image_url":{"url":%q}}]}]}`,
-		histURL, strings.Repeat("m", 3_800_000), toDataURL("image/png", protRaw)))
-
-	out, dropped, _, _, ok := fitImageBudgetWithProvenance(provider.Chat, body, budgetFitOptions{
-		hardCap:     copilotChatHardCap,
-		triggerCap:  copilotChatHardCap,
-		softTarget:  copilotChatSoftCap,
-		protTarget:  copilotChatHardCap,
-		dropTrigger: copilotChatHardCap,
-		perImageMax: copilotChatPerImageMax,
-	})
-	if !ok || len(out) > copilotChatHardCap {
-		t.Fatalf("mandatory perImageMax fit failed: ok=%v dropped=%d len=%d", ok, dropped, len(out))
-	}
-	if dropped != 0 {
-		t.Fatalf("history should not be dropped when mandatory protected perImageMax already fits under hardCap (dropped=%d len=%d)", dropped, len(out))
-	}
-	urls := extractChatDataURLs(t, out)
-	if len(urls) != 2 || urls[0] != histURL {
-		t.Fatalf("expected history image preserved intact, got %d urls", len(urls))
 	}
 }
 
@@ -1611,7 +1468,6 @@ func TestForkImageBudgetOpaqueCheckerboardAtFloorFitsLosslessly(t *testing.T) {
 		softTarget:  copilotChatSoftCap,
 		protTarget:  copilotChatHardCap,
 		dropTrigger: copilotChatHardCap,
-		perImageMax: copilotChatPerImageMax,
 	})
 	if !ok || dropped != 0 || len(out) > copilotChatHardCap {
 		t.Fatalf("opaque checkerboard PNG at 720px floor failed to fit losslessly: ok=%v dropped=%d len=%d", ok, dropped, len(out))
@@ -1639,7 +1495,6 @@ func TestForkImageBudgetProtectedOnlyStopsAtHardCapNotSoftTarget(t *testing.T) {
 		softTarget:  copilotChatSoftCap,
 		protTarget:  copilotChatHardCap,
 		dropTrigger: copilotChatHardCap,
-		perImageMax: copilotChatPerImageMax,
 	})
 	if !ok || dropped != 0 || len(out) > copilotChatHardCap {
 		t.Fatalf("protected-only fit failed: ok=%v dropped=%d len=%d", ok, dropped, len(out))
@@ -1749,4 +1604,573 @@ func TestForkImageBudgetOnFailReportsDiagnosticReason(t *testing.T) {
 	if ok2 || gotReason != "no_images_over_cap" || gotTotal != 0 || gotProt != 0 {
 		t.Fatalf("unexpected text-only onFail: ok=%v reason=%q total=%d prot=%d", ok2, gotReason, gotTotal, gotProt)
 	}
+}
+
+func makeTestGIF(t *testing.T, w, h, frames int) []byte {
+	t.Helper()
+	pal := color.Palette{
+		color.RGBA{R: 20, G: 40, B: 200, A: 255},
+		color.RGBA{R: 220, G: 210, B: 50, A: 255},
+		color.RGBA{R: 40, G: 180, B: 90, A: 255},
+	}
+	anim := &gif.GIF{}
+	for f := range frames {
+		im := image.NewPaletted(image.Rect(0, 0, w, h), pal)
+		for y := range h {
+			for x := range w {
+				im.SetColorIndex(x, y, uint8((x+y+f)%len(pal)))
+			}
+		}
+		anim.Image = append(anim.Image, im)
+		anim.Delay = append(anim.Delay, 10)
+	}
+	var b bytes.Buffer
+	if err := gif.EncodeAll(&b, anim); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+func TestForkCopilotGeminiGIFTranscodedToPNG(t *testing.T) {
+	resetImageBudgetCacheForTest()
+	staticGIF := makeTestGIF(t, 32, 32, 1)
+	animGIF := makeTestGIF(t, 40, 24, 3)
+	staticURL := toDataURL("image/gif", staticGIF)
+	animURL := toDataURL("image/GIF", animGIF)
+
+	// 1. Small (< 5 MiB) static + animated GIF on copilot/gemini-4-neon Chat -> transcoded to frame-0 PNG
+	//    and cached byte-identically across repeated turns; text containing "image/gif" stays untouched.
+	mock := setupBudgetCopilot(t, copilotChatHardCap, nil)
+	s := New()
+	smallReq := []byte(fmt.Sprintf(`{"model":"copilot/gemini-4-neon","messages":[{"role":"user","content":[`+
+		`{"type":"text","text":"literal image/gif mention"},`+
+		`{"type":"image_url","image_url":{"url":%q}},`+
+		`{"type":"image_url","image_url":{"url":%q}}]}]}`,
+		staticURL, animURL))
+	for turn := range 2 {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/v1/chat/completions", bytes.NewReader(smallReq))
+		req.Header.Set("Content-Type", "application/json")
+		s.Handler().ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("turn %d failed: %d %s", turn, rec.Code, rec.Body.String())
+		}
+	}
+	calls := mock.asked()
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 upstream calls, got %d", len(calls))
+	}
+	if !bytes.Equal(calls[0], calls[1]) {
+		t.Fatalf("expected cached GIF->PNG transcode to produce byte-identical wire bodies across turns")
+	}
+	if !strings.Contains(string(calls[0]), "literal image/gif mention") {
+		t.Fatalf("text field was unexpectedly altered")
+	}
+	urls := extractChatDataURLs(t, calls[0])
+	if len(urls) != 2 {
+		t.Fatalf("expected 2 images, got %d", len(urls))
+	}
+	for i, u := range urls {
+		if !strings.HasPrefix(u, "data:image/png;base64,") {
+			t.Fatalf("image %d expected transcoded PNG, got %.40s", i, u)
+		}
+		_, b64, _ := parseSupportedDataURL(u)
+		rawPNG, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := png.Decode(bytes.NewReader(rawPNG)); err != nil {
+			t.Fatalf("image %d invalid PNG: %v", i, err)
+		}
+	}
+
+	// 2. Non-Gemini Copilot Chat model (gpt-4.1) supports GIF natively -> must leave GIF untouched.
+	gptReq := []byte(fmt.Sprintf(`{"model":"copilot/gpt-4.1","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}}]}]}`, staticURL))
+	recGPT := httptest.NewRecorder()
+	reqGPT := httptest.NewRequest("POST", "/v1/chat/completions", bytes.NewReader(gptReq))
+	reqGPT.Header.Set("Content-Type", "application/json")
+	s.Handler().ServeHTTP(recGPT, reqGPT)
+	if recGPT.Code != 200 {
+		t.Fatalf("gpt-4.1 GIF request failed: %d %s", recGPT.Code, recGPT.Body.String())
+	}
+	gptCalls := mock.asked()
+	gptURLs := extractChatDataURLs(t, gptCalls[len(gptCalls)-1])
+	if len(gptURLs) != 1 || gptURLs[0] != staticURL {
+		t.Fatalf("expected gpt-4.1 GIF preserved untouched, got %.40s", gptURLs)
+	}
+
+	// 3. Oversized (> 5 MiB) Copilot Gemini request carrying a large GIF: transcodes GIF -> PNG first,
+	//    then fits under 5 MiB through the normal image-budget ladder instead of dropping/failing.
+	pal256 := make(color.Palette, 256)
+	for i := range 256 {
+		pal256[i] = color.RGBA{R: uint8(i), G: uint8((i * 3) & 255), B: uint8((i * 7) & 255), A: 255}
+	}
+	animBig := &gif.GIF{}
+	for f := range 2 {
+		im := image.NewPaletted(image.Rect(0, 0, 1100, 1100), pal256)
+		for y := range 1100 {
+			fy := float64(y) / 1100.0
+			for x := range 1100 {
+				fx := float64(x) / 1100.0
+				v := 128 + 120*math.Sin(fx*29.0+fy*19.0+float64(f))
+				im.SetColorIndex(x, y, uint8(int(v)&255))
+			}
+		}
+		animBig.Image = append(animBig.Image, im)
+		animBig.Delay = append(animBig.Delay, 10)
+	}
+	var bigGIFBuf bytes.Buffer
+	if err := gif.EncodeAll(&bigGIFBuf, animBig); err != nil {
+		t.Fatal(err)
+	}
+	bigGIFURL := toDataURL("image/gif", bigGIFBuf.Bytes())
+	if len(bigGIFURL) < 400_000 {
+		t.Fatalf("expected large GIF fixture >= 400 KB b64, got %d", len(bigGIFURL))
+	}
+	// Keep text strictly under 5 MiB (text + ~100 KB JPEG fits easily, while text + GIF exceeds 5 MiB).
+	padLen := copilotChatHardCap - 350_000
+	bigReq := []byte(fmt.Sprintf(`{"model":"copilot/gemini-4-neon","messages":[{"role":"user","content":[{"type":"text","text":%q},{"type":"image_url","image_url":{"url":%q}}]}]}`,
+		strings.Repeat("g", padLen), bigGIFURL))
+	if len(bigReq) <= copilotChatHardCap {
+		t.Fatalf("expected oversized GIF fixture > 5 MiB, got %d", len(bigReq))
+	}
+	recBig := httptest.NewRecorder()
+	reqBig := httptest.NewRequest("POST", "/v1/chat/completions", bytes.NewReader(bigReq))
+	reqBig.Header.Set("Content-Type", "application/json")
+	s.Handler().ServeHTTP(recBig, reqBig)
+	if recBig.Code != 200 {
+		t.Fatalf("oversized GIF on gemini-4-neon failed: %d %s", recBig.Code, recBig.Body.String())
+	}
+	bigCalls := mock.asked()
+	lastWire := bigCalls[len(bigCalls)-1]
+	if len(lastWire) > copilotChatHardCap {
+		t.Fatalf("oversized GIF wire exceeded 5 MiB: %d", len(lastWire))
+	}
+	bigURLs := extractChatDataURLs(t, lastWire)
+	if len(bigURLs) != 1 || strings.HasPrefix(strings.ToLower(bigURLs[0]), "data:image/gif") {
+		t.Fatalf("expected oversized GIF converted & fitted, got %.40s", bigURLs)
+	}
+
+	// 4. Corrupt GIF stays untouched safely without panicking.
+	corruptBody := []byte(`{"model":"gemini-4-neon","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/gif;base64,R0lGODlhBAD!!"}}]}]}`)
+	if got := transcodeChatGIFsToPNG(context.Background(), corruptBody); !bytes.Equal(got, corruptBody) {
+		t.Fatalf("corrupt GIF unexpectedly modified")
+	}
+
+	// 5. Partial-canvas offset frame 0 (100x100 logical screen, 10x10 frame at (70,70)) must be
+	//    composited onto a 100x100 transparent PNG preserving placement and pixel color.
+	palOff := color.Palette{color.RGBA{R: 0, G: 0, B: 0, A: 0}, color.RGBA{R: 210, G: 50, B: 30, A: 255}}
+	sub := image.NewPaletted(image.Rect(70, 70, 80, 80), palOff)
+	for y := 70; y < 80; y++ {
+		for x := 70; x < 80; x++ {
+			sub.SetColorIndex(x, y, 1)
+		}
+	}
+	var offBuf bytes.Buffer
+	if err := gif.EncodeAll(&offBuf, &gif.GIF{
+		Image:           []*image.Paletted{sub},
+		Delay:           []int{10},
+		Config:          image.Config{Width: 100, Height: 100, ColorModel: palOff},
+		BackgroundIndex: 0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	offURL := toDataURL("image/gif", offBuf.Bytes())
+	// Also test JSON-escaped slash ("data:image\/gif;base64,...") in raw wire JSON.
+	escapedURL := strings.Replace(offURL, "image/gif", `image\/gif`, 1)
+	offBody := []byte(`{"model":"gemini-4-neon","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"` + escapedURL + `"}}]}]}`)
+	offOut := transcodeChatGIFsToPNG(context.Background(), offBody)
+	offURLs := extractChatDataURLs(t, offOut)
+	if len(offURLs) != 1 || !strings.HasPrefix(offURLs[0], "data:image/png;base64,") {
+		t.Fatalf("escaped/offset GIF not transcoded to PNG: %.40s", offURLs)
+	}
+	_, offB64, _ := parseSupportedDataURL(offURLs[0])
+	offPNGRaw, err := base64.StdEncoding.DecodeString(offB64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offImg, err := png.Decode(bytes.NewReader(offPNGRaw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if offImg.Bounds() != image.Rect(0, 0, 100, 100) {
+		t.Fatalf("offset GIF canvas lost: got bounds %v, want (0,0)-(100,100)", offImg.Bounds())
+	}
+	_, _, _, a0 := offImg.At(0, 0).RGBA()
+	if a0 != 0 {
+		t.Fatalf("expected transparent background outside offset frame at (0,0), got alpha=%d", a0)
+	}
+	r75, g75, b75, a75 := offImg.At(75, 75).RGBA()
+	if r75>>8 != 210 || g75>>8 != 50 || b75>>8 != 30 || a75>>8 != 255 {
+		t.Fatalf("expected frame-0 pixel (210,50,30,255) at (75,75), got (%d,%d,%d,%d)", r75>>8, g75>>8, b75>>8, a75>>8)
+	}
+
+	// 6. Canceled context stops transcoding without modifying body.
+	resetImageBudgetCacheForTest()
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	uncachedBody := []byte(fmt.Sprintf(`{"model":"gemini-4-neon","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}}]}]}`, staticURL))
+	if got := transcodeChatGIFsToPNG(canceledCtx, uncachedBody); !bytes.Equal(got, uncachedBody) {
+		t.Fatalf("expected canceled context to skip GIF transcoding")
+	}
+
+	// 7. Cumulative canvas admission budget bounds many distinct large-canvas GIFs (2000x2000 = 16 MiB RGBA each;
+	//    96 MiB cap allows 6 on both cold and warm runs, preserving identical output across turns).
+	resetImageBudgetCacheForTest()
+	var parts []string
+	for i := range 8 {
+		im := image.NewPaletted(image.Rect(0, 0, 2000, 2000), color.Palette{
+			color.RGBA{R: uint8(i + 1), G: 20, B: 30, A: 255},
+			color.RGBA{R: 200, G: uint8(i + 10), B: 40, A: 255},
+		})
+		im.SetColorIndex(i, i, 1)
+		var gb bytes.Buffer
+		if err := gif.Encode(&gb, im, nil); err != nil {
+			t.Fatal(err)
+		}
+		parts = append(parts, fmt.Sprintf(`{"type":"image_url","image_url":{"url":%q}}`, toDataURL("image/gif", gb.Bytes())))
+	}
+	manyBody := []byte(`{"model":"gemini-4-neon","messages":[{"role":"user","content":[` + strings.Join(parts, ",") + `]}]}`)
+	fixedClock := func() time.Time { return time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC) }
+	manyCold := transcodeChatGIFsToPNGAt(context.Background(), manyBody, fixedClock)
+	manyWarm := transcodeChatGIFsToPNGAt(context.Background(), manyBody, fixedClock)
+	if !bytes.Equal(manyCold, manyWarm) {
+		t.Fatalf("expected cold and warm GIF admission to produce byte-identical output")
+	}
+	for label, out := range map[string][]byte{"cold": manyCold, "warm": manyWarm} {
+		manyURLs := extractChatDataURLs(t, out)
+		pngCount, gifCount := 0, 0
+		for _, u := range manyURLs {
+			if strings.HasPrefix(u, "data:image/png;base64,") {
+				pngCount++
+			} else if strings.HasPrefix(u, "data:image/gif;base64,") {
+				gifCount++
+			}
+		}
+		if pngCount != 6 || gifCount != 2 {
+			t.Fatalf("%s: expected cumulative 96 MiB canvas cap to transcode 6 of 8 2000x2000 GIFs, got png=%d gif=%d", label, pngCount, gifCount)
+		}
+	}
+
+	// 8. Copilot Auto unresolved ("auto") normalizes GIF safely, while non-Copilot provider skips it.
+	resetImageBudgetCacheForTest()
+	autoBody := []byte(fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}}]}]}`, provider.CopilotAuto, staticURL))
+	copProv := provider.Provider{Account: &provider.Account{Agent: "copilot"}}
+	if got := normalizeChatMedia(context.Background(), copProv, provider.Chat, "/chat/completions", autoBody); bytes.Equal(got, autoBody) {
+		t.Fatalf("expected copilot_auto to normalize GIF to PNG")
+	}
+	otherProv := provider.Provider{Name: "custom"}
+	otherBody := []byte(fmt.Sprintf(`{"model":"gemini-4-neon","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}}]}]}`, staticURL))
+	if got := normalizeChatMedia(context.Background(), otherProv, provider.Chat, "/chat/completions", otherBody); !bytes.Equal(got, otherBody) {
+		t.Fatalf("expected non-Copilot Chat provider to skip Copilot GIF normalization")
+	}
+}
+
+func TestForkCopilotAutoRepickToGeminiTranscodesGIF(t *testing.T) {
+	resetImageBudgetCacheForTest()
+	gifURL := toDataURL("image/gif", makeTestGIF(t, 24, 24, 2))
+	const modelsJSON = `{"data":[
+		{"id":"gpt-4.1","name":"GPT-4.1","model_picker_enabled":true,"is_chat_default":true,"policy":{"state":"enabled"},"supported_endpoints":["/chat/completions"],"capabilities":{"type":"chat"}},
+		{"id":"gemini-4-neon","name":"Gemini 4 Neon","model_picker_enabled":true,"policy":{"state":"enabled"},"supported_endpoints":["/chat/completions"],"capabilities":{"type":"chat"}}
+	]}`
+
+	type wireCall struct {
+		model string
+		urls  []string
+	}
+	var mu sync.Mutex
+	var calls []wireCall
+	sessionCalls := 0
+	copilotFake(t, "gho_autorepickgif", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/models":
+			io.WriteString(w, modelsJSON)
+		case "/auto":
+			w.WriteHeader(404)
+		case "/models/session":
+			sessionCalls++
+			pick := "gpt-4.1"
+			if sessionCalls > 1 {
+				pick = "gemini-4-neon"
+			}
+			io.WriteString(w, fmt.Sprintf(`{"session_token":"auto-tok-%d","selected_model":%q,"available_models":["gpt-4.1","gemini-4-neon"],"expires_at":%d}`,
+				sessionCalls, pick, time.Now().Add(time.Hour).Unix()))
+		case "/chat/completions":
+			m := modelOf(b)
+			var urls []string
+			gjson.GetBytes(b, "messages").ForEach(func(_, msg gjson.Result) bool {
+				msg.Get("content").ForEach(func(_, p gjson.Result) bool {
+					if p.Get("type").String() == "image_url" {
+						urls = append(urls, p.Get("image_url.url").String())
+					}
+					return true
+				})
+				return true
+			})
+			calls = append(calls, wireCall{model: m, urls: urls})
+			if m == "gpt-4.1" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				io.WriteString(w, copilotNotSupported)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+		default:
+			w.WriteHeader(404)
+		}
+	})
+
+	s := New()
+	reqBody := []byte(fmt.Sprintf(`{"model":"copilot/auto","messages":[{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":%q}}]}]}`, gifURL))
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/v1/chat/completions", bytes.NewReader(reqBody))
+	req.Header.Set("Content-Type", "application/json")
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("Auto repick to Gemini with GIF failed: %d %s", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 Chat attempts (gpt-4.1 then gemini-4-neon), got %d: %+v", len(calls), calls)
+	}
+	if calls[0].model != "gpt-4.1" || len(calls[0].urls) != 1 || !strings.HasPrefix(calls[0].urls[0], "data:image/gif;base64,") {
+		t.Fatalf("attempt 1 expected gpt-4.1 with native GIF, got model=%q urls=%.40v", calls[0].model, calls[0].urls)
+	}
+	if calls[1].model != "gemini-4-neon" || len(calls[1].urls) != 1 || !strings.HasPrefix(calls[1].urls[0], "data:image/png;base64,") {
+		t.Fatalf("attempt 2 expected gemini-4-neon with transcoded PNG, got model=%q urls=%.40v", calls[1].model, calls[1].urls)
+	}
+}
+
+func TestForkCopilotAutoRepickGeminiToGPTPreservesNativeGIF(t *testing.T) {
+	resetImageBudgetCacheForTest()
+	gifURL := toDataURL("image/gif", makeTestGIF(t, 24, 24, 2))
+	const modelsJSON = `{"data":[
+		{"id":"gemini-4-neon","name":"Gemini 4 Neon","model_picker_enabled":true,"policy":{"state":"enabled"},"supported_endpoints":["/chat/completions"],"capabilities":{"type":"chat"}},
+		{"id":"gpt-4.1","name":"GPT-4.1","model_picker_enabled":true,"is_chat_default":true,"policy":{"state":"enabled"},"supported_endpoints":["/chat/completions"],"capabilities":{"type":"chat"}}
+	]}`
+
+	type wireCall struct {
+		model string
+		urls  []string
+	}
+	var mu sync.Mutex
+	var calls []wireCall
+	sessionCalls := 0
+	copilotFake(t, "gho_autorepickgpt", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/models":
+			io.WriteString(w, modelsJSON)
+		case "/auto":
+			w.WriteHeader(404)
+		case "/models/session":
+			sessionCalls++
+			pick := "gemini-4-neon"
+			if sessionCalls > 1 {
+				pick = "gpt-4.1"
+			}
+			io.WriteString(w, fmt.Sprintf(`{"session_token":"auto-rev-%d","selected_model":%q,"available_models":["gemini-4-neon","gpt-4.1"],"expires_at":%d}`,
+				sessionCalls, pick, time.Now().Add(time.Hour).Unix()))
+		case "/chat/completions":
+			m := modelOf(b)
+			var urls []string
+			gjson.GetBytes(b, "messages").ForEach(func(_, msg gjson.Result) bool {
+				msg.Get("content").ForEach(func(_, p gjson.Result) bool {
+					if p.Get("type").String() == "image_url" {
+						urls = append(urls, p.Get("image_url.url").String())
+					}
+					return true
+				})
+				return true
+			})
+			calls = append(calls, wireCall{model: m, urls: urls})
+			if m == "gemini-4-neon" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				io.WriteString(w, copilotNotSupported)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"id":"c2","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+		default:
+			w.WriteHeader(404)
+		}
+	})
+
+	s := New()
+	reqBody := []byte(fmt.Sprintf(`{"model":"copilot/auto","messages":[{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":%q}}]}]}`, gifURL))
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/v1/chat/completions", bytes.NewReader(reqBody))
+	req.Header.Set("Content-Type", "application/json")
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("Auto repick Gemini->GPT with GIF failed: %d %s", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 Chat attempts (gemini-4-neon then gpt-4.1), got %d: %+v", len(calls), calls)
+	}
+	if calls[0].model != "gemini-4-neon" || len(calls[0].urls) != 1 || !strings.HasPrefix(calls[0].urls[0], "data:image/png;base64,") {
+		t.Fatalf("attempt 1 expected gemini-4-neon with transcoded PNG, got model=%q urls=%.40v", calls[0].model, calls[0].urls)
+	}
+	if calls[1].model != "gpt-4.1" || len(calls[1].urls) != 1 || calls[1].urls[0] != gifURL {
+		t.Fatalf("attempt 2 expected gpt-4.1 with original untouched GIF, got model=%q urls=%.40v", calls[1].model, calls[1].urls)
+	}
+}
+
+func TestForkCopilotAutoStaleSessionSigningRestartAndCrossAPI(t *testing.T) {
+	gifURL := toDataURL("image/gif", makeTestGIF(t, 24, 24, 2))
+
+	t.Run("same_api_stale_repick_restarts_from_raw_body", func(t *testing.T) {
+		resetImageBudgetCacheForTest()
+		const modelsJSON = `{"data":[
+			{"id":"gemini-4-neon","name":"Gemini 4 Neon","model_picker_enabled":true,"policy":{"state":"enabled"},"supported_endpoints":["/chat/completions"],"capabilities":{"type":"chat"}},
+			{"id":"gpt-4.1","name":"GPT-4.1","model_picker_enabled":true,"is_chat_default":true,"policy":{"state":"enabled"},"supported_endpoints":["/chat/completions"],"capabilities":{"type":"chat"}}
+		]}`
+		type wireCall struct {
+			model string
+			urls  []string
+		}
+		var mu sync.Mutex
+		var calls []wireCall
+		sessionCalls := 0
+		copilotFake(t, "gho_stalesignsame", func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			defer mu.Unlock()
+			switch r.URL.Path {
+			case "/models":
+				io.WriteString(w, modelsJSON)
+			case "/auto":
+				w.WriteHeader(404)
+			case "/models/session":
+				sessionCalls++
+				pick := "gemini-4-neon"
+				if sessionCalls > 1 {
+					pick = "gpt-4.1"
+				}
+				io.WriteString(w, fmt.Sprintf(`{"session_token":"stale-same-%d","selected_model":%q,"available_models":["gemini-4-neon","gpt-4.1"],"expires_at":%d}`,
+					sessionCalls, pick, time.Now().Add(time.Hour).Unix()))
+			case "/chat/completions":
+				var urls []string
+				gjson.GetBytes(b, "messages").ForEach(func(_, msg gjson.Result) bool {
+					msg.Get("content").ForEach(func(_, p gjson.Result) bool {
+						if p.Get("type").String() == "image_url" {
+							urls = append(urls, p.Get("image_url.url").String())
+						}
+						return true
+					})
+					return true
+				})
+				calls = append(calls, wireCall{model: modelOf(b), urls: urls})
+				w.Header().Set("Content-Type", "application/json")
+				io.WriteString(w, `{"id":"c-stale","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+			default:
+				w.WriteHeader(404)
+			}
+		})
+
+		s := New()
+		var cop provider.Provider
+		for _, p := range provider.All() {
+			if p.Account != nil && p.Account.Agent == "copilot" {
+				cop = p
+				break
+			}
+		}
+		ctx, firstModel, err := cop.ResolveAuto(context.Background(), provider.CopilotAuto)
+		if err != nil || firstModel != "gemini-4-neon" {
+			t.Fatalf("ResolveAuto got model=%q err=%v", firstModel, err)
+		}
+		rawBody := []byte(fmt.Sprintf(`{"model":"gemini-4-neon","messages":[{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":%q}}]}]}`, gifURL))
+		// Simulate concurrent invalidation of gemini-4-neon AFTER ResolveAuto and BEFORE p.Sign.
+		if !cop.Retry(ctx, rawBody, http.StatusBadRequest, []byte(copilotNotSupported)) {
+			t.Fatal("expected Retry to mark gemini-4-neon refused and invalidate Auto session")
+		}
+
+		res, err := s.forwardOnce(ctx, cop, provider.Chat, "/chat/completions", rawBody, http.Header{})
+		if err != nil || res.StatusCode != 200 {
+			t.Fatalf("stale-session restart failed: err=%v res=%v", err, res)
+		}
+		res.Body.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		if len(calls) != 1 {
+			t.Fatalf("expected exactly 1 upstream Chat call after signing-time restart, got %d: %+v", len(calls), calls)
+		}
+		if calls[0].model != "gpt-4.1" || len(calls[0].urls) != 1 || calls[0].urls[0] != gifURL {
+			t.Fatalf("expected gpt-4.1 to receive original untouched GIF from rawBody, got model=%q urls=%.40v", calls[0].model, calls[0].urls)
+		}
+	})
+
+	t.Run("cross_api_stale_repick_aborts_before_sending_wrong_endpoint", func(t *testing.T) {
+		resetImageBudgetCacheForTest()
+		const modelsJSON = `{"data":[
+			{"id":"gemini-4-neon","name":"Gemini 4 Neon","model_picker_enabled":true,"policy":{"state":"enabled"},"supported_endpoints":["/chat/completions"],"capabilities":{"type":"chat"}},
+			{"id":"gpt-5.3-codex","name":"GPT-5.3-Codex","model_picker_enabled":true,"policy":{"state":"enabled"},"supported_endpoints":["/responses"],"capabilities":{"type":"chat"}}
+		]}`
+		var mu sync.Mutex
+		chatHits := 0
+		sessionCalls := 0
+		copilotFake(t, "gho_stalesigncross", func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch r.URL.Path {
+			case "/models":
+				io.WriteString(w, modelsJSON)
+			case "/auto":
+				w.WriteHeader(404)
+			case "/models/session":
+				sessionCalls++
+				pick := "gemini-4-neon"
+				if sessionCalls > 1 {
+					pick = "gpt-5.3-codex"
+				}
+				io.WriteString(w, fmt.Sprintf(`{"session_token":"stale-cross-%d","selected_model":%q,"available_models":["gemini-4-neon","gpt-5.3-codex"],"expires_at":%d}`,
+					sessionCalls, pick, time.Now().Add(time.Hour).Unix()))
+			case "/chat/completions":
+				chatHits++
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(404)
+			}
+		})
+
+		s := New()
+		var cop provider.Provider
+		for _, p := range provider.All() {
+			if p.Account != nil && p.Account.Agent == "copilot" {
+				cop = p
+				break
+			}
+		}
+		ctx, firstModel, err := cop.ResolveAuto(context.Background(), provider.CopilotAuto)
+		if err != nil || firstModel != "gemini-4-neon" {
+			t.Fatalf("ResolveAuto got model=%q err=%v", firstModel, err)
+		}
+		rawBody := []byte(fmt.Sprintf(`{"model":"gemini-4-neon","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}}]}]}`, gifURL))
+		if !cop.Retry(ctx, rawBody, http.StatusBadRequest, []byte(copilotNotSupported)) {
+			t.Fatal("expected Retry to invalidate Auto session")
+		}
+		res, err := s.forwardOnce(ctx, cop, provider.Chat, "/chat/completions", rawBody, http.Header{})
+		if err == nil {
+			if res != nil && res.Body != nil {
+				res.Body.Close()
+			}
+			t.Fatal("expected error when signing repicks Responses-only model on Chat endpoint")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if chatHits != 0 {
+			t.Fatalf("expected 0 /chat/completions calls when signing repicked Responses-only model, got %d", chatHits)
+		}
+	})
 }

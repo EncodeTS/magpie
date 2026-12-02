@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"container/list"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -18,10 +19,9 @@ import (
 )
 
 const (
-	copilotChatHardCap     = 5 * 1024 * 1024            // 5,242,880 B empirical GHCP /chat/completions UTF-8 JSON limit
-	copilotChatSoftCap     = copilotChatHardCap * 4 / 5 // 4,194,304 B (80%) hysteresis target leaving ~1 MiB text room
-	copilotChatPerImageMax = 3 * 1024 * 1024            // 3 MiB per-image cap
-	copilotAutoReserve     = 256                        // room for copilot_auto model rewrite
+	copilotChatHardCap = 5 * 1024 * 1024            // 5,242,880 B empirical GHCP /chat/completions UTF-8 JSON limit
+	copilotChatSoftCap = copilotChatHardCap * 4 / 5 // 4,194,304 B (80%) hysteresis target leaving ~1 MiB text room
+	copilotAutoReserve = 256                        // room for copilot_auto model rewrite
 
 	budgetCacheMaxByte = 64 << 20
 	budgetCacheTTL     = 30 * time.Minute
@@ -30,21 +30,24 @@ const (
 	stickyTierTTL         = 2 * time.Hour
 	budgetHistoryDeadline = 2 * time.Second
 	budgetRescueDeadline  = 3 * time.Second
+
+	gifTranscodeDeadline   = 3 * time.Second
+	gifTranscodeMaxReplace = 32 << 20
 )
 
-// knownBodyCap returns any built-in endpoint-wide request-body limit and per-image
-// decoded-byte limit that apply before sending to (p, to). Currently enforces
-// GitHub Copilot's 5 MiB limit across all /chat/completions models while leaving
-// Copilot /responses (e.g. gpt-6.2-sol) untouched.
-func knownBodyCap(p provider.Provider, to provider.Protocol, body []byte) (hardCap int, perImageMax int) {
+// knownBodyCap returns any built-in endpoint-wide request-body limit that applies
+// before sending to (p, to). Currently enforces GitHub Copilot's 5 MiB limit across
+// all /chat/completions models while leaving Copilot /responses (e.g. gpt-6.2-sol)
+// untouched.
+func knownBodyCap(p provider.Provider, to provider.Protocol, body []byte) int {
 	if accountAgent(p) == "copilot" && to == provider.Chat {
-		hardCap = copilotChatHardCap
+		hardCap := copilotChatHardCap
 		if modelOf(body) == provider.CopilotAuto {
 			hardCap -= copilotAutoReserve
 		}
-		return hardCap, copilotChatPerImageMax
+		return hardCap
 	}
-	return 0, 0
+	return 0
 }
 
 type budgetCacheKey struct {
@@ -282,7 +285,6 @@ type budgetFitOptions struct {
 	softTarget      int
 	protTarget      int
 	dropTrigger     int
-	perImageMax     int
 	stickyTier      func(msgIdx int, hash [sha256.Size]byte) int
 	prov            *imageProvenance
 	onFail          func(reason string, totalImgs, protImgs int, elapsed time.Duration)
@@ -333,13 +335,6 @@ type budgetImage struct {
 	pngMeta    *pngInfo
 	opaque     *bool
 	unusable   bool
-}
-
-func (im *budgetImage) approxRawBytes() int {
-	if im.kind == imgKindDropOnly || len(im.origB64) == 0 {
-		return 0
-	}
-	return len(im.origB64) * 3 / 4
 }
 
 func (im *budgetImage) origWireLen() int {
@@ -450,8 +445,8 @@ func jsonStringLiteral(s string) string {
 	return strings.TrimRight(buf.String(), "\n")
 }
 
-func parseSupportedDataURL(u string) (mime string, b64 string, ok bool) {
-	if len(u) < len("data:image/png;base64,") {
+func parseBase64DataURL(u string) (mime string, b64 string, ok bool) {
+	if len(u) < len("data:a/b;base64,") {
 		return "", "", false
 	}
 	if !strings.EqualFold(u[:5], "data:") {
@@ -471,11 +466,163 @@ func parseSupportedDataURL(u string) (mime string, b64 string, ok bool) {
 	if semi := strings.IndexByte(m, ';'); semi >= 0 {
 		m = m[:semi]
 	}
+	return strings.ToLower(strings.TrimSpace(m)), b64, true
+}
+
+func parseSupportedDataURL(u string) (mime string, b64 string, ok bool) {
+	m, b64, ok := parseBase64DataURL(u)
+	if !ok {
+		return "", "", false
+	}
 	norm, ok := normalizeBudgetMIME(m)
 	if !ok {
 		return "", "", false
 	}
 	return norm, b64, true
+}
+
+func containsASCIIFold(haystack []byte, lowerNeedle string) bool {
+	n := len(lowerNeedle)
+	if n == 0 || len(haystack) < n {
+		return false
+	}
+	first := lowerNeedle[0]
+	firstUpper := first
+	if first >= 'a' && first <= 'z' {
+		firstUpper = first - ('a' - 'A')
+	}
+	limit := len(haystack) - n
+	for i := 0; i <= limit; i++ {
+		c := haystack[i]
+		if c != first && c != firstUpper {
+			continue
+		}
+		match := true
+		for j := 1; j < n; j++ {
+			b := haystack[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != lowerNeedle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+// transcodeChatGIFsToPNG converts inline base64 image/gif attachments in an
+// OpenAI Chat request into frame-0 PNGs (composited onto their logical canvas),
+// bounded by context cancellation, a cumulative decode-pixel/memory budget,
+// a wall-clock deadline, and a total replacement-byte cap. Subsequent turns
+// reuse the LRU cache under the exact same canvas admission budget for
+// byte-identical prefixes. Unreadable or over-budget GIFs are left untouched.
+func transcodeChatGIFsToPNG(ctx context.Context, body []byte) []byte {
+	return transcodeChatGIFsToPNGAt(ctx, body, time.Now)
+}
+
+func transcodeChatGIFsToPNGAt(ctx context.Context, body []byte, nowFn func() time.Time) []byte {
+	// Fast skip when no GIF MIME (plain, slash-escaped image\/gif, or Unicode-escaped) can appear.
+	if !containsASCIIFold(body, "image/gif") && !containsASCIIFold(body, `image\/gif`) && !containsASCIIFold(body, `\u00`) {
+		return body
+	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	msgs := gjson.GetBytes(body, "messages")
+	if !msgs.Exists() || !msgs.IsArray() {
+		return body
+	}
+	var edits []byteEdit
+	var decodeUsed int64
+	var repBytes int
+	deadline := nowFn().Add(gifTranscodeDeadline)
+	stopped := false
+	msgs.ForEach(func(_, m gjson.Result) bool {
+		if stopped {
+			return false
+		}
+		content := m.Get("content")
+		if !content.Exists() || !content.IsArray() {
+			return true
+		}
+		content.ForEach(func(_, part gjson.Result) bool {
+			if ctx != nil && ctx.Err() != nil {
+				stopped = true
+				return false
+			}
+			if part.Get("type").String() != "image_url" {
+				return true
+			}
+			urlRes := part.Get("image_url.url")
+			if !urlRes.Exists() || urlRes.Type != gjson.String || !validSpan(body, urlRes) {
+				return true
+			}
+			mime, b64, ok := parseBase64DataURL(urlRes.String())
+			if !ok || mime != "image/gif" || b64 == "" {
+				return true
+			}
+			clean := strings.Map(func(r rune) rune {
+				if r == '\r' || r == '\n' || r == ' ' || r == '\t' {
+					return -1
+				}
+				return r
+			}, b64)
+			raw, err := base64.StdEncoding.DecodeString(clean)
+			if err != nil || len(raw) == 0 {
+				return true
+			}
+			w, h, rgbaBytes, err := gifCanvasAdmission(raw, &decodeUsed)
+			if err != nil {
+				return true
+			}
+			// Charge canvas admission upfront so both cache hits and failing cold decodes
+			// with large valid headers count against the cumulative budget.
+			decodeUsed += rgbaBytes
+			sum := sha256.Sum256(raw)
+			pngRaw, _, hit := budgetCacheGet(sum, "gif2png")
+			if !hit {
+				if nowFn().After(deadline) {
+					stopped = true
+					return false
+				}
+				img, err := decodeGIFFrame0(raw, w, h)
+				if err != nil {
+					return true
+				}
+				pngRaw, err = encodePNG(img, nil)
+				if err != nil || len(pngRaw) == 0 {
+					return true
+				}
+				budgetCachePut(sum, "gif2png", pngRaw, "image/png")
+			}
+			newURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngRaw)
+			encoded, err := json.Marshal(newURL)
+			if err != nil {
+				return true
+			}
+			if repBytes+len(encoded) > gifTranscodeMaxReplace {
+				stopped = true
+				return false
+			}
+			repBytes += len(encoded)
+			edits = append(edits, byteEdit{
+				at:   urlRes.Index,
+				end:  urlRes.Index + len(urlRes.Raw),
+				text: string(encoded),
+			})
+			return true
+		})
+		return !stopped
+	})
+	if len(edits) == 0 {
+		return body
+	}
+	return applyByteEdits(body, edits)
 }
 
 func normalizeBudgetMIME(m string) (string, bool) {
@@ -840,17 +987,16 @@ func applyByteEdits(body []byte, edits []byteEdit) []byte {
 	return b.Bytes()
 }
 
-// fitImageBudget fits body under hardCap (and every inline image under perImageMax)
+// fitImageBudget fits body under hardCap
 // using the 5-tier ladder while protecting the current turn's images (latestUser+)
 // and rolling back unnecessary degradation steps once under budget.
-func fitImageBudget(to provider.Protocol, body []byte, hardCap, perImageMax int) (out []byte, dropped int, ok bool) {
+func fitImageBudget(to provider.Protocol, body []byte, hardCap int) (out []byte, dropped int, ok bool) {
 	out, dropped, _, ok = fitImageBudgetWithOptions(to, body, budgetFitOptions{
 		hardCap:     hardCap,
 		triggerCap:  hardCap,
 		softTarget:  hardCap,
 		protTarget:  hardCap,
 		dropTrigger: hardCap,
-		perImageMax: perImageMax,
 	})
 	return out, dropped, ok
 }
@@ -876,8 +1022,7 @@ func fitImageBudgetWithProvenance(to provider.Protocol, body []byte, opts budget
 	}
 
 	if opts.stickyTier == nil &&
-		(opts.triggerCap <= 0 || len(body) <= opts.triggerCap) &&
-		(opts.perImageMax <= 0 || len(body) <= opts.perImageMax) {
+		(opts.triggerCap <= 0 || len(body) <= opts.triggerCap) {
 		if opts.hardCap > 0 && len(body) > opts.hardCap {
 			reportFail("over_hard_cap", 0, 0)
 			return body, 0, nil, opts.prov, false
@@ -997,49 +1142,8 @@ func fitImageBudgetWithProvenance(to provider.Protocol, body []byte, opts budget
 		}
 	}
 
-	curRawLen := func(idx int) int {
-		s := versions[idx][curVer[idx]]
-		if s.kind == snapCompressed {
-			return len(s.raw)
-		}
-		if s.kind == snapDropped {
-			return 0
-		}
-		if imgs[idx].ensureOrig() {
-			return len(imgs[idx].origRaw)
-		}
-		return 0
-	}
-
-	overPerImg := func(idx int) bool {
-		if opts.perImageMax <= 0 {
-			return false
-		}
-		cur := versions[idx][curVer[idx]]
-		if cur.kind == snapCompressed {
-			return len(cur.raw) > opts.perImageMax
-		}
-		if cur.kind == snapDropped {
-			return false
-		}
-		if imgs[idx].approxRawBytes() <= opts.perImageMax*9/10 {
-			return false
-		}
-		return imgs[idx].ensureOrig() && len(imgs[idx].origRaw) > opts.perImageMax
-	}
-
-	needPerImg := false
-	if opts.perImageMax > 0 {
-		for i := range imgs {
-			if overPerImg(i) {
-				needPerImg = true
-				break
-			}
-		}
-	}
-
 	needTrigger := opts.triggerCap > 0 && totalLen > opts.triggerCap
-	if !needTrigger && !needPerImg {
+	if !needTrigger {
 		var edits []byteEdit
 		var removed []bool
 		if opts.prov != nil && len(opts.prov.roles) == totalOcc {
@@ -1078,88 +1182,6 @@ func fitImageBudgetWithProvenance(to provider.Protocol, body []byte, opts budget
 			nextProv = filterImageProvenance(opts.prov, removed)
 		}
 		return out, dropped, updates, nextProv, true
-	}
-
-	rescueRemaining := rescueBudget
-	rescueTimedOut := false
-
-	// Phase A: enforce mandatory perImageMax before optional history compression/drops.
-	// Protected images run first against rescueRemaining (debiting only protected time,
-	// not intervening history passes) so an expired historyDeadline cannot starve them,
-	// and shrinking an oversized protected image upfront avoids unnecessarily dropping
-	// history images when the resulting body fits.
-	if needPerImg {
-		var protAStart, protADeadline time.Time
-		ranProtA := false
-		for i := range imgs {
-			if !imgs[i].isProtected || !overPerImg(i) || imgs[i].kind == imgKindDropOnly {
-				continue
-			}
-			if !ranProtA {
-				ranProtA = true
-				protAStart = nowFn()
-				protADeadline = protAStart.Add(rescueRemaining)
-			}
-			reclaimExcept(i)()
-			for tier := 1; tier <= 4; tier++ {
-				if nowFn().After(protADeadline) {
-					rescueTimedOut = true
-					break
-				}
-				if tier <= versions[i][curVer[i]].tier {
-					continue
-				}
-				raw, mime, encOK := encodeTierCandidate(&imgs[i], tier, &decodeUsed, reclaimExcept(i))
-				if !encOK {
-					continue
-				}
-				snap := makeCompressedSnapshot(&imgs[i], tier, raw, mime)
-				if len(raw) < curRawLen(i) || snap.delta < versions[i][curVer[i]].delta {
-					applySnap(i, snap)
-				}
-				if curRawLen(i) <= opts.perImageMax {
-					break
-				}
-			}
-			if rescueTimedOut {
-				break
-			}
-		}
-		if ranProtA {
-			if spent := nowFn().Sub(protAStart); spent > 0 {
-				rescueRemaining -= spent
-			}
-			if rescueRemaining < 0 {
-				rescueRemaining = 0
-			}
-		}
-		for i := range imgs {
-			if nowFn().After(historyDeadline) {
-				break
-			}
-			if imgs[i].isProtected || !overPerImg(i) || imgs[i].kind == imgKindDropOnly {
-				continue
-			}
-			for tier := 1; tier <= 4; tier++ {
-				if nowFn().After(historyDeadline) {
-					break
-				}
-				if tier <= versions[i][curVer[i]].tier {
-					continue
-				}
-				raw, mime, encOK := encodeTierCandidate(&imgs[i], tier, &decodeUsed, reclaimExcept(i))
-				if !encOK {
-					continue
-				}
-				snap := makeCompressedSnapshot(&imgs[i], tier, raw, mime)
-				if len(raw) < curRawLen(i) || snap.delta < versions[i][curVer[i]].delta {
-					applySnap(i, snap)
-				}
-				if curRawLen(i) <= opts.perImageMax {
-					break
-				}
-			}
-		}
 	}
 
 	tryCompress := func(idx, tier int) {
@@ -1243,24 +1265,8 @@ func fitImageBudgetWithProvenance(to provider.Protocol, body []byte, opts budget
 	}
 
 	// Pass 4 (before Pass 3): Tier 5 drops oldest history images down to totalTarget (never protected)
-	// before degrading protected current-turn images, and also drops any history image that still
-	// violates perImageMax. If Pass 3 later shrinks large protected PNGs, Phase C reverse rollback
-	// restores dropped history images when room remains under softTarget.
-	if opts.perImageMax > 0 {
-		for i := 0; i < len(imgs); i++ {
-			if imgs[i].isProtected || !overPerImg(i) || !canDrop(i) {
-				continue
-			}
-			cur := versions[i][curVer[i]]
-			if cur.kind == snapDropped {
-				continue
-			}
-			snap := makeDroppedSnapshot(&imgs[i])
-			if snap.delta < cur.delta {
-				applySnap(i, snap)
-			}
-		}
-	}
+	// before degrading protected current-turn images. If Pass 3 later shrinks large protected PNGs,
+	// Phase C reverse rollback restores dropped history images when room remains under softTarget.
 	droppedInPass4 := false
 	if needBodyTrigger && dropTrig > 0 && totalLen > dropTrig {
 		dropGoal := totalTarget
@@ -1287,9 +1293,10 @@ func fitImageBudgetWithProvenance(to provider.Protocol, body []byte, opts budget
 	// and reclaimed decode memory budget, so earlier history passes never starve current-turn rescue.
 	// Full-resolution Tier 2 aims for softTarget only when Pass 4 dropped history images (creating room
 	// for Phase C to restore them); otherwise Tier 2 and Tiers 3..4 stop at protCap.
-	if !rescueTimedOut && (compressHistory || (opts.hardCap > 0 && totalLen > opts.hardCap)) && protCap > 0 && totalLen > protCap {
+	rescueTimedOut := false
+	if (compressHistory || (opts.hardCap > 0 && totalLen > opts.hardCap)) && protCap > 0 && totalLen > protCap {
 		reclaimExcept(-1)()
-		pass3Deadline := nowFn().Add(rescueRemaining)
+		pass3Deadline := nowFn().Add(rescueBudget)
 		for tier := 2; tier <= 4; tier++ {
 			tierGoal := protCap
 			if tier == 2 && droppedInPass4 && totalTarget > 0 && totalTarget < tierGoal {
@@ -1323,33 +1330,9 @@ func fitImageBudgetWithProvenance(to provider.Protocol, body []byte, opts budget
 		reportFail(reason, len(imgs), protCount)
 		return body, 0, nil, opts.prov, false
 	}
-	if opts.perImageMax > 0 {
-		for i := range imgs {
-			if overPerImg(i) {
-				reason := "over_per_image_cap"
-				if rescueTimedOut {
-					reason = "rescue_deadline"
-				}
-				reportFail(reason, len(imgs), protCount)
-				return body, 0, nil, opts.prov, false
-			}
-		}
-	}
 
 	// Phase C: stepwise rollback of unnecessary steps in reverse application order,
 	// capped by rollbackCap (softTarget) and never rolling back below sticky floorVer[i].
-	rawLenForSnap := func(idx int, snap imgSnapshot) int {
-		if snap.kind == snapCompressed {
-			return len(snap.raw)
-		}
-		if snap.kind == snapDropped {
-			return 0
-		}
-		if imgs[idx].origLoaded {
-			return len(imgs[idx].origRaw)
-		}
-		return imgs[idx].approxRawBytes()
-	}
 	rollbackCap := opts.softTarget
 	if rollbackCap <= 0 {
 		rollbackCap = opts.hardCap
@@ -1361,9 +1344,6 @@ func fitImageBudgetWithProvenance(to provider.Protocol, body []byte, opts budget
 		}
 		prev := versions[st.imgIdx][st.prevVer]
 		cur := versions[st.imgIdx][st.newVer]
-		if opts.perImageMax > 0 && rawLenForSnap(st.imgIdx, prev) > opts.perImageMax {
-			continue
-		}
 		newTotal := totalLen + prev.delta - cur.delta
 		if rollbackCap > 0 && newTotal > rollbackCap {
 			continue
