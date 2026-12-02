@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"image"
 	"strings"
 	"sync"
@@ -22,12 +23,13 @@ const (
 	copilotChatPerImageMax = 3 * 1024 * 1024            // 3 MiB per-image cap
 	copilotAutoReserve     = 256                        // room for copilot_auto model rewrite
 
-	budgetDeadline     = 3 * time.Second
 	budgetCacheMaxByte = 64 << 20
 	budgetCacheTTL     = 30 * time.Minute
 
-	stickyTierMaxEntries = 4096
-	stickyTierTTL        = 2 * time.Hour
+	stickyTierMaxEntries  = 4096
+	stickyTierTTL         = 2 * time.Hour
+	budgetHistoryDeadline = 2 * time.Second
+	budgetRescueDeadline  = 3 * time.Second
 )
 
 // knownBodyCap returns any built-in endpoint-wide request-body limit and per-image
@@ -275,14 +277,18 @@ func (st *imageStickyStore) commit(providerID string, to provider.Protocol, conv
 }
 
 type budgetFitOptions struct {
-	hardCap     int
-	triggerCap  int
-	softTarget  int
-	protTarget  int
-	dropTrigger int
-	perImageMax int
-	stickyTier  func(msgIdx int, hash [sha256.Size]byte) int
-	prov        *imageProvenance
+	hardCap         int
+	triggerCap      int
+	softTarget      int
+	protTarget      int
+	dropTrigger     int
+	perImageMax     int
+	stickyTier      func(msgIdx int, hash [sha256.Size]byte) int
+	prov            *imageProvenance
+	onFail          func(reason string, totalImgs, protImgs int, elapsed time.Duration)
+	historyDeadline time.Duration
+	rescueDeadline  time.Duration
+	now             func() time.Time
 }
 
 type byteEdit struct {
@@ -323,6 +329,7 @@ type budgetImage struct {
 	decLoaded  bool
 	decImg     image.Image
 	decFmt     string
+	decBytes   int64
 	pngMeta    *pngInfo
 	opaque     *bool
 	unusable   bool
@@ -370,32 +377,56 @@ func (im *budgetImage) ensureOrig() bool {
 	return true
 }
 
-func (im *budgetImage) ensureDecoded(decodeUsed *int64) bool {
+func (im *budgetImage) releaseDecoded(decodeUsed *int64) {
+	if im.decImg == nil && !im.decLoaded {
+		return
+	}
+	if decodeUsed != nil && im.decBytes > 0 {
+		*decodeUsed -= im.decBytes
+		if *decodeUsed < 0 {
+			*decodeUsed = 0
+		}
+	}
+	im.decImg = nil
+	im.decLoaded = false
+	im.decBytes = 0
+}
+
+func (im *budgetImage) ensureDecoded(decodeUsed *int64, reclaim func()) bool {
 	if im.unusable {
 		return false
 	}
 	if im.decLoaded {
 		return im.decImg != nil
 	}
-	im.decLoaded = true
 	if !im.ensureOrig() {
 		return false
 	}
 	if im.origMIME == "image/png" {
 		info, err := parsePNGChunks(im.origRaw)
 		if err != nil || info.animated || info.interlaced {
+			im.decLoaded = true
 			im.unusable = true
 			return false
 		}
 		im.pngMeta = &info
 	}
-	img, fmtName, err := decodeBoundedImage(im.origRaw, im.origMIME, decodeUsed)
+	img, fmtName, rgbaBytes, err := decodeBoundedImage(im.origRaw, im.origMIME, decodeUsed)
+	if errors.Is(err, errTotalDecodeBudget) && reclaim != nil {
+		reclaim()
+		img, fmtName, rgbaBytes, err = decodeBoundedImage(im.origRaw, im.origMIME, decodeUsed)
+	}
 	if err != nil {
-		im.unusable = true
+		if !errors.Is(err, errTotalDecodeBudget) {
+			im.decLoaded = true
+			im.unusable = true
+		}
 		return false
 	}
+	im.decLoaded = true
 	im.decImg = img
 	im.decFmt = fmtName
+	im.decBytes = rgbaBytes
 	return true
 }
 
@@ -638,27 +669,33 @@ func makeDroppedSnapshot(im *budgetImage) imgSnapshot {
 	}
 }
 
-func encodeTierCandidate(im *budgetImage, tier int, decodeUsed *int64) ([]byte, string, bool) {
+func budgetTierSpec(origMIME string, tier int) (string, bool) {
+	switch tier {
+	case 1:
+		if origMIME != "image/png" {
+			return "", false
+		}
+		return "t1", true
+	case 2:
+		return "t2-q85", true
+	case 3:
+		return "t3-s85", true
+	case 4:
+		return "t4-s70-q75", true
+	default:
+		return "", false
+	}
+}
+
+func encodeTierCandidate(im *budgetImage, tier int, decodeUsed *int64, reclaim func()) ([]byte, string, bool) {
 	if im.kind == imgKindDropOnly || im.unusable {
 		return nil, "", false
 	}
 	if !im.ensureOrig() {
 		return nil, "", false
 	}
-	spec := ""
-	switch tier {
-	case 1:
-		if im.origMIME != "image/png" {
-			return nil, "", false
-		}
-		spec = "t1"
-	case 2:
-		spec = "t2-q85"
-	case 3:
-		spec = "t3-s85"
-	case 4:
-		spec = "t4-s70-q75"
-	default:
+	spec, ok := budgetTierSpec(im.origMIME, tier)
+	if !ok {
 		return nil, "", false
 	}
 	if raw, mime, ok := budgetCacheGet(im.hash, spec); ok {
@@ -681,37 +718,30 @@ func encodeTierCandidate(im *budgetImage, tier int, decodeUsed *int64) ([]byte, 
 		}
 		im.pngMeta = &info
 		best := buildChunkStrippedPNG(info)
-		if !im.ensureDecoded(decodeUsed) {
-			if len(best) > 0 && len(best) < len(im.origRaw) {
-				budgetCachePut(im.hash, spec, best, "image/png")
-				return best, "image/png", true
-			}
-			return nil, "", false
-		}
-		safe := collectSafePNGChunks(info, false)
-		if reenc, err := encodeBestPNG(im.decImg, safe); err == nil && len(reenc) < len(best) {
-			best = reenc
-		}
 		if len(best) > 0 && len(best) < len(im.origRaw) {
 			outRaw, outMIME = best, "image/png"
 		}
 
 	case 2:
-		if !im.ensureDecoded(decodeUsed) {
+		if !im.ensureDecoded(decodeUsed, reclaim) {
 			return nil, "", false
 		}
-		if im.origMIME == "image/png" && im.pngMeta != nil && im.pngMeta.hdr {
-			return nil, "", false
-		}
-		if im.origMIME == "image/png" && !im.isOpaque() {
-			return nil, "", false
-		}
-		if enc, err := encodeJPEGQuality(im.decImg, 85); err == nil && len(enc) < len(im.origRaw) {
+		isHDR := im.origMIME == "image/png" && im.pngMeta != nil && im.pngMeta.hdr
+		keepPNG := im.origMIME == "image/png" && (isHDR || !im.isOpaque())
+		if keepPNG {
+			var safe []pngChunk
+			if im.pngMeta != nil {
+				safe = collectSafePNGChunks(*im.pngMeta, false)
+			}
+			if enc, err := encodePNG(im.decImg, safe); err == nil && len(enc) < len(im.origRaw) {
+				outRaw, outMIME = enc, "image/png"
+			}
+		} else if enc, err := encodeJPEGQuality(im.decImg, 85); err == nil && len(enc) < len(im.origRaw) {
 			outRaw, outMIME = enc, "image/jpeg"
 		}
 
 	case 3, 4:
-		if !im.ensureDecoded(decodeUsed) {
+		if !im.ensureDecoded(decodeUsed, reclaim) {
 			return nil, "", false
 		}
 		b := im.decImg.Bounds()
@@ -737,7 +767,7 @@ func encodeTierCandidate(im *budgetImage, tier int, decodeUsed *int64) ([]byte, 
 			if im.pngMeta != nil {
 				safe = collectSafePNGChunks(*im.pngMeta, true)
 			}
-			if enc, err := encodeBestPNG(targetImg, safe); err == nil && len(enc) < len(im.origRaw) {
+			if enc, err := encodePNG(targetImg, safe); err == nil && len(enc) < len(im.origRaw) {
 				outRaw, outMIME = enc, "image/png"
 			}
 		} else {
@@ -746,6 +776,18 @@ func encodeTierCandidate(im *budgetImage, tier int, decodeUsed *int64) ([]byte, 
 			}
 			if enc, err := encodeJPEGQuality(targetImg, jpegQ); err == nil && len(enc) < len(im.origRaw) {
 				outRaw, outMIME = enc, "image/jpeg"
+			}
+			// For opaque PNG line-art/checkerboards where JPEG Q75 struggles (>=0.20 B/px)
+			// or at small/floor dimensions (<=800x800), compare full-res lossless PNG re-encode
+			// so Tier 4 strictly dominates JPEG when lossless PNG is smaller.
+			if tier == 4 && im.origMIME == "image/png" && (len(outRaw) == 0 || len(outRaw)*5 >= w*h || w*h <= 800*800) {
+				var safe []pngChunk
+				if im.pngMeta != nil {
+					safe = collectSafePNGChunks(*im.pngMeta, false)
+				}
+				if enc, err := encodePNG(im.decImg, safe); err == nil && len(enc) < len(im.origRaw) && (len(outRaw) == 0 || len(enc) < len(outRaw)) {
+					outRaw, outMIME = enc, "image/png"
+				}
 			}
 		}
 	}
@@ -822,10 +864,22 @@ func fitImageBudgetWithOptions(to provider.Protocol, body []byte, opts budgetFit
 }
 
 func fitImageBudgetWithProvenance(to provider.Protocol, body []byte, opts budgetFitOptions) (out []byte, dropped int, updates []stickyTierUpdate, nextProv *imageProvenance, ok bool) {
+	nowFn := opts.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	start := nowFn()
+	reportFail := func(reason string, totalImgs, protImgs int) {
+		if opts.onFail != nil {
+			opts.onFail(reason, totalImgs, protImgs, nowFn().Sub(start))
+		}
+	}
+
 	if opts.stickyTier == nil &&
 		(opts.triggerCap <= 0 || len(body) <= opts.triggerCap) &&
 		(opts.perImageMax <= 0 || len(body) <= opts.perImageMax) {
 		if opts.hardCap > 0 && len(body) > opts.hardCap {
+			reportFail("over_hard_cap", 0, 0)
 			return body, 0, nil, opts.prov, false
 		}
 		return body, 0, nil, opts.prov, true
@@ -833,7 +887,11 @@ func fitImageBudgetWithProvenance(to provider.Protocol, body []byte, opts budget
 
 	imgs, totalOcc := collectBudgetImagesWithProvenance(to, body, opts.prov)
 	if len(imgs) == 0 {
-		return body, 0, nil, opts.prov, opts.hardCap <= 0 || len(body) <= opts.hardCap
+		if opts.hardCap > 0 && len(body) > opts.hardCap {
+			reportFail("no_images_over_cap", 0, 0)
+			return body, 0, nil, opts.prov, false
+		}
+		return body, 0, nil, opts.prov, true
 	}
 
 	versions := make([][]imgSnapshot, len(imgs))
@@ -846,7 +904,31 @@ func fitImageBudgetWithProvenance(to provider.Protocol, body []byte, opts budget
 	totalLen := len(body)
 	var steps []applyStep
 	var decodeUsed int64
-	deadline := time.Now().Add(budgetDeadline)
+	histBudget := opts.historyDeadline
+	if histBudget <= 0 {
+		histBudget = budgetHistoryDeadline
+	}
+	rescueBudget := opts.rescueDeadline
+	if rescueBudget <= 0 {
+		rescueBudget = budgetRescueDeadline
+	}
+	historyDeadline := start.Add(histBudget)
+	reclaimExcept := func(except int) func() {
+		return func() {
+			for j := range imgs {
+				if j == except {
+					continue
+				}
+				imgs[j].releaseDecoded(&decodeUsed)
+			}
+		}
+	}
+	protCount := 0
+	for i := range imgs {
+		if imgs[i].isProtected {
+			protCount++
+		}
+	}
 
 	applySnap := func(idx int, snap imgSnapshot) {
 		prevVer := curVer[idx]
@@ -869,6 +951,8 @@ func fitImageBudgetWithProvenance(to provider.Protocol, body []byte, opts budget
 
 	// Step 0: apply previously committed sticky tiers before checking triggers so
 	// established history prefixes stay byte-identical once back under triggerCap.
+	// Warm cache hits apply unconditionally; cold re-encodes respect historyDeadline
+	// so expired global-cache entries cannot starve protected rescue.
 	if opts.stickyTier != nil {
 		for i := range imgs {
 			if imgs[i].isProtected || imgs[i].hash == ([sha256.Size]byte{}) {
@@ -890,7 +974,18 @@ func fitImageBudgetWithProvenance(to provider.Protocol, body []byte, opts budget
 				}
 				continue
 			}
-			if raw, mime, encOK := encodeTierCandidate(&imgs[i], stier, &decodeUsed); encOK {
+			spec, specOK := budgetTierSpec(imgs[i].origMIME, stier)
+			if !specOK {
+				continue
+			}
+			raw, mime, encOK := budgetCacheGet(imgs[i].hash, spec)
+			if !encOK {
+				if nowFn().After(historyDeadline) {
+					continue
+				}
+				raw, mime, encOK = encodeTierCandidate(&imgs[i], stier, &decodeUsed, reclaimExcept(i))
+			}
+			if encOK {
 				snap := makeCompressedSnapshot(&imgs[i], stier, raw, mime)
 				if snap.delta < 0 {
 					versions[i] = append(versions[i], snap)
@@ -967,10 +1062,15 @@ func fitImageBudgetWithProvenance(to provider.Protocol, body []byte, opts budget
 			}
 		}
 		if len(edits) == 0 {
-			return body, 0, nil, opts.prov, opts.hardCap <= 0 || len(body) <= opts.hardCap
+			if opts.hardCap > 0 && len(body) > opts.hardCap {
+				reportFail("over_hard_cap", len(imgs), protCount)
+				return body, 0, nil, opts.prov, false
+			}
+			return body, 0, nil, opts.prov, true
 		}
 		out = applyByteEdits(body, edits)
 		if opts.hardCap > 0 && len(out) > opts.hardCap {
+			reportFail("wire_over_hard_cap", len(imgs), protCount)
 			return body, 0, nil, opts.prov, false
 		}
 		nextProv = opts.prov
@@ -980,23 +1080,74 @@ func fitImageBudgetWithProvenance(to provider.Protocol, body []byte, opts budget
 		return out, dropped, updates, nextProv, true
 	}
 
-	// Phase A: enforce perImageMax for every oversized image.
+	rescueRemaining := rescueBudget
+	rescueTimedOut := false
+
+	// Phase A: enforce mandatory perImageMax before optional history compression/drops.
+	// Protected images run first against rescueRemaining (debiting only protected time,
+	// not intervening history passes) so an expired historyDeadline cannot starve them,
+	// and shrinking an oversized protected image upfront avoids unnecessarily dropping
+	// history images when the resulting body fits.
 	if needPerImg {
+		var protAStart, protADeadline time.Time
+		ranProtA := false
 		for i := range imgs {
-			if time.Now().After(deadline) {
-				break
-			}
-			if !overPerImg(i) || imgs[i].kind == imgKindDropOnly {
+			if !imgs[i].isProtected || !overPerImg(i) || imgs[i].kind == imgKindDropOnly {
 				continue
 			}
+			if !ranProtA {
+				ranProtA = true
+				protAStart = nowFn()
+				protADeadline = protAStart.Add(rescueRemaining)
+			}
+			reclaimExcept(i)()
 			for tier := 1; tier <= 4; tier++ {
-				if time.Now().After(deadline) {
+				if nowFn().After(protADeadline) {
+					rescueTimedOut = true
 					break
 				}
 				if tier <= versions[i][curVer[i]].tier {
 					continue
 				}
-				raw, mime, encOK := encodeTierCandidate(&imgs[i], tier, &decodeUsed)
+				raw, mime, encOK := encodeTierCandidate(&imgs[i], tier, &decodeUsed, reclaimExcept(i))
+				if !encOK {
+					continue
+				}
+				snap := makeCompressedSnapshot(&imgs[i], tier, raw, mime)
+				if len(raw) < curRawLen(i) || snap.delta < versions[i][curVer[i]].delta {
+					applySnap(i, snap)
+				}
+				if curRawLen(i) <= opts.perImageMax {
+					break
+				}
+			}
+			if rescueTimedOut {
+				break
+			}
+		}
+		if ranProtA {
+			if spent := nowFn().Sub(protAStart); spent > 0 {
+				rescueRemaining -= spent
+			}
+			if rescueRemaining < 0 {
+				rescueRemaining = 0
+			}
+		}
+		for i := range imgs {
+			if nowFn().After(historyDeadline) {
+				break
+			}
+			if imgs[i].isProtected || !overPerImg(i) || imgs[i].kind == imgKindDropOnly {
+				continue
+			}
+			for tier := 1; tier <= 4; tier++ {
+				if nowFn().After(historyDeadline) {
+					break
+				}
+				if tier <= versions[i][curVer[i]].tier {
+					continue
+				}
+				raw, mime, encOK := encodeTierCandidate(&imgs[i], tier, &decodeUsed, reclaimExcept(i))
 				if !encOK {
 					continue
 				}
@@ -1019,7 +1170,7 @@ func fitImageBudgetWithProvenance(to provider.Protocol, body []byte, opts budget
 		if cur.kind == snapDropped || cur.tier >= tier {
 			return
 		}
-		raw, mime, encOK := encodeTierCandidate(&imgs[idx], tier, &decodeUsed)
+		raw, mime, encOK := encodeTierCandidate(&imgs[idx], tier, &decodeUsed, reclaimExcept(idx))
 		if !encOK {
 			return
 		}
@@ -1042,12 +1193,13 @@ func fitImageBudgetWithProvenance(to provider.Protocol, body []byte, opts budget
 		dropTrig = opts.hardCap
 	}
 
-	compressHistory := (needTrigger || (opts.triggerCap > 0 && totalLen > opts.triggerCap)) && totalTarget > 0 && totalLen > totalTarget
+	needBodyTrigger := (opts.triggerCap > 0 && totalLen > opts.triggerCap) || (opts.hardCap > 0 && totalLen > opts.hardCap)
+	compressHistory := needBodyTrigger && totalTarget > 0 && totalLen > totalTarget
 
-	// Pass 0: Tier 1 lossless PNG metadata optimization on protected current-turn images (0 KV prefix cost).
+	// Pass 0: Tier 1 lossless PNG chunk stripping on protected current-turn images (0 KV prefix cost, <2ms/img).
 	if compressHistory {
 		for i := 0; i < len(imgs) && totalLen > totalTarget; i++ {
-			if time.Now().After(deadline) {
+			if nowFn().After(historyDeadline) {
 				break
 			}
 			if imgs[i].isProtected {
@@ -1059,14 +1211,14 @@ func fitImageBudgetWithProvenance(to provider.Protocol, body []byte, opts budget
 	// Pass 1: prefix-preserving full-res compression on history images (newest -> oldest, Tier 1 then Tier 2).
 	if compressHistory && totalLen > totalTarget {
 		for i := len(imgs) - 1; i >= 0 && totalLen > totalTarget; i-- {
-			if time.Now().After(deadline) {
+			if nowFn().After(historyDeadline) {
 				break
 			}
 			if imgs[i].isProtected {
 				continue
 			}
 			tryCompress(i, 1)
-			if totalLen <= totalTarget {
+			if totalLen <= totalTarget || nowFn().After(historyDeadline) {
 				break
 			}
 			tryCompress(i, 2)
@@ -1076,36 +1228,41 @@ func fitImageBudgetWithProvenance(to provider.Protocol, body []byte, opts budget
 	// Pass 2: prefix-preserving resize on history images (newest -> oldest, Tier 3 then Tier 4).
 	if compressHistory && totalLen > totalTarget {
 		for i := len(imgs) - 1; i >= 0 && totalLen > totalTarget; i-- {
-			if time.Now().After(deadline) {
+			if nowFn().After(historyDeadline) {
 				break
 			}
 			if imgs[i].isProtected {
 				continue
 			}
 			tryCompress(i, 3)
-			if totalLen <= totalTarget {
+			if totalLen <= totalTarget || nowFn().After(historyDeadline) {
 				break
 			}
 			tryCompress(i, 4)
 		}
 	}
 
-	// Pass 3: protected lossy fallback (Tiers 2..4) only if still over protCap.
-	if (compressHistory || (opts.hardCap > 0 && totalLen > opts.hardCap)) && protCap > 0 && totalLen > protCap {
-		for tier := 2; tier <= 4 && totalLen > protCap; tier++ {
-			for i := 0; i < len(imgs) && totalLen > protCap; i++ {
-				if time.Now().After(deadline) {
-					break
-				}
-				if imgs[i].isProtected {
-					tryCompress(i, tier)
-				}
+	// Pass 4 (before Pass 3): Tier 5 drops oldest history images down to totalTarget (never protected)
+	// before degrading protected current-turn images, and also drops any history image that still
+	// violates perImageMax. If Pass 3 later shrinks large protected PNGs, Phase C reverse rollback
+	// restores dropped history images when room remains under softTarget.
+	if opts.perImageMax > 0 {
+		for i := 0; i < len(imgs); i++ {
+			if imgs[i].isProtected || !overPerImg(i) || !canDrop(i) {
+				continue
+			}
+			cur := versions[i][curVer[i]]
+			if cur.kind == snapDropped {
+				continue
+			}
+			snap := makeDroppedSnapshot(&imgs[i])
+			if snap.delta < cur.delta {
+				applySnap(i, snap)
 			}
 		}
 	}
-
-	// Pass 4: Tier 5 drops oldest history images down to totalTarget (never protected) if still over dropTrig.
-	if (needTrigger || (opts.hardCap > 0 && totalLen > opts.hardCap)) && dropTrig > 0 && totalLen > dropTrig {
+	droppedInPass4 := false
+	if needBodyTrigger && dropTrig > 0 && totalLen > dropTrig {
 		dropGoal := totalTarget
 		if dropGoal <= 0 {
 			dropGoal = dropTrig
@@ -1121,12 +1278,62 @@ func fitImageBudgetWithProvenance(to provider.Protocol, body []byte, opts budget
 			snap := makeDroppedSnapshot(&imgs[i])
 			if snap.delta < cur.delta {
 				applySnap(i, snap)
+				droppedInPass4 = true
+			}
+		}
+	}
+
+	// Pass 3: body-driven rescue for protected images (Tiers 2..4) with its own dedicated rescueDeadline
+	// and reclaimed decode memory budget, so earlier history passes never starve current-turn rescue.
+	// Full-resolution Tier 2 aims for softTarget only when Pass 4 dropped history images (creating room
+	// for Phase C to restore them); otherwise Tier 2 and Tiers 3..4 stop at protCap.
+	if !rescueTimedOut && (compressHistory || (opts.hardCap > 0 && totalLen > opts.hardCap)) && protCap > 0 && totalLen > protCap {
+		reclaimExcept(-1)()
+		pass3Deadline := nowFn().Add(rescueRemaining)
+		for tier := 2; tier <= 4; tier++ {
+			tierGoal := protCap
+			if tier == 2 && droppedInPass4 && totalTarget > 0 && totalTarget < tierGoal {
+				tierGoal = totalTarget
+			}
+			if totalLen <= tierGoal {
+				continue
+			}
+			for i := 0; i < len(imgs) && totalLen > tierGoal; i++ {
+				if nowFn().After(pass3Deadline) {
+					rescueTimedOut = true
+					break
+				}
+				if imgs[i].isProtected {
+					tryCompress(i, tier)
+				}
+			}
+			if rescueTimedOut {
+				break
 			}
 		}
 	}
 
 	if opts.hardCap > 0 && totalLen > opts.hardCap {
+		reason := "over_hard_cap"
+		if rescueTimedOut {
+			reason = "rescue_deadline"
+		} else if protCount == 0 {
+			reason = "text_or_undroppable_over_cap"
+		}
+		reportFail(reason, len(imgs), protCount)
 		return body, 0, nil, opts.prov, false
+	}
+	if opts.perImageMax > 0 {
+		for i := range imgs {
+			if overPerImg(i) {
+				reason := "over_per_image_cap"
+				if rescueTimedOut {
+					reason = "rescue_deadline"
+				}
+				reportFail(reason, len(imgs), protCount)
+				return body, 0, nil, opts.prov, false
+			}
+		}
 	}
 
 	// Phase C: stepwise rollback of unnecessary steps in reverse application order,
@@ -1188,12 +1395,14 @@ func fitImageBudgetWithProvenance(to provider.Protocol, body []byte, opts budget
 	}
 	if len(edits) == 0 {
 		if opts.hardCap > 0 && len(body) > opts.hardCap {
+			reportFail("over_hard_cap", len(imgs), protCount)
 			return body, 0, nil, opts.prov, false
 		}
 		return body, 0, nil, opts.prov, true
 	}
 	out = applyByteEdits(body, edits)
 	if opts.hardCap > 0 && len(out) > opts.hardCap {
+		reportFail("wire_over_hard_cap", len(imgs), protCount)
 		return body, 0, nil, opts.prov, false
 	}
 	nextProv = opts.prov

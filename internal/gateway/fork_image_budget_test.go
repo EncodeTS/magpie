@@ -14,6 +14,7 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -619,9 +620,9 @@ func TestForkImageBudgetStepwiseRollback(t *testing.T) {
 
 	histDummy := &budgetImage{kind: imgKindDataURL, origMIME: "image/png", origB64: strings.SplitN(histURL, ",", 2)[1], hash: sha256.Sum256([]byte(histURL))}
 	protDummy := &budgetImage{kind: imgKindDataURL, origMIME: "image/png", origB64: strings.SplitN(protURL, ",", 2)[1], hash: sha256.Sum256([]byte(protURL))}
-	t1Hist, _, okHist := encodeTierCandidate(histDummy, 1, nil)
-	t1Prot, _, okProt := encodeTierCandidate(protDummy, 1, nil)
-	t2Hist, _, okHistT2 := encodeTierCandidate(histDummy, 2, nil)
+	t1Hist, _, okHist := encodeTierCandidate(histDummy, 1, nil, nil)
+	t1Prot, _, okProt := encodeTierCandidate(protDummy, 1, nil, nil)
+	t2Hist, _, okHistT2 := encodeTierCandidate(histDummy, 2, nil, nil)
 	if !okHist || !okProt || !okHistT2 {
 		t.Fatalf("expected Tier 1/2 improvements on fixtures (okHist=%v okProt=%v okHistT2=%v)", okHist, okProt, okHistT2)
 	}
@@ -881,8 +882,8 @@ func TestForkImageBudgetStickyFloorPreventsRollbackFlip(t *testing.T) {
 	}
 	// Simulate img0 already sticky at Tier 2 (JPEG). Compute img0/img1 Tier 2 wire sizes so total
 	// starts above triggerCap before img1 compresses, yet after img1 -> T2 leaves > len(img0URL) room.
-	t2Img0, _, ok0 := encodeTierCandidate(&imgs[0], 2, nil)
-	t2Img1, _, ok1 := encodeTierCandidate(&imgs[1], 2, nil)
+	t2Img0, _, ok0 := encodeTierCandidate(&imgs[0], 2, nil, nil)
+	t2Img1, _, ok1 := encodeTierCandidate(&imgs[1], 2, nil, nil)
 	if !ok0 || !ok1 {
 		t.Fatalf("fixture encode failed (ok0=%v ok1=%v)", ok0, ok1)
 	}
@@ -1119,5 +1120,633 @@ func TestForkImageBudgetProtectedLosslessBeforeHistoryTouch(t *testing.T) {
 	}
 	if !strings.HasPrefix(urls[1], "data:image/png;base64,") {
 		t.Fatalf("expected protected image to remain lossless PNG, got %.40s", urls[1])
+	}
+}
+
+func makeTexturedOpaquePNG(w, h int, seed uint32, level png.CompressionLevel, extra ...[]byte) []byte {
+	im := image.NewRGBA(image.Rect(0, 0, w, h))
+	phase := float64(seed%37) * 0.17
+	for y := range h {
+		fy := float64(y) / float64(max(h, 1))
+		sy := math.Sin(fy*41.0 + phase)
+		cy := math.Cos(fy*29.0 - phase)
+		for x := range w {
+			// Smooth multi-frequency shading (similar entropy to rendered illustrations)
+			// so PNG stays ~1-1.5 MB while JPEG Q85 shrinks ~85-90%.
+			fx := float64(x) / float64(max(w, 1))
+			v1 := math.Sin(fx*37.0+fy*23.0+phase) + 0.5*math.Cos((fx-fy)*53.0)
+			v2 := math.Cos(fx*31.0-fy*43.0+phase*1.3) + 0.5*sy
+			v3 := math.Sin((fx*fx+fy*fy)*79.0+phase*0.7) + 0.5*cy
+			im.SetRGBA(x, y, color.RGBA{
+				R: uint8(128 + 52*v1 + 24*v2),
+				G: uint8(128 + 48*v2 + 26*v3),
+				B: uint8(128 + 50*v3 + 22*v1),
+				A: 255,
+			})
+		}
+	}
+	var b bytes.Buffer
+	_ = (&png.Encoder{CompressionLevel: level}).Encode(&b, im)
+	raw := b.Bytes()
+	if len(extra) == 0 {
+		return raw
+	}
+	var ex []byte
+	for _, ch := range extra {
+		ex = append(ex, ch...)
+	}
+	return bytes.Join([][]byte{raw[:8+12+13], ex, raw[8+12+13:]}, nil)
+}
+
+func TestForkImageBudgetFourLargeProtectedPNGsFitFastUnder5MiB(t *testing.T) {
+	resetImageBudgetCacheForTest()
+
+	histURL := toDataURL("image/png", makeTexturedOpaquePNG(900, 900, 101, png.DefaultCompression))
+	cabx := makeRawPNGChunk("caBX", bytes.Repeat([]byte{0x5a}, 20_000))
+	protURLs := make([]string, 4)
+	for i := range 4 {
+		protURLs[i] = toDataURL("image/png", makeTexturedOpaquePNG(1254, 1254, uint32(200+i), png.DefaultCompression, cabx))
+	}
+
+	body := []byte(fmt.Sprintf(`{"model":"gemini-4-neon","messages":[`+
+		`{"role":"user","content":[{"type":"text","text":"earlier"},{"type":"image_url","image_url":{"url":%q}}]},`+
+		`{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"imagegen","arguments":"{}"}}]},`+
+		`{"role":"tool","tool_call_id":"c1","content":"ok"},`+
+		`{"role":"user","content":[{"type":"text","text":%q},`+
+		`{"type":"image_url","image_url":{"url":%q}},`+
+		`{"type":"image_url","image_url":{"url":%q}},`+
+		`{"type":"image_url","image_url":{"url":%q}},`+
+		`{"type":"image_url","image_url":{"url":%q}}]}]}`,
+		histURL, strings.Repeat("a", 1_500_000), protURLs[0], protURLs[1], protURLs[2], protURLs[3]))
+
+	if len(body) <= copilotChatHardCap {
+		t.Fatalf("fixture should exceed 5 MiB hardCap, got %d", len(body))
+	}
+	prov := &imageProvenance{
+		roles: []imageOrigin{
+			imgOriginHistory,
+			imgOriginTrailingTool,
+			imgOriginTrailingTool,
+			imgOriginTrailingTool,
+			imgOriginTrailingTool,
+		},
+	}
+
+	out, dropped, _, _, ok := fitImageBudgetWithProvenance(provider.Chat, body, budgetFitOptions{
+		hardCap:     copilotChatHardCap,
+		triggerCap:  copilotChatHardCap,
+		softTarget:  copilotChatSoftCap,
+		protTarget:  copilotChatHardCap,
+		dropTrigger: copilotChatHardCap,
+		perImageMax: copilotChatPerImageMax,
+		prov:        prov,
+	})
+
+	if !ok || len(out) > copilotChatHardCap {
+		t.Fatalf("4 protected 1254x1254 PNGs failed to fit under 5 MiB: ok=%v len=%d hardCap=%d", ok, len(out), copilotChatHardCap)
+	}
+	if dropped != 0 {
+		t.Fatalf("expected Phase C rollback to restore history image once protected PNGs fit as JPEG, got dropped=%d (len=%d)", dropped, len(out))
+	}
+	urls := extractChatDataURLs(t, out)
+	if len(urls) != 5 {
+		t.Fatalf("expected all 5 images preserved, got %d", len(urls))
+	}
+	jpegCount := 0
+	for i := 1; i < 5; i++ {
+		if strings.HasPrefix(urls[i], "data:image/jpeg;base64,") {
+			jpegCount++
+		}
+	}
+	if jpegCount < 2 {
+		t.Fatalf("expected protected PNGs to convert to JPEG under 5 MiB cap, got jpegCount=%d", jpegCount)
+	}
+}
+
+func TestForkImageBudgetDropsOldHistoryBeforeLossyProtected(t *testing.T) {
+	resetImageBudgetCacheForTest()
+
+	// Two uncompressible drop-only history images (~1.6 MB each) + 1 crisp protected opaque PNG (~1.2 MB)
+	// + ~1.5 MB text = ~5.9 MB (> 5 MiB hardCap).
+	// Dropping old history brings body to ~2.7 MB (<= 4 MiB softTarget), so the protected PNG must stay lossless.
+	hist0 := "data:image/png;base64,HIST0_" + strings.Repeat("Z", 1_600_000)
+	hist1 := "data:image/png;base64,HIST1_" + strings.Repeat("Y", 1_600_000)
+	protPNG := makeTexturedOpaquePNG(900, 900, 77, png.DefaultCompression)
+	protURL := toDataURL("image/png", protPNG)
+
+	body := []byte(fmt.Sprintf(`{"model":"gemini-4-neon","messages":[`+
+		`{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}}]},`+
+		`{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}}]},`+
+		`{"role":"user","content":[{"type":"text","text":%q},{"type":"image_url","image_url":{"url":%q}}]}]}`,
+		hist0, hist1, strings.Repeat("t", 1_500_000), protURL))
+
+	if len(body) <= copilotChatHardCap {
+		t.Fatalf("fixture should exceed 5 MiB hardCap, got %d", len(body))
+	}
+	out, dropped, _, _, ok := fitImageBudgetWithProvenance(provider.Chat, body, budgetFitOptions{
+		hardCap:     copilotChatHardCap,
+		triggerCap:  copilotChatHardCap,
+		softTarget:  copilotChatSoftCap,
+		protTarget:  copilotChatHardCap,
+		dropTrigger: copilotChatHardCap,
+		perImageMax: copilotChatPerImageMax,
+	})
+	if !ok || len(out) > copilotChatHardCap {
+		t.Fatalf("expected fit under 5 MiB: ok=%v len=%d", ok, len(out))
+	}
+	if dropped == 0 {
+		t.Fatalf("expected old history images to be dropped before lossy-compressing protected PNG (len=%d)", len(out))
+	}
+	urls := extractChatDataURLs(t, out)
+	if len(urls) == 0 || urls[len(urls)-1] != protURL {
+		t.Fatalf("protected current-turn PNG should stay byte-identical lossless when dropping history suffices")
+	}
+}
+
+func TestForkImageBudgetProtectedDecodeNotStarvedByHistoryDecodeBudget(t *testing.T) {
+	resetImageBudgetCacheForTest()
+
+	// 18 distinct 1254x1254 history PNGs genuinely exceed the 96 MiB (100,663,296 B) cumulative RGBA
+	// decode budget: 18 * 1254 * 1254 * 4 = 113,221,152 B. Protected current-turn PNGs must still
+	// reclaim decoded history memory and convert to JPEG to meet hardCap.
+	var msgs []string
+	var roles []imageOrigin
+	for i := range 18 {
+		im := image.NewRGBA(image.Rect(0, 0, 1254, 1254))
+		im.SetRGBA(i, i, color.RGBA{R: uint8(i + 1), G: 100, B: 200, A: 255})
+		var buf bytes.Buffer
+		_ = (&png.Encoder{CompressionLevel: png.BestSpeed}).Encode(&buf, im)
+		u := toDataURL("image/png", buf.Bytes())
+		msgs = append(msgs, fmt.Sprintf(`{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}}]}`, u))
+		roles = append(roles, imgOriginHistory)
+	}
+	prot0 := toDataURL("image/png", makeTexturedOpaquePNG(1254, 1254, 301, png.DefaultCompression))
+	prot1 := toDataURL("image/png", makeTexturedOpaquePNG(1254, 1254, 302, png.DefaultCompression))
+	msgs = append(msgs, fmt.Sprintf(`{"role":"user","content":[{"type":"text","text":%q},{"type":"image_url","image_url":{"url":%q}},{"type":"image_url","image_url":{"url":%q}}]}`,
+		strings.Repeat("x", 2_800_000), prot0, prot1))
+	roles = append(roles, imgOriginTrailingTool, imgOriginTrailingTool)
+
+	body := []byte(`{"model":"gemini-4-neon","messages":[` + strings.Join(msgs, ",") + `]}`)
+	if len(body) <= copilotChatHardCap {
+		t.Fatalf("fixture should exceed 5 MiB hardCap, got %d", len(body))
+	}
+
+	out, _, _, _, ok := fitImageBudgetWithProvenance(provider.Chat, body, budgetFitOptions{
+		hardCap:         copilotChatHardCap,
+		triggerCap:      copilotChatHardCap,
+		softTarget:      copilotChatSoftCap,
+		protTarget:      copilotChatHardCap,
+		dropTrigger:     copilotChatHardCap,
+		perImageMax:     copilotChatPerImageMax,
+		prov:            &imageProvenance{roles: roles},
+		historyDeadline: 30 * time.Second,
+	})
+	if !ok || len(out) > copilotChatHardCap {
+		t.Fatalf("protected images were starved by history decode budget: ok=%v len=%d hardCap=%d", ok, len(out), copilotChatHardCap)
+	}
+}
+
+func TestForkImageBudgetDecodeReclaimAccounting(t *testing.T) {
+	// Deterministic unit test for total decode budget exhaustion, reclaim, retry, and accounting.
+	raw := makeTestOpaquePNG(1000, 1000, 9, png.BestSpeed) // 4,000,000 B RGBA
+	imgs := make([]budgetImage, 2)
+	for i := range imgs {
+		imgs[i] = budgetImage{
+			origMIME:   "image/png",
+			origRaw:    raw,
+			origLoaded: true,
+		}
+	}
+
+	var decodeUsed int64
+	if !imgs[0].ensureDecoded(&decodeUsed, nil) {
+		t.Fatal("first decode failed unexpectedly")
+	}
+	const rgba1000 = int64(1000 * 1000 * 4)
+	if decodeUsed != rgba1000 || imgs[0].decBytes != rgba1000 {
+		t.Fatalf("expected decodeUsed=%d decBytes=%d, got %d / %d", rgba1000, rgba1000, decodeUsed, imgs[0].decBytes)
+	}
+
+	// Push decodeUsed just shy of forkTotalDecodeBudget so imgs[1] triggers errTotalDecodeBudget.
+	decodeUsed = forkTotalDecodeBudget - rgba1000 + 1
+	imgs[0].decBytes = decodeUsed
+	reclaimed := 0
+	reclaim := func() {
+		reclaimed++
+		imgs[0].releaseDecoded(&decodeUsed)
+	}
+
+	// Without reclaim, failure must stay retryable (unusable == false, decLoaded == false).
+	if imgs[1].ensureDecoded(&decodeUsed, nil) {
+		t.Fatal("expected decode to fail when budget exhausted without reclaim")
+	}
+	if imgs[1].unusable || imgs[1].decLoaded {
+		t.Fatalf("total decode budget failure must remain retryable: unusable=%v decLoaded=%v", imgs[1].unusable, imgs[1].decLoaded)
+	}
+
+	// With reclaim, imgs[0] is evicted, decodeUsed drops to 0, and imgs[1] succeeds cleanly.
+	if !imgs[1].ensureDecoded(&decodeUsed, reclaim) {
+		t.Fatal("expected decode to succeed after reclaim")
+	}
+	if reclaimed != 1 {
+		t.Fatalf("expected reclaim called once, got %d", reclaimed)
+	}
+	if imgs[0].decImg != nil || imgs[0].decLoaded || imgs[0].decBytes != 0 {
+		t.Fatalf("expected imgs[0] released after reclaim")
+	}
+	if decodeUsed != rgba1000 || imgs[1].decBytes != rgba1000 {
+		t.Fatalf("expected decodeUsed=%d after reclaim+decode, got %d (decBytes=%d)", rgba1000, decodeUsed, imgs[1].decBytes)
+	}
+}
+
+func TestForkImageBudgetProtectedRescueSurvivesExpiredHistoryDeadline(t *testing.T) {
+	resetImageBudgetCacheForTest()
+
+	prot0 := toDataURL("image/png", makeTexturedOpaquePNG(1254, 1254, 401, png.DefaultCompression))
+	prot1 := toDataURL("image/png", makeTexturedOpaquePNG(1254, 1254, 402, png.DefaultCompression))
+	body := []byte(fmt.Sprintf(`{"model":"gemini-4-neon","messages":[{"role":"user","content":[{"type":"text","text":%q},{"type":"image_url","image_url":{"url":%q}},{"type":"image_url","image_url":{"url":%q}}]}]}`,
+		strings.Repeat("x", 2_800_000), prot0, prot1))
+	if len(body) <= copilotChatHardCap {
+		t.Fatalf("fixture should exceed 5 MiB hardCap, got %d", len(body))
+	}
+
+	out, dropped, _, _, ok := fitImageBudgetWithProvenance(provider.Chat, body, budgetFitOptions{
+		hardCap:         copilotChatHardCap,
+		triggerCap:      copilotChatHardCap,
+		softTarget:      copilotChatSoftCap,
+		protTarget:      copilotChatHardCap,
+		dropTrigger:     copilotChatHardCap,
+		perImageMax:     copilotChatPerImageMax,
+		historyDeadline: time.Nanosecond,
+	})
+	if !ok || dropped != 0 || len(out) > copilotChatHardCap {
+		t.Fatalf("protected rescue failed after expired history deadline: ok=%v dropped=%d len=%d", ok, dropped, len(out))
+	}
+}
+
+func TestForkImageBudgetHistoryWorkDoesNotSpendProtectedRescueBudget(t *testing.T) {
+	resetImageBudgetCacheForTest()
+	// Request requires BOTH protected Phase A (prot0 > 3 MiB raw) AND protected Pass 3
+	// (prot1 + prot2 + text still > 5 MiB after Phase A and history passes).
+	// Simulate an intervening history encode that overruns wall clock by 10s (> 3s rescueBudget):
+	// Pass 3 must still receive the remaining protected budget and succeed.
+	histURL := toDataURL("image/png", makeTexturedOpaquePNG(900, 900, 901, png.DefaultCompression))
+	prot0URL := toDataURL("image/png", makeTestOpaquePNG(1030, 1030, 65, png.NoCompression))
+	prot1URL := toDataURL("image/png", makeTexturedOpaquePNG(1254, 1254, 903, png.DefaultCompression))
+	prot2URL := toDataURL("image/png", makeTexturedOpaquePNG(1254, 1254, 904, png.DefaultCompression))
+	body := []byte(fmt.Sprintf(`{"model":"gemini-4-neon","messages":[`+
+		`{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}}]},`+
+		`{"role":"user","content":[{"type":"text","text":%q},`+
+		`{"type":"image_url","image_url":{"url":%q}},`+
+		`{"type":"image_url","image_url":{"url":%q}},`+
+		`{"type":"image_url","image_url":{"url":%q}}]}]}`,
+		histURL, strings.Repeat("b", 2_600_000), prot0URL, prot1URL, prot2URL))
+
+	base := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	calls := 0
+	fakeNow := func() time.Time {
+		calls++
+		// Calls 1..5 cover start + Phase A protected (~0.4s spent); then jump +10s during history passes.
+		if calls <= 5 {
+			return base.Add(time.Duration(calls) * 100 * time.Millisecond)
+		}
+		return base.Add(10*time.Second + time.Duration(calls)*10*time.Millisecond)
+	}
+
+	out, _, _, _, ok := fitImageBudgetWithProvenance(provider.Chat, body, budgetFitOptions{
+		hardCap:         copilotChatHardCap,
+		triggerCap:      copilotChatHardCap,
+		softTarget:      copilotChatSoftCap,
+		protTarget:      copilotChatHardCap,
+		dropTrigger:     copilotChatHardCap,
+		perImageMax:     copilotChatPerImageMax,
+		historyDeadline: 2 * time.Second,
+		rescueDeadline:  3 * time.Second,
+		now:             fakeNow,
+	})
+	if !ok || len(out) > copilotChatHardCap {
+		t.Fatalf("history wall-clock overrun starved Pass 3 protected rescue: ok=%v len=%d", ok, len(out))
+	}
+}
+
+func TestForkImageBudgetUncompressedAlphaPNGAtFloorFitsLosslessly(t *testing.T) {
+	resetImageBudgetCacheForTest()
+	// Metadata-free 720x720 NoCompression RGBA PNG (~2.08 MB raw, ~2.77 MB b64) at the 720px resize floor:
+	// Tier 1 chunk strip saves 0, Tiers 3-4 cannot resize <= 720px, Tier 2 lossless PNG re-encode must shrink it.
+	im := image.NewNRGBA(image.Rect(0, 0, 720, 720))
+	for y := range 720 {
+		for x := range 720 {
+			a := uint8(255)
+			if (x+y)%4 == 0 {
+				a = 180
+			}
+			im.SetNRGBA(x, y, color.NRGBA{R: uint8(x / 3), G: uint8(y / 3), B: 120, A: a})
+		}
+	}
+	var rawBuf bytes.Buffer
+	if err := (&png.Encoder{CompressionLevel: png.NoCompression}).Encode(&rawBuf, im); err != nil {
+		t.Fatal(err)
+	}
+	rawPNG := rawBuf.Bytes()
+	alphaURL := toDataURL("image/png", rawPNG)
+	body := []byte(fmt.Sprintf(`{"model":"gemini-4-neon","messages":[{"role":"user","content":[{"type":"text","text":%q},{"type":"image_url","image_url":{"url":%q}}]}]}`,
+		strings.Repeat("t", 2_700_000), alphaURL))
+	if len(body) <= copilotChatHardCap {
+		t.Fatalf("fixture should exceed 5 MiB hardCap, got %d", len(body))
+	}
+
+	out, dropped, _, _, ok := fitImageBudgetWithProvenance(provider.Chat, body, budgetFitOptions{
+		hardCap:     copilotChatHardCap,
+		triggerCap:  copilotChatHardCap,
+		softTarget:  copilotChatSoftCap,
+		protTarget:  copilotChatHardCap,
+		dropTrigger: copilotChatHardCap,
+		perImageMax: copilotChatPerImageMax,
+	})
+	if !ok || dropped != 0 || len(out) > copilotChatHardCap {
+		t.Fatalf("uncompressed 720x720 alpha PNG failed to fit: ok=%v dropped=%d len=%d", ok, dropped, len(out))
+	}
+	urls := extractChatDataURLs(t, out)
+	if len(urls) != 1 || !strings.HasPrefix(urls[0], "data:image/png;base64,") {
+		t.Fatalf("expected lossless PNG output with alpha preserved, got %.40s", urls)
+	}
+	_, b64, _ := parseSupportedDataURL(urls[0])
+	decRaw, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decImg, err := png.Decode(bytes.NewReader(decRaw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if isOpaqueImage(decImg) {
+		t.Fatal("expected alpha transparency to be preserved")
+	}
+}
+
+func TestForkImageBudgetProtectedPerImageCapSurvivesExpiredHistoryDeadline(t *testing.T) {
+	resetImageBudgetCacheForTest()
+	// Two >3 MiB raw PNGs (one history, one protected). With an expired historyDeadline,
+	// dropping history leaves ~4.25 MiB (< 5 MiB hardCap), so protected perImageMax rescue
+	// must STILL run and bring the protected image <= 3 MiB.
+	histRaw := makeTestOpaquePNG(1030, 1030, 61, png.NoCompression)
+	protRaw := makeTestOpaquePNG(1030, 1030, 62, png.NoCompression)
+	if len(histRaw) <= copilotChatPerImageMax || len(protRaw) <= copilotChatPerImageMax {
+		t.Fatalf("expected both fixtures > 3 MiB raw, got %d / %d", len(histRaw), len(protRaw))
+	}
+	body := []byte(fmt.Sprintf(`{"model":"gemini-4-neon","messages":[`+
+		`{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}}]},`+
+		`{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}}]}]}`,
+		toDataURL("image/png", histRaw), toDataURL("image/png", protRaw)))
+
+	out, dropped, _, _, ok := fitImageBudgetWithProvenance(provider.Chat, body, budgetFitOptions{
+		hardCap:         copilotChatHardCap,
+		triggerCap:      copilotChatHardCap,
+		softTarget:      copilotChatSoftCap,
+		protTarget:      copilotChatHardCap,
+		dropTrigger:     copilotChatHardCap,
+		perImageMax:     copilotChatPerImageMax,
+		historyDeadline: time.Nanosecond,
+	})
+	if !ok || len(out) > copilotChatHardCap {
+		t.Fatalf("protected perImageMax rescue failed: ok=%v dropped=%d len=%d", ok, dropped, len(out))
+	}
+	urls := extractChatDataURLs(t, out)
+	if len(urls) == 0 {
+		t.Fatal("expected protected image preserved")
+	}
+	for i, u := range urls {
+		_, b64, _ := parseSupportedDataURL(u)
+		raw, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(raw) > copilotChatPerImageMax {
+			t.Fatalf("image %d still exceeds perImageMax (%d > %d)", i, len(raw), copilotChatPerImageMax)
+		}
+	}
+
+	// Uncompressible protected image > perImageMax (e.g. animated APNG) must fail honestly with over_per_image_cap.
+	actl := makeRawPNGChunk("acTL", []byte{0, 0, 0, 2, 0, 0, 0, 0})
+	hugeAPNG := makeTestOpaquePNG(1030, 1030, 63, png.NoCompression, actl)
+	badBody := []byte(fmt.Sprintf(`{"model":"gemini-4-neon","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}}]}]}`, toDataURL("image/png", hugeAPNG)))
+	var failReason string
+	_, _, _, _, badOK := fitImageBudgetWithProvenance(provider.Chat, badBody, budgetFitOptions{
+		hardCap:     copilotChatHardCap,
+		triggerCap:  copilotChatHardCap,
+		perImageMax: copilotChatPerImageMax,
+		onFail: func(reason string, _, _ int, _ time.Duration) {
+			failReason = reason
+		},
+	})
+	if badOK || failReason != "over_per_image_cap" {
+		t.Fatalf("expected ok=false reason=over_per_image_cap, got ok=%v reason=%q", badOK, failReason)
+	}
+}
+
+func TestForkImageBudgetMandatoryProtectedPerImageDoesNotDropHistory(t *testing.T) {
+	resetImageBudgetCacheForTest()
+	// Protected >3 MiB raw (~4.25 MiB wire) PNG + 3.8 MiB text + 0.3 MiB uncompressible history.
+	// Mandatory protected perImageMax compression shrinks protected to ~0.15 MiB, leaving ~4.25 MiB
+	// (<= 5 MiB hardCap, > 4 MiB softTarget). History must NOT be dropped.
+	histURL := "data:image/png;base64,HIST_" + strings.Repeat("H", 300_000)
+	protRaw := makeTestOpaquePNG(1030, 1030, 64, png.NoCompression)
+	if len(protRaw) <= copilotChatPerImageMax {
+		t.Fatalf("expected protRaw > 3 MiB, got %d", len(protRaw))
+	}
+	body := []byte(fmt.Sprintf(`{"model":"gemini-4-neon","messages":[`+
+		`{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}}]},`+
+		`{"role":"user","content":[{"type":"text","text":%q},{"type":"image_url","image_url":{"url":%q}}]}]}`,
+		histURL, strings.Repeat("m", 3_800_000), toDataURL("image/png", protRaw)))
+
+	out, dropped, _, _, ok := fitImageBudgetWithProvenance(provider.Chat, body, budgetFitOptions{
+		hardCap:     copilotChatHardCap,
+		triggerCap:  copilotChatHardCap,
+		softTarget:  copilotChatSoftCap,
+		protTarget:  copilotChatHardCap,
+		dropTrigger: copilotChatHardCap,
+		perImageMax: copilotChatPerImageMax,
+	})
+	if !ok || len(out) > copilotChatHardCap {
+		t.Fatalf("mandatory perImageMax fit failed: ok=%v dropped=%d len=%d", ok, dropped, len(out))
+	}
+	if dropped != 0 {
+		t.Fatalf("history should not be dropped when mandatory protected perImageMax already fits under hardCap (dropped=%d len=%d)", dropped, len(out))
+	}
+	urls := extractChatDataURLs(t, out)
+	if len(urls) != 2 || urls[0] != histURL {
+		t.Fatalf("expected history image preserved intact, got %d urls", len(urls))
+	}
+}
+
+func TestForkImageBudgetOpaqueCheckerboardAtFloorFitsLosslessly(t *testing.T) {
+	resetImageBudgetCacheForTest()
+	// Metadata-free 720x720 NoCompression 2-color checkerboard: lossless PNG is ~5 KB, while JPEG Q75 is ~216 KB.
+	// Pad text so available image budget (~60 KB) lies strictly between lossless PNG and JPEG Q75.
+	im := image.NewRGBA(image.Rect(0, 0, 720, 720))
+	for y := range 720 {
+		for x := range 720 {
+			c := color.RGBA{255, 255, 255, 255}
+			if (x/2+y/2)%2 == 0 {
+				c = color.RGBA{0, 0, 0, 255}
+			}
+			im.SetRGBA(x, y, c)
+		}
+	}
+	var rawBuf bytes.Buffer
+	if err := (&png.Encoder{CompressionLevel: png.NoCompression}).Encode(&rawBuf, im); err != nil {
+		t.Fatal(err)
+	}
+	checkerURL := toDataURL("image/png", rawBuf.Bytes())
+	padLen := copilotChatHardCap - 60_000
+	body := []byte(fmt.Sprintf(`{"model":"gemini-4-neon","messages":[{"role":"user","content":[{"type":"text","text":%q},{"type":"image_url","image_url":{"url":%q}}]}]}`,
+		strings.Repeat("c", padLen), checkerURL))
+	if len(body) <= copilotChatHardCap {
+		t.Fatalf("fixture should exceed 5 MiB hardCap, got %d", len(body))
+	}
+
+	out, dropped, _, _, ok := fitImageBudgetWithProvenance(provider.Chat, body, budgetFitOptions{
+		hardCap:     copilotChatHardCap,
+		triggerCap:  copilotChatHardCap,
+		softTarget:  copilotChatSoftCap,
+		protTarget:  copilotChatHardCap,
+		dropTrigger: copilotChatHardCap,
+		perImageMax: copilotChatPerImageMax,
+	})
+	if !ok || dropped != 0 || len(out) > copilotChatHardCap {
+		t.Fatalf("opaque checkerboard PNG at 720px floor failed to fit losslessly: ok=%v dropped=%d len=%d", ok, dropped, len(out))
+	}
+	urls := extractChatDataURLs(t, out)
+	if len(urls) != 1 || !strings.HasPrefix(urls[0], "data:image/png;base64,") {
+		t.Fatalf("expected lossless PNG output for checkerboard, got %.40s", urls)
+	}
+}
+
+func TestForkImageBudgetProtectedOnlyStopsAtHardCapNotSoftTarget(t *testing.T) {
+	resetImageBudgetCacheForTest()
+	// Two ~1.5 MB b64 protected PNGs + ~2.4 MB text = ~5.4 MB (> 5 MiB hardCap), no history images.
+	// Converting just the first PNG to JPEG drops total to ~4.1-4.3 MB (<= 5 MiB hardCap, > 4 MiB softTarget).
+	// Because no history was dropped, Tier 2 must stop at protCap (5 MiB) and keep the 2nd PNG lossless!
+	prot0 := toDataURL("image/png", makeTexturedOpaquePNG(1254, 1254, 701, png.DefaultCompression))
+	prot1 := toDataURL("image/png", makeTexturedOpaquePNG(1254, 1254, 702, png.DefaultCompression))
+	padLen := copilotChatHardCap + 200_000 - len(prot0) - len(prot1)
+	body := []byte(fmt.Sprintf(`{"model":"gemini-4-neon","messages":[{"role":"user","content":[{"type":"text","text":%q},{"type":"image_url","image_url":{"url":%q}},{"type":"image_url","image_url":{"url":%q}}]}]}`,
+		strings.Repeat("p", padLen), prot0, prot1))
+
+	out, dropped, _, _, ok := fitImageBudgetWithProvenance(provider.Chat, body, budgetFitOptions{
+		hardCap:     copilotChatHardCap,
+		triggerCap:  copilotChatHardCap,
+		softTarget:  copilotChatSoftCap,
+		protTarget:  copilotChatHardCap,
+		dropTrigger: copilotChatHardCap,
+		perImageMax: copilotChatPerImageMax,
+	})
+	if !ok || dropped != 0 || len(out) > copilotChatHardCap {
+		t.Fatalf("protected-only fit failed: ok=%v dropped=%d len=%d", ok, dropped, len(out))
+	}
+	urls := extractChatDataURLs(t, out)
+	if len(urls) != 2 {
+		t.Fatalf("expected 2 images, got %d", len(urls))
+	}
+	if !strings.HasPrefix(urls[0], "data:image/jpeg;base64,") {
+		t.Fatalf("expected first protected PNG converted to JPEG, got %.40s", urls[0])
+	}
+	if urls[1] != prot1 {
+		t.Fatalf("expected second protected PNG to remain byte-identical lossless PNG when hardCap is already met")
+	}
+}
+
+func TestForkImageBudgetColdStickyReplayRespectsHistoryDeadline(t *testing.T) {
+	resetImageBudgetCacheForTest()
+	histRaw := makeTexturedOpaquePNG(900, 900, 801, png.DefaultCompression)
+	histURL := toDataURL("image/png", histRaw)
+	protURL := toDataURL("image/png", makeTexturedOpaquePNG(1254, 1254, 802, png.DefaultCompression))
+	body := []byte(fmt.Sprintf(`{"model":"gemini-4-neon","messages":[`+
+		`{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}}]},`+
+		`{"role":"user","content":[{"type":"text","text":%q},{"type":"image_url","image_url":{"url":%q}}]}]}`,
+		histURL, strings.Repeat("s", 100_000), protURL))
+
+	stickyAllT2 := func(_ int, _ [sha256.Size]byte) int { return 2 }
+
+	// 1. Cold cache + expired historyDeadline -> Step 0 skips cold re-encode so history stays original PNG.
+	outCold, _, _, _, okCold := fitImageBudgetWithProvenance(provider.Chat, body, budgetFitOptions{
+		hardCap:         copilotChatHardCap,
+		triggerCap:      copilotChatHardCap,
+		softTarget:      copilotChatSoftCap,
+		stickyTier:      stickyAllT2,
+		historyDeadline: time.Nanosecond,
+	})
+	if !okCold {
+		t.Fatal("cold sticky test failed")
+	}
+	if urls := extractChatDataURLs(t, outCold); urls[0] != histURL {
+		t.Fatalf("expected cold sticky miss skipped after historyDeadline, got %.40s", urls[0])
+	}
+
+	// 2. Warm the cache for histRaw at Tier 2, then re-run with expired historyDeadline -> warm cache hit MUST apply!
+	_, _, _, _, okWarmSeed := fitImageBudgetWithProvenance(provider.Chat, body, budgetFitOptions{
+		hardCap:         copilotChatHardCap,
+		triggerCap:      copilotChatHardCap,
+		softTarget:      copilotChatSoftCap,
+		stickyTier:      stickyAllT2,
+		historyDeadline: 10 * time.Second,
+	})
+	if !okWarmSeed {
+		t.Fatal("warm seed failed")
+	}
+	outWarm, _, _, _, okWarm := fitImageBudgetWithProvenance(provider.Chat, body, budgetFitOptions{
+		hardCap:         copilotChatHardCap,
+		triggerCap:      copilotChatHardCap,
+		softTarget:      copilotChatSoftCap,
+		stickyTier:      stickyAllT2,
+		historyDeadline: time.Nanosecond,
+	})
+	if !okWarm {
+		t.Fatal("warm sticky replay failed")
+	}
+	if urls := extractChatDataURLs(t, outWarm); !strings.HasPrefix(urls[0], "data:image/jpeg;base64,") {
+		t.Fatalf("expected warm sticky cache hit to apply even after historyDeadline, got %.40s", urls[0])
+	}
+}
+
+func TestForkImageBudgetOnFailReportsDiagnosticReason(t *testing.T) {
+	resetImageBudgetCacheForTest()
+	// Text alone exceeds 5 MiB -> impossible to fit even with no droppable images; onFail must fire with reason.
+	prot := toDataURL("image/png", makeTexturedOpaquePNG(200, 200, 501, png.DefaultCompression))
+	body := []byte(fmt.Sprintf(`{"model":"gemini-4-neon","messages":[{"role":"user","content":[{"type":"text","text":%q},{"type":"image_url","image_url":{"url":%q}}]}]}`,
+		strings.Repeat("z", copilotChatHardCap+100_000), prot))
+
+	var gotReason string
+	var gotTotal, gotProt int
+	_, _, _, _, ok := fitImageBudgetWithProvenance(provider.Chat, body, budgetFitOptions{
+		hardCap:     copilotChatHardCap,
+		triggerCap:  copilotChatHardCap,
+		softTarget:  copilotChatSoftCap,
+		protTarget:  copilotChatHardCap,
+		dropTrigger: copilotChatHardCap,
+		onFail: func(reason string, totalImgs, protImgs int, _ time.Duration) {
+			gotReason, gotTotal, gotProt = reason, totalImgs, protImgs
+		},
+	})
+	if ok {
+		t.Fatal("expected ok=false when text alone exceeds hardCap")
+	}
+	if gotReason == "" || gotTotal != 1 || gotProt != 1 {
+		t.Fatalf("unexpected onFail args: reason=%q total=%d prot=%d", gotReason, gotTotal, gotProt)
+	}
+
+	// Text-only request with zero images exceeding hardCap must also fire onFail("no_images_over_cap").
+	textOnly := []byte(fmt.Sprintf(`{"model":"gemini-4-neon","messages":[{"role":"user","content":%q}]}`,
+		strings.Repeat("q", copilotChatHardCap+100_000)))
+	gotReason, gotTotal, gotProt = "", -1, -1
+	_, _, _, _, ok2 := fitImageBudgetWithProvenance(provider.Chat, textOnly, budgetFitOptions{
+		hardCap:    copilotChatHardCap,
+		triggerCap: copilotChatHardCap,
+		onFail: func(reason string, totalImgs, protImgs int, _ time.Duration) {
+			gotReason, gotTotal, gotProt = reason, totalImgs, protImgs
+		},
+	})
+	if ok2 || gotReason != "no_images_over_cap" || gotTotal != 0 || gotProt != 0 {
+		t.Fatalf("unexpected text-only onFail: ok=%v reason=%q total=%d prot=%d", ok2, gotReason, gotTotal, gotProt)
 	}
 }

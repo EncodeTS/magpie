@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/tidwall/gjson"
 
@@ -256,6 +257,16 @@ func (s *Server) capFit(ctx context.Context, p provider.Provider, to provider.Pr
 	opts := s.budgetFitOpts(p, to, convKey, body, 0, imageProvenanceOf(ctx))
 	if opts.stickyTier == nil && opts.hardCap <= 0 && opts.perImageMax <= 0 {
 		return body, 0, nil
+	}
+	if opts.hardCap > 0 || opts.perImageMax > 0 {
+		opts.onFail = func(reason string, totalImgs, protImgs int, elapsed time.Duration) {
+			capShown := opts.hardCap
+			if capShown <= 0 || reason == "over_per_image_cap" {
+				capShown = opts.perImageMax
+			}
+			log.Printf("%s: image budget could not fit %s under %s (%s; imgs=%d prot=%d elapsed=%dms)",
+				p.Name, mb(len(body)), mb(capShown), reason, totalImgs, protImgs, elapsed.Milliseconds())
+		}
 	}
 	out, left, updates, ok := fitImageBudgetWithOptions(to, body, opts)
 	if !ok {

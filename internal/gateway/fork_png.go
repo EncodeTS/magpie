@@ -24,7 +24,10 @@ const (
 
 var pngSignature = []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}
 
-var errImageDecodeLimit = errors.New("image exceeds decode safety limit")
+var (
+	errImageDecodeLimit  = errors.New("image exceeds decode safety limit")
+	errTotalDecodeBudget = errors.New("total image decode memory budget exceeded")
+)
 
 type pngChunk struct {
 	typ  string
@@ -190,40 +193,43 @@ func checkDecodeBudget(w, h int, decodeUsed *int64) (int64, error) {
 		return 0, errImageDecodeLimit
 	}
 	if decodeUsed != nil && *decodeUsed+rgbaBytes > forkTotalDecodeBudget {
-		return 0, errImageDecodeLimit
+		return 0, errTotalDecodeBudget
 	}
 	return rgbaBytes, nil
 }
 
-func decodeBoundedImage(raw []byte, mime string, decodeUsed *int64) (image.Image, string, error) {
+func decodeBoundedImage(raw []byte, mime string, decodeUsed *int64) (image.Image, string, int64, error) {
 	if strings.EqualFold(mime, "image/png") {
 		info, err := parsePNGChunks(raw)
 		if err != nil {
-			return nil, "", err
+			return nil, "", 0, err
 		}
 		if info.animated || info.interlaced {
-			return nil, "", errors.New("animated or interlaced PNG skipped")
+			return nil, "", 0, errors.New("animated or interlaced PNG skipped")
 		}
 	}
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
 	if err != nil {
-		return nil, "", err
+		return nil, "", 0, err
 	}
 	rgbaBytes, err := checkDecodeBudget(cfg.Width, cfg.Height, decodeUsed)
 	if err != nil {
-		return nil, "", err
+		return nil, "", 0, err
 	}
 	if decodeUsed != nil {
 		*decodeUsed += rgbaBytes
 	}
 	img, decFmt, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
-		return nil, "", err
+		if decodeUsed != nil {
+			*decodeUsed -= rgbaBytes
+		}
+		return nil, "", 0, err
 	}
 	if decFmt != "" {
 		format = decFmt
 	}
-	return img, format, nil
+	return img, format, rgbaBytes, nil
 }
 
 func isOpaqueImage(img image.Image) bool {
@@ -274,9 +280,9 @@ func computeBudgetResizeDims(w, h int, scale float64) (int, int, bool) {
 	return newW, newH, true
 }
 
-func encodeBestPNG(img image.Image, safe []pngChunk) ([]byte, error) {
+func encodePNG(img image.Image, safe []pngChunk) ([]byte, error) {
 	var buf bytes.Buffer
-	enc := png.Encoder{CompressionLevel: png.BestCompression}
+	enc := png.Encoder{CompressionLevel: png.DefaultCompression}
 	if err := enc.Encode(&buf, img); err != nil {
 		return nil, err
 	}
