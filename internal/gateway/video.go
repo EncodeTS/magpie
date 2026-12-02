@@ -1142,7 +1142,7 @@ func (s *Server) videosCreate(w http.ResponseWriter, r *http.Request) {
 		p, model, ok = bareVideomaker(f.Model)
 	}
 	if !ok {
-		if off, isOff := provider.SwitchedOff(f.Model); isOff {
+		if off, isOff := provider.SwitchedOff(f.Model); isOff && nameTold(r, f.Model) {
 			fail(404, switchedOff(off, f.Model))
 			return
 		}
@@ -1225,6 +1225,7 @@ func (s *Server) videosCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	side := s.beginSide(r, start, call.Model, p.ID, grp)
 	masked, noted := noteMaskedUntil(r, "video", hits, sent, side.id(), cmp.Or(call.Provider, p.ID), call.Model)
+	noteRulesAlone(r, hits)
 	side.masked(masked)
 	defer func() { noted(call.Provider, model) }()
 	if n > 0 && f.Prompt == prompt { // the prompt's mask wraps w already

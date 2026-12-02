@@ -20,6 +20,7 @@ func TestMain(m *testing.M) {
 	if len(os.Args) >= 3 && os.Args[1] == "mcp" && (os.Args[2] == "image" || os.Args[2] == "browser" || os.Args[2] == "memory" || os.Args[2] == "artifacts") {
 		os.Args = []string{os.Args[0], "-test.run=^TestFakeMCPServer$"}
 	}
+	testenv.NoTestLog() // #8401
 	if os.Getenv(testenv.Marker) != "" {
 		testenv.Main(m) // started again by a test: in its temp dir already
 	}

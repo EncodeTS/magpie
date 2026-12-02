@@ -88,6 +88,10 @@ type Library struct {
 	// of a link of each (skill_router.go). This computer's own: Collect
 	// doesn't carry it
 	SkillRouter bool `json:"skillRouter,omitempty"`
+	// SkillRouterName is the name the user gave that one skill in place
+	// of magpie-skills (qingnianxiaozhe on X: skills-hub); "" for
+	// RouterSkill. This computer's own, as the switch is
+	SkillRouterName string `json:"skillRouterName,omitempty"`
 	// PluginsOffered are the plugins (plugin.Name) given a server of their
 	// tools, for one the user removed not to come back (plugin_tools.go)
 	PluginsOffered []string `json:"pluginsOffered,omitempty"`
@@ -140,15 +144,23 @@ type Library struct {
 	olds map[string]map[string][]string
 }
 
-// Instructions are one shared text, and for each agent whether it gets it
-// and what it gets besides (kept in files beside library.json). The shared
-// text is one of several sets kept to switch between (#106), the one on.
+// Instructions are the shared texts, and for each agent whether it gets
+// them and what it gets besides (kept in files beside library.json). The
+// shared texts are sets (#106), each switched on or off and given to all
+// the agents or some of them; an agent gets those on for it, in order.
 type Instructions struct {
 	Agents []string `json:"agents"` // the agents the shared text is written to
-	// Sets are the named texts to pick the shared one from; with none kept
-	// there is the one magpie always had, "default"
-	Sets   []InstrSet `json:"sets,omitempty"`
-	Active string     `json:"active,omitempty"` // the set agents get; "" is "default"
+	// Sets are the named texts; with none kept there is the one magpie
+	// always had, "default"
+	Sets []InstrSet `json:"sets,omitempty"`
+	// Active was the one set the agents got before each set had a switch
+	// of its own (Each). It is still written, the first set on, for a
+	// magpie from before to read; "" is "default".
+	Active string `json:"active,omitempty"`
+	// Each says the sets' own switches (InstrSet.On) are what is on. A
+	// library or bundle without it is from before them, and its Active
+	// set is the one on (each).
+	Each bool `json:"each,omitempty"`
 	// NoMemory leaves memory's digest (memory.Digest) out of what the
 	// agents are written; by default it follows the shared text
 	NoMemory bool `json:"noMemory,omitempty"`
@@ -162,6 +174,12 @@ type InstrSet struct {
 	// read each time and written when the set is saved: one shared file
 	// such as ~/.agents/AGENTS.md, kept by hand or by another tool.
 	File string `json:"file,omitempty"`
+	// On is whether the agents get it; Agents, the ones of the agents
+	// switched on that do, none being every one (FremontDango on Discord:
+	// instructions in parts, each with its switch and its agents, as
+	// skills are).
+	On     bool     `json:"on,omitempty"`
+	Agents []string `json:"agents,omitempty"`
 }
 
 // Applied is what magpie last wrote into one agent.
@@ -212,8 +230,8 @@ type Applied struct {
 	// those it uses (LiveAgent's skills-settings.json, liveagent.go): one
 	// the user unpicked since stays unpicked
 	Picked []string `json:"picked,omitempty"`
-	// Router: magpie put the skill router's entry, magpie-skills, in the
-	// agent's skills folder
+	// Router: magpie put the skill router's entry, magpie-skills or the
+	// name the user gave it (routerName), in the agent's skills folder
 	Router bool `json:"router,omitempty"`
 	// RouterUnnamed is how many of the skills the router lists its
 	// description had no room to name (routerDesc): the agent finds them
@@ -284,12 +302,15 @@ func load() (*Library, error) {
 	if l.Applied == nil {
 		l.Applied = map[string]*Applied{}
 	}
+	// the set on before each had a switch of its own (instructions.go)
+	l.Instructions.each()
 	l.heal()           // magpie's own servers run this computer's magpie (self_here.go)
 	l.carryTwin()      // Claude Magpie keeps what it was given as Claude Desktop (desktop_twin.go)
 	l.healPluginRefs() // a plugin's parts that still name its variables (plugin_env.go)
 	l.strayPiBack()    // a project's Pi sources v0.1.4702 read as "package" and "extension" (project_shapes.go)
 	l.leaveUsersOut()  // a token typed as an address's user name (skill_from.go, #8178)
 	l.liftModels()     // a subagent's model its front matter named (subagent_import.go)
+	noteRouterName(l)  // the router's skill's name, for the Sessions page (skill_router.go)
 	return l, nil
 }
 
@@ -345,6 +366,7 @@ func (l *Library) save() error {
 	}
 	sort.Slice(l.Away, func(i, j int) bool { return l.Away[i].Name < l.Away[j].Name })
 	l.Instructions.Agents = orNone(l.Instructions.Agents)
+	l.Instructions.Active = l.firstOn() // for a magpie from before Each
 	l.leaveUsersOut()
 	b, err := json.MarshalIndent(l, "", "  ")
 	if err != nil {
@@ -355,7 +377,11 @@ func (l *Library) save() error {
 	}
 	savedMu.Lock()
 	defer savedMu.Unlock()
-	return edit.WriteAtomic(path(), append(b, '\n'))
+	if err := edit.WriteAtomic(path(), append(b, '\n')); err != nil {
+		return err
+	}
+	noteRouterName(l)
+	return nil
 }
 
 func (l *Library) applied(agent string) *Applied {

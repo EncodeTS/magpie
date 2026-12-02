@@ -2257,6 +2257,9 @@ function renderLedReq() {
   back.type = "button";
   back.append(svg("m9.5 3.5-4.5 4.5 4.5 4.5", 12, 1.7), el("span", "", t("Requests")));
   back.onclick = (e) => ledReqClose(e);
+  // the mouse's Back takes it, and Forward opens it again (backforward.js)
+  back.dataset.back = "";
+  back.forward = () => (e) => ledReqOpen(r, e);
   bar.append(back);
   const head = el("div", "led-req-head");
   const title = el("h2", "led-req-title", r.served || r.model || r.req || t(r.agentName || r.agent || "—"));
@@ -2325,6 +2328,18 @@ function ledDetail(r) {
   // plugin picked for the effort, a name set upstream): the model's on hover
   add("Sent", r.wire || r.model, r.wire ? "led-wire" : "", r.wire ? r.model + " → " + r.wire : "");
   if (r.served) add("Served", ledServed(r));
+  // the model the vendor's usage said it was counted against (WorkBuddy's
+  // usage.quota.model), which only its route keeps: told when another
+  // than the one that answered (suspen on Discord: Flash served, counted
+  // as deepseek-v4.1-flash-economy)
+  if (r.route_id && !r.computer && window.routeOf) {
+    const after = dl.lastElementChild;
+    window.routeOf(r.route_id, r.t).then((route) => {
+      const counted = typeof route?.counted === "string" ? route.counted : "";
+      if (!counted || counted.toLowerCase() === String(r.served || r.wire || r.model || "").toLowerCase() || after.parentNode !== dl) return;
+      after.after(el("dt", "", t("Quota model")), el("dd", "led-counted", counted));
+    });
+  }
   add("Effort", r.effort);
   add("Service tier", ledTierText(r));
   if (ledFailed_(r)) {
@@ -4789,8 +4804,29 @@ const sessKey = (s) => s.agent + ":" + s.id;
 // what a row shows a session spent: the whole conversation, its subagents
 // that are sessions of their own (Codex's threads) summed in (s.whole,
 // shangyuan0818 on X), else its own. The page's totals never add rows up:
-// they are the stats', where each subagent counts once, as itself.
+// they are the stats' calls, each spent once.
 const sessWhole = (s) => s.whole || s;
+// sessConversations is the conversations of list: a subagent that is a
+// session of its own (Codex's threads) is in the row of the conversation
+// over it, which shows it summed in (sessWhole), when that one is listed
+// too, so the rows and the count beside them are conversations, as the
+// stats count them and as Claude Code's are (shangyuan0818 on X: a
+// conversation with 86 subagents was 87 sessions). One found alone, its
+// conversation filtered out, stays; a chain that loops stays on top.
+function sessConversations(list) {
+  const byKey = new Map(list.map((s) => [sessKey(s), s]));
+  return list.filter((s) => {
+    const seen = new Set([s]);
+    for (let p = s; p.role === "subagent" && p.parent_session;) {
+      const up = byKey.get(p.agent + ":" + p.parent_session);
+      if (!up) return p === s;
+      if (seen.has(up) || seen.size > 64) return true;
+      seen.add(up);
+      p = up;
+    }
+    return seen.size === 1;
+  });
+}
 // counted the way the tokens tiles count, cache and all when the reader
 // asked for it (#2591); both lists' rows spend it (sessSpent), the whole
 // conversation's
@@ -4878,10 +4914,10 @@ function renderSessions() {
   const inRange = st.keys ? new Set(st.keys) : null;
   const from = !inRange && sessDays() && st.from ? sessDate(st.from) : null;
   const q = sessQuery.trim().toLowerCase();
-  const list = all.filter((s) => byAgent(s) && (!sessFolder || s.cwd === sessFolder) &&
+  const list = sessConversations(all.filter((s) => byAgent(s) && (!sessFolder || s.cwd === sessFolder) &&
     (!sessModel || s.models.some((m) => m.model === sessModel)) &&
     (inRange ? inRange.has(s.agent + ":" + s.id) : !from || new Date(s.last) >= from) &&
-    (!q || [s.title, s.cwd, s.id, s.name, ...s.models.map((m) => m.model)].some((x) => (x || "").toLowerCase().includes(q))));
+    (!q || [s.title, s.cwd, s.id, s.name, ...s.models.map((m) => m.model)].some((x) => (x || "").toLowerCase().includes(q)))));
 
   // the range's totals, of every session under the filters
   const used = rows.filter((r) => byAgent(r) && byModel(r) && byFolder(r));

@@ -15,6 +15,7 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -290,6 +291,17 @@ func (s *Server) codexBackend(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if on != nil {
+				// signed as another account, the compact is held at that
+				// account's usage cap as its turns are in serve: relayed
+				// past serve, a conversation's compactions went on
+				// spending a capped account to 100% (yalifesign on X)
+				if msg, back, held := s.compactCapped(on, model, body, writer != nil); held {
+					if d := time.Until(back); d > 0 {
+						w.Header().Set("Retry-After", strconv.Itoa(int(d.Seconds())+1))
+					}
+					writeError(w, provider.Responses, 429, msg)
+					return
+				}
 				s.codexUpstreamOn(w, r, rest, body, on)
 				return
 			}
@@ -904,6 +916,14 @@ func compactOn(r *http.Request, model string) *provider.Provider {
 	others := p.AlsoOn()
 	// one whose sign-in its vendor revoked is the last asked (#1793)
 	revoked := func(o provider.Provider) bool { return provider.SignInMarked(o.Account) }
+	// one held at its usage cap after those that aren't: the compact is
+	// refused at its cap (compactCapped), not spent past it
+	now := time.Now()
+	for i, o := range others {
+		if !resting(candidate{p: o, model: model, rest: o.ID}) && !revoked(o) && capHeld(o, o, model, now) == nil {
+			return &others[i]
+		}
+	}
 	for i, o := range others {
 		if !resting(candidate{p: o, model: model, rest: o.ID}) && !revoked(o) {
 			return &others[i]
@@ -918,6 +938,28 @@ func compactOn(r *http.Request, model string) *provider.Provider {
 		return &others[0]
 	}
 	return nil
+}
+
+// compactCapped says why a native compaction relayed signed as on
+// (compactOn, or the account that sealed it) is held at on's usage cap,
+// as serve holds a turn there (nearCapHeld): at the cap, or short of it
+// by what a turn there is taken to spend. sealed: only on can read the
+// compaction, so the words say no other account is asked.
+func (s *Server) compactCapped(on *provider.Provider, model string, body []byte, sealed bool) (string, time.Time, bool) {
+	c := candidate{p: *on, model: model, rest: on.ID}
+	now := time.Now()
+	h := s.nearCapHeld(c, now)
+	if h == nil {
+		return "", time.Time{}, false
+	}
+	c.capped = h
+	ws := barredOf([]candidate{c}, c.p, false, provider.Responses, nil)
+	if cp, ok := checkpointOf(body); ok && sealed {
+		msg, back := checkpointCappedError(model, cp, ws, now)
+		return msg, back, true
+	}
+	msg, back := cappedError(model, ws, now)
+	return msg, back, true
 }
 
 // codexAccounts is what a request for one of Codex's own models is served
@@ -1248,6 +1290,7 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 	if rest != "/responses" {
 		// no route of its own (a compaction, a memory): recorded alone
 		noteMasked(r, "chat", maskedHits, sentOf(maskedHits, body), 0, "openai", modelOf(body))
+		noteRulesAlone(r, maskedHits)
 	}
 	if rest == "/responses" {
 		imageProvider := ""
@@ -1332,13 +1375,13 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 				t.FirstReasoning = first.reasonedFrom(start, sentAt, uu.Reasoning)
 				flow := first.flowFor(uu.Reasoning)
 				t.Flow, try.Flow = flow, flow
-				t.Usage = routeUsage("openai", model, "", uu)
-				if prompt != nil {
-					t.Prompt = prompt.calibrated(promptCounted(t.Usage), window)
-				}
 				// what the reply said it ran at; the ChatGPT backend's
 				// "auto"/"default" tell nothing (servedTierAt)
 				try.TierServed = servedTierAt(provider.HostOf(base), uu.Tier)
+				t.Usage = routeUsage("openai", model, "", uu, try.Tier, try.TierServed)
+				if prompt != nil {
+					t.Prompt = prompt.calibrated(promptCounted(t.Usage), window)
+				}
 				try.Served, try.Swapped = served, swapped(model, served)
 				t.Served, t.Swapped = try.Served, try.Swapped
 			})

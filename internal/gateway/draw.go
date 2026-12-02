@@ -760,7 +760,7 @@ func (s *Server) images(edit bool) http.HandlerFunc {
 				fail(400, "no model to draw with: Codex's provider has no matching image model and magpie's Settings → Models → Images → Image generation has none enabled")
 				return
 			}
-			if off, isOff := provider.SwitchedOff(d.Model); isOff {
+			if off, isOff := provider.SwitchedOff(d.Model); isOff && nameTold(r, d.Model) {
 				fail(404, switchedOff(off, d.Model))
 				return
 			}
@@ -829,6 +829,7 @@ func (s *Server) images(edit bool) http.HandlerFunc {
 		}
 		side := s.beginSide(r, start, call.Model, p.ID, grp)
 		side.masked(noteMasked(r, "image", hits, d.Prompt, side.id(), p.ID, call.Model))
+		noteRulesAlone(r, hits)
 		call.Provider, call.To = p.ID, provider.Chat
 		ctx, cancel := drawWithin(withSide(r.Context(), side), drawTimeout())
 		defer cancel()

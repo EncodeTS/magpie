@@ -307,6 +307,12 @@ type agentJSON struct {
 	// which it reads and can't stay off alone (agent.Agent.ThroughApp:
 	// agy and the Antigravity app, KorwinTeo on X)
 	Through string `json:"through,omitempty"`
+	// Runs: the agents whose own settings it runs on, by name, so it
+	// switches with them (agent.Agent.Runs: Orca's Codex and Claude
+	// Code); Along: what its Disconnect takes off magpie with it
+	// (agent.Along), for its ask to say so first (eerttreeeert on X)
+	Runs  []string `json:"runs,omitempty"`
+	Along []string `json:"along,omitempty"`
 	// CLIMissing: its settings are here, its CLI isn't (#843), which
 	// the row says with none of its settings offered (#2177), and Install
 	// another agent offers it again where magpie knows how
@@ -1515,6 +1521,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			return
 		}
 		wired := a.Wired()
+		linked := agent.LinkedOf(a)
 		if err := a.Pick(f.Key, strings.TrimSpace(in.Value)); err != nil {
 			fail(rw, err)
 			return
@@ -1533,6 +1540,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		if a.Notice != nil && (!f.Live || !wired && a.Wired()) {
 			s.Notice = a.Notice()
 		}
+		withLinked(&s, linked)
 		writeJSON(rw, s)
 	})
 	// reapply sets again what magpie set on an agent something else
@@ -1743,6 +1751,10 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			return
 		}
 		var how *agent.Connection
+		var linked agent.Linked
+		if act := r.PathValue("action"); act == "connect" || act == "disconnect" {
+			linked = agent.LinkedOf(a)
+		}
 		switch r.PathValue("action") {
 		case "reapply":
 			err = a.Reapply()
@@ -1769,6 +1781,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		if a.Notice != nil {
 			s.Notice = a.Notice()
 		}
+		withLinked(&s, linked)
 		s.Connected = how
 		writeJSON(rw, s)
 	})
@@ -3698,6 +3711,23 @@ func stateSettings(s settings.Settings) settings.Settings {
 	return s
 }
 
+// agentNames are as' names, in order.
+func agentNames(as []*agent.Agent) []string {
+	var out []string
+	for _, a := range as {
+		out = append(out, a.Name)
+	}
+	return out
+}
+
+// withLinked adds to s's notice what the change to a switched in the
+// agents linked to it (agent.Linked: Orca with the Codex it runs)
+func withLinked(s *stateJSON, l agent.Linked) {
+	if said := l.Said(); said != "" {
+		s.Notice = strings.TrimSpace(s.Notice + " " + said)
+	}
+}
+
 func state() stateJSON {
 	s := stateJSON{Agents: []agentJSON{}, Profiles: []profileJSON{}, Catalog: catalog.Source(), Settings: settings.Shared()} // only encoded, never changed
 	s.Settings = stateSettings(s.Settings)
@@ -3725,6 +3755,7 @@ func state() stateJSON {
 		s.Clients = append(s.Clients, clientJSON{ID: a.ID, Name: a.Name, Icon: a.Icon})
 	}
 	detected := agent.DetectedIn(all)
+	ranBy := agent.RanBy(detected)
 	now := make(map[string]map[string]string, len(detected))
 	for _, a := range detected {
 		if a.Follow != nil {
@@ -3753,6 +3784,12 @@ func state() stateJSON {
 			if a.ThroughApp != nil {
 				aj.Through = a.ThroughApp()
 			}
+		}
+		if a.Runs != nil {
+			aj.Runs = agentNames(a.Runs())
+		}
+		if aj.Wired {
+			aj.Along = agentNames(agent.Along(a, ranBy))
 		}
 		if a.ID == "codex" && a.WSL == "" {
 			aj.AppSnag = provider.CodexAppSnagged()
@@ -4099,6 +4136,10 @@ func joinPIDs(pids []int) string {
 // listed, in an i18n.js key.
 const agyUnlistedSaid = "magpie couldn't tell whether agy or the Antigravity app is running, so nothing was changed. Try again"
 
+// agyTurnSaid is a refused agy switch while a turn is under way, in an
+// i18n.js key.
+const agyTurnSaid = "agy or the Antigravity app is in the middle of a turn; switch once it has finished"
+
 // agyRunningSaid is a refused agy switch in an i18n.js key, its pids in
 // {pids} (the plugin's among them) and {plugin}. The plugin's agy alone
 // needs no quitting: it ends by itself.
@@ -4162,9 +4203,23 @@ func fail(rw http.ResponseWriter, err error) {
 	if errors.As(err, &agyRunning) {
 		out["code"], out["said"], out["pids"], out["plugin"] = "agy_running", agyRunningSaid(*agyRunning), joinPIDs(append(slices.Clone(agyRunning.PIDs), agyRunning.Plugin...)), joinPIDs(agyRunning.Plugin)
 	}
+	var agyTurn *provider.AgyTurnError
+	if errors.As(err, &agyTurn) {
+		out["code"], out["said"] = "agy_turn", agyTurnSaid
+	}
 	var agyUnlisted *provider.AgyUnlistedError
 	if errors.As(err, &agyUnlisted) {
 		out["code"], out["said"] = "agy_unlisted", agyUnlistedSaid
+	}
+	// Orca's Disconnect, refused while it is on through the user's own
+	// Codex and Claude Code (eerttreeeert on X), said in the reader's
+	// language
+	var follows *agent.FollowsError
+	if errors.As(err, &follows) {
+		out["code"], out["said"], out["app"], out["agents"] = "follows", agent.FollowsSaid(len(follows.Agents)), follows.App, strings.Join(follows.Agents, ", ")
+		if len(follows.Agents) > 0 {
+			out["agent"] = follows.Agents[0]
+		}
 	}
 	var noModels *agent.NoModelsError
 	if errors.As(err, &noModels) {

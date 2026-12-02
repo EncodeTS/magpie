@@ -84,6 +84,11 @@ func init() {
 	provider.CodexAppReopen = codexAppReopen
 	provider.CodexAppCrashed = codexAppCrashed
 	provider.CodexAppRelaunch = codexAppRelaunch
+	// and the idle Antigravity app is quit and opened again around a
+	// switch of agy's account the user picked (agy_app.go)
+	if restartOnMac || restartOnWindows {
+		provider.AgyAppQuit = agyAppQuit
+	}
 	// and what the Codex app holds is read while Codex takes magpie's
 	// models beside its sign-in, Codex switched off in magpie or not
 	// Claude Code's own sign-in is left where the user put it while its
@@ -233,6 +238,16 @@ var others = []*Agent{
 	// icon is the app's own, CatPawAI.icns of catpawai.dmg, cut to its tile
 	// (KenyonCode on X)
 	{ID: "catpaw", Name: "CatPaw", Icon: "catpaw"},
+	// Infinitary (infinitary-labs/infinitary-apps) reaches the gateway as a
+	// Custom API connection the user adds in its Settings, with no config
+	// magpie can write: the connection and its key are kept in its own
+	// account store, checked and read at start, and a connection file
+	// carries no key and waits for the user's approval. Its requests go out
+	// through node:http with no User-Agent (src/core/pi/customApiTransport.ts),
+	// so it is known by its key, magpie-infinitary, or by its address,
+	// <gateway>/agent/infinitary/v1, as memory is by its token. Its icon is
+	// the app's own packaging/build/icon.png at 64px, inside an SVG (#8465).
+	{ID: "infinitary", Name: "Infinitary", Icon: "infinitary-color"},
 	// Magpie Memory reading conversations into memories: its requests are
 	// made as memdistill.Agent, by its token and never a User-Agent, and
 	// drawn with the brain the Library's Memory tab has (the owner, 11-12)
@@ -713,6 +728,12 @@ func openCodeInputs(m catalog.Model) []string {
 
 // the gateway at gw: one in a WSL distro under NAT (see wsl.go).
 func magpieProviderJSONAt(shape, catalog, gw string) any {
+	return magpieProviderJSONOn(shape, catalog, gw, "")
+}
+
+// magpieProviderJSONOn is magpieProviderJSONAt with OpenCode's provider on
+// the protocol api, "" for Chat Completions (opencode_protocol.go).
+func magpieProviderJSONOn(shape, catalog, gw, api string) any {
 	models := magpieModels(catalog) // the catalog is the agent's
 	switch shape {
 	case "opencode":
@@ -739,7 +760,7 @@ func magpieProviderJSONAt(shape, catalog, gw string) any {
 			if openCodeReasons(m) {
 				e["reasoning"] = true
 			}
-			e["variants"] = openCodeVariants(m.Efforts, m.CodexFast)
+			e["variants"] = openCodeModelVariants(m, api)
 			// OpenCode counts a session's cost by it, in USD per million
 			// tokens (models.dev's cost; OpenCode 2.0.25 reads input,
 			// output, cache_read, cache_write), and counted 0 without it
@@ -755,7 +776,7 @@ func magpieProviderJSONAt(shape, catalog, gw string) any {
 		// OpenCode 1 its camelCase promptCacheKey (the gateway's
 		// cacheKeyCamel), and 2.0.25 leaves it be. A setCacheKey of the
 		// user's own stays (openCodeKept)
-		return map[string]any{"npm": "@ai-sdk/openai-compatible", "name": "magpie",
+		return map[string]any{"npm": openCodePackages[api], "name": "magpie",
 			"options": map[string]any{"baseURL": gw + "/v1", "apiKey": openCodeKeyAt(catalog, gw), "setCacheKey": true}, "models": ms}
 	case "crush":
 		var ms []map[string]any
@@ -865,7 +886,7 @@ func openCodeKept(path string, value func() any) func() any {
 				continue
 			}
 			for _, p := range objectPairs(was.Variants) {
-				if sameJSON(string(p.v.(json.RawMessage)), openCodeVariant(p.k)) {
+				if sameJSON(string(p.v.(json.RawMessage)), openCodeVariant(p.k)) || openCodeMessagesOwnRaw(p.k, p.v.(json.RawMessage)) {
 					continue
 				}
 				if i := slices.IndexFunc(ours, func(o jsonPair) bool { return o.k == p.k }); i >= 0 {
@@ -1299,7 +1320,7 @@ func openCodeLike(at place, id, name, icon, bin, dir, auth string, ua []string, 
 			break
 		}
 	}
-	block := func() any { return magpieProviderJSONAt("opencode", at.list(id), at.gw()) }
+	block := openCodeBlockAt(at, id)
 	// the file as the agent reads it: in OpenCode 2's words for an
 	// OpenCode 2, asked each time, as an update may have come since
 	file := func() ocFile { return openCodeFileAt(at, path, id, block) }
@@ -1348,7 +1369,7 @@ func openCodeLike(at place, id, name, icon, bin, dir, auth string, ua []string, 
 	// the model's default variant (opencode_effort.go), OpenCode's own
 	// alone: MiMo Code's and DevEco Code's reading of one isn't known
 	effort := ocEffort{path: path, file: file, offered: func(m string) []string {
-		return openCodeOffered(id, path, at.v1(), m, false)
+		return openCodeOffered(at, id, path, m, false)
 	}}
 	fields := []Field{
 		{Key: "model", Label: "model", Get: effort.model, Set: set("model"), Options: opts("model")},
@@ -1362,9 +1383,12 @@ func openCodeLike(at place, id, name, icon, bin, dir, auth string, ua []string, 
 			// the variants OpenCode has for one of magpie's models, its
 			// levels: none for any other, whose variants are OpenCode's
 			Options: func(cur map[string]string) []Option {
-				return static(openCodeOffered(id, path, at.v1(), cur["model"], true)...)
+				return static(openCodeOffered(at, id, path, cur["model"], true)...)
 			},
 		})
+		// the API magpie's models are asked on (opencode_protocol.go),
+		// the file rewritten where magpie's provider is in it
+		fields = append(fields, openCodeProtocolField(at, func() error { return file().sync(false) }))
 	}
 	var readDirs []string
 	if id == "opencode" {
@@ -1425,8 +1449,7 @@ func openCodeRefAt(at place, path, id, v string) (string, error) {
 		return openCodeJoin(own+"/"+ref, variant), nil
 	}
 	v = openCodeJoin(v, variant)
-	block := func() any { return magpieProviderJSONAt("opencode", at.list(id), at.gw()) }
-	return v, openCodeFileAt(at, path, id, block).sync(true)
+	return v, openCodeFileAt(at, path, id, openCodeBlockAt(at, id)).sync(true)
 }
 
 // ownGatewayProvider is the provider in an OpenCode config, other than

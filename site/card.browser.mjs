@@ -112,6 +112,19 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
           assert.ok(Math.abs(dims.cw / dims.ch - 1000 / 631) < 0.01, `not a card's ratio: ${JSON.stringify(dims)}`);
           // the corner is cut round, the body black, the bird and name light
           assert.equal((await pixel(page, ".cc-front canvas", 2, 2))[3], 0, "the corner isn't round");
+          // and so is every layer over it: WebKit composites a canvas and
+          // what is drawn over it apart from the face, unclipped by its
+          // rounded overflow, and on iPad the foil showed square black corners
+          const square = await page.$$eval(".cc-face > *", (els) => els.filter((el) => getComputedStyle(el).borderTopLeftRadius !== getComputedStyle(el.parentElement).borderTopLeftRadius).map((el) => el.className || el.tagName));
+          assert.deepEqual(square, [], "a layer of a face isn't rounded as the face is");
+          const foilCorner = await page.$eval(".cc-front .cc-foil", (f) => {
+            const cv = document.createElement("canvas");
+            cv.width = f.width; cv.height = f.height;
+            const x = cv.getContext("2d");
+            x.drawImage(f, 0, 0);
+            return Array.from(x.getImageData(2, 2, 1, 1).data);
+          }).catch(() => null);
+          if (foilCorner) assert.equal(foilCorner[3], 0, `the foil isn't clear past the round corner: ${foilCorner}`);
           const bodyPx = await pixel(page, ".cc-front canvas", 500, 20);
           assert.ok(bodyPx[0] < 40 && bodyPx[3] === 255, `the body isn't black metal: ${bodyPx}`);
           // the picture: GitHub's in grey (the fake is red), X's a letter
@@ -195,7 +208,24 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
           assert.equal(dl.suggestedFilename(), `magpie-card-${who.id}.png`);
           const file = await readFile(await dl.path());
           assert.equal(file.toString("latin1", 1, 4), "PNG");
-          assert.deepEqual([file.readUInt32BE(16), file.readUInt32BE(20)], [2000, (631 * 2 + 48) * 2]);
+          // with room around both sides, on the link preview's ground
+          assert.deepEqual([file.readUInt32BE(16), file.readUInt32BE(20)], [(1000 + 208) * 2, (631 * 2 + 56 + 208) * 2]);
+          const saved = await page.evaluate(async (b64) => {
+            const im = new Image();
+            im.src = "data:image/png;base64," + b64;
+            await im.decode();
+            const cv = document.createElement("canvas");
+            cv.width = im.naturalWidth;
+            cv.height = im.naturalHeight;
+            const x = cv.getContext("2d");
+            x.drawImage(im, 0, 0);
+            const at = (px, py) => Array.from(x.getImageData(px, py, 1, 1).data);
+            // the corners, and the margin left of the cards, down its length
+            return { corners: [at(4, 4), at(cv.width - 5, 4), at(4, cv.height - 5), at(cv.width - 5, cv.height - 5)],
+              left: Array.from({ length: 600 }, (_, i) => at(100, 20 + i * 4)[1]) };
+          }, file.toString("base64"));
+          for (const px of saved.corners) assert.ok(px[3] === 255 && px.slice(0, 3).every((v) => v >= 24 && v <= 46), `the saved picture's corner is not the ground: ${px}`);
+          assert.ok(Math.max(...saved.left) - Math.min(...saved.left) >= 3, `the saved picture's ground carries no rosette: ${Math.min(...saved.left)}..${Math.max(...saved.left)}`);
           if (shots && width === 1280) await (await import("node:fs/promises")).writeFile(`${shots}/${ename}-${lang}-${who.id}-saved.png`, file);
           // copies its link
           if (ename === "chromium") {
@@ -298,6 +328,21 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
           if (shots && !withIt.equals(without)) await writeFile(`${shots}/${ename}-${width}-${theme}-shadow-${how.replace(" ", "-")}.png`, withIt);
           assert.ok(withIt.equals(without), `the card's shadow falls on the buttons ${how}`);
         }
+        // the card lies on the link preview's ground in either theme: dark
+        // graphite cut with the rosette, all round the card and wide as the
+        // window
+        const band = await page.evaluate(() => {
+          const cv = document.querySelector(".cc-pattern"), b = cv.getBoundingClientRect();
+          const x = cv.getContext("2d"), k = cv.width / b.width;
+          const at = (px, py) => Array.from(x.getImageData(Math.round(px * k), Math.round(py * k), 1, 1).data);
+          const s = document.querySelector(".cc-stage").getBoundingClientRect(), c = document.querySelector(".cc-card").getBoundingClientRect();
+          return { w: b.width, top: b.top, bottom: b.bottom, stage: [s.top, s.bottom], corner: at(3, 3),
+            ring: Array.from({ length: 300 }, (_, i) => at(4 + i * ((b.width - 8) / 300), c.top - b.top - 12)[1]) };
+        });
+        assert.equal(band.w, width);
+        assert.ok(band.top <= 0 && band.bottom >= band.stage[1], `the ground doesn't hold the stage: ${band.top}..${band.bottom} vs ${band.stage}`);
+        assert.ok(band.corner[3] === 255 && band.corner.slice(0, 3).every((v) => v >= 24 && v <= 46), `the page's ground is not dark graphite: ${band.corner}`);
+        assert.ok(Math.max(...band.ring) - Math.min(...band.ring) >= 3, `the page's ground carries no rosette: ${Math.min(...band.ring)}..${Math.max(...band.ring)}`);
         if (shots) await page.screenshot({ path: `${shots}/${ename}-${width}-${theme}-shadow.png` });
       } catch (e) {
         fails++;
@@ -382,7 +427,8 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
       await page.goto(`${base}/c/${GH.id}`);
       await page.waitForSelector(".cc-card[data-ready]");
       await page.click(".cc-card");
-      await page.waitForTimeout(300);
+      // the fade's end, not a time: a busy machine runs it late
+      await page.waitForFunction(() => document.querySelector(".cc-card").classList.contains("cc-flipped") && !document.querySelector(".cc-back").getAnimations().length);
       const o = await page.$eval(".cc-back", (el) => [getComputedStyle(el).opacity, new DOMMatrix(getComputedStyle(el.parentNode).transform).m11]);
       assert.deepEqual(o, ["1", 1], "reduced motion turns the card rather than fading");
       await ctx.close();

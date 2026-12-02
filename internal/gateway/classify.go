@@ -75,6 +75,12 @@ type before struct {
 	// before, each with what it gave back, one line each (priorTools);
 	// "" for none
 	Tools string
+	// Images: how many images the user's message comes with (saidImages),
+	// which the classifier is told it is not shown: "what's wrong in this
+	// screenshot" reads as easy by its words alone. Switchyard's judge is
+	// sent the images themselves; magpie's classifier reads text only, so
+	// it costs no image tokens and no image of the user's leaves for it
+	Images int
 	// Then: how many of the group's classifiers are left to ask after
 	// this one should it not answer (Group.Classifiers). One with others
 	// after it is given part of the request's wait, not all of it, and
@@ -208,7 +214,7 @@ func classify(ask classifier, held access.Identity, model string, intents []stri
 		rest += "\x00" + strings.Join(held.Accounts, "\x00")
 	}
 	h := sha256.New()
-	h.Write([]byte(model + "\x00" + strings.ToLower(strings.Join(intents, "\x00")) + "\x00" + prev.Intent + "\x00" + prev.Effort + "\x00" + prev.Task + "\x00" + prev.User + "\x00" + prev.Reply + "\x00" + prev.Tools + "\x00" + prev.Prompt + "\x00" + strconv.FormatBool(effort) + "\x00" + text))
+	h.Write([]byte(model + "\x00" + strings.ToLower(strings.Join(intents, "\x00")) + "\x00" + prev.Intent + "\x00" + prev.Effort + "\x00" + prev.Task + "\x00" + prev.User + "\x00" + prev.Reply + "\x00" + prev.Tools + "\x00" + strconv.Itoa(prev.Images) + "\x00" + prev.Prompt + "\x00" + strconv.FormatBool(effort) + "\x00" + text))
 	key := hex.EncodeToString(h.Sum(nil))
 	now := time.Now()
 	classified.Lock()
@@ -422,9 +428,13 @@ func turnBefore(req *Request) (user, reply string) {
 }
 
 // openingCap is how much of a conversation's first user message the
-// classifier is told (openingTask), in runes: what the task is, not all
-// of how it is asked for.
-const openingCap = 600
+// classifier is told (openingTask), in runes: half of the message's own
+// 4000 (userText). A task is often asked for in a spec of a few thousand
+// characters whose middle says what makes it hard; 600 kept its first
+// 450 and last 150 and lost that middle. Switchyard's judge is told it
+// whole, its escalation 4000 runes of it. The classifier reads at most
+// 1400 runes more a turn than at 600: a few hundred tokens of input.
+const openingCap = 2000
 
 // openingTask is the conversation's first user message (userSaid), its
 // middle left out past openingCap, when it is neither the message the
@@ -444,6 +454,35 @@ func openingTask(req *Request) string {
 				return cutMiddle(text, openingCap*3/4, openingCap/4)
 			}
 		}
+	}
+	return ""
+}
+
+// saidImages is how many images the user's message the classifier is asked
+// about comes with (userText's, lastSaid): its own, not those of a tool's
+// result or of a message before it.
+func saidImages(req *Request) int {
+	at, _ := lastSaid(req, len(req.Messages))
+	if at < 0 {
+		return 0
+	}
+	n := 0
+	for _, p := range req.Messages[at].Parts {
+		if p.Kind == Image {
+			n++
+		}
+	}
+	return n
+}
+
+// imagesNote is what a classifier asked in words is told of the images
+// the message comes with (before.Images), after it; "" for none.
+func imagesNote(n int) string {
+	switch {
+	case n == 1:
+		return "The message comes with an image, not shown here.\n\n"
+	case n > 1:
+		return fmt.Sprintf("The message comes with %d images, not shown here.\n\n", n)
 	}
 	return ""
 }
@@ -515,6 +554,7 @@ func classifyBody(model, effort string, intents []string, prev before, text stri
 	b.WriteString("\nThe user's message:\n<message>\n")
 	b.WriteString(text)
 	b.WriteString("\n</message>\n\n")
+	b.WriteString(imagesNote(prev.Images))
 	if strings.TrimSpace(prev.Prompt) == "" {
 		b.WriteString("The number of the kind that fits it best (0 only if none does):")
 	} else {
@@ -825,7 +865,9 @@ func effortBody(model, effort string, prev before, text string) []byte {
 	}
 	b.WriteString("\nThe user's message:\n<message>\n")
 	b.WriteString(text)
-	b.WriteString("\n</message>\n\nThe number of the level it needs:")
+	b.WriteString("\n</message>\n\n")
+	b.WriteString(imagesNote(prev.Images))
+	b.WriteString("The number of the level it needs:")
 	req := map[string]any{
 		"model": model,
 		"messages": []map[string]string{

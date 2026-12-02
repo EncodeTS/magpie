@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -200,6 +201,9 @@ func jevState(prev before, effort bool, text string) map[string]string {
 	if prev.Tools != "" {
 		st["recent_tool_results"] = prev.Tools
 	}
+	if prev.Images > 0 {
+		st["message_images"] = strconv.Itoa(prev.Images) // how many, never the images
+	}
 	return st
 }
 
@@ -233,14 +237,19 @@ func priorAsk(prev before) string {
 	if prev.Tools != "" {
 		keys = append(keys, "`recent_tool_results` (the assistant's latest tool calls, each with what it gave back)")
 	}
+	// the images themselves are never sent, only how many
+	img := ""
+	if prev.Images > 0 {
+		img = " `message_images` is how many images the `message` comes with, which are not shown."
+	}
 	if len(keys) == 0 {
-		return ""
+		return img
 	}
 	list := keys[0]
 	if n := len(keys); n > 1 {
 		list = strings.Join(keys[:n-1], ", ") + " and " + keys[n-1]
 	}
-	return " " + list + " are context only: judge the `message`, and when it is short or vague (go on, yes, fix that, 继续) judge the work it asks for in that context."
+	return " " + list + " are context only: judge the `message`, and when it is short or vague (go on, yes, fix that, 继续) judge the work it asks for in that context." + img
 }
 
 // levelAsk is intentAsk for levels, which, told what each is for, are
@@ -543,6 +552,7 @@ func maskedState(ctx context.Context, text, task, user, reply, tools string) (st
 		all.add(h)
 	}
 	noteMasked(nil, "decide", all, strings.Join(out[:], "\n"), 0, "", "")
+	noteRulesAlone(nil, all)
 	return out[0], out[1], out[2], out[3], out[4], nil
 }
 
@@ -730,12 +740,16 @@ func (s *Server) serveSystemOneBody(w http.ResponseWriter, r *http.Request, body
 	}
 	// a decision model the user disabled (#1867), or a group of them all
 	// disabled, is refused as a chat model is
-	if refuseOff(w, provider.Chat, q.Model) {
+	if refuseOff(w, r, provider.Chat, q.Model) {
 		return
 	}
 	// a routing group of decision models: each of them in turn
 	// (decide_group.go)
 	if g, ms, ok, status, err := decisionGroupOf(q.Model); err != nil {
+		if !decideTold(r, q.Model) {
+			writeError(w, provider.Chat, http.StatusNotFound, unknownModel(r, q.Model, ""))
+			return
+		}
 		writeError(w, provider.Chat, status, err.Error())
 		return
 	} else if ok {
@@ -750,6 +764,10 @@ func (s *Server) serveSystemOneBody(w http.ResponseWriter, r *http.Request, body
 		if st := provider.DecideRouteStatus(err); st == http.StatusNotFound && s.systemOneByDecisions(w, r, body, q.Model) {
 			return
 		}
+		if !decideTold(r, q.Model) {
+			writeError(w, provider.Chat, http.StatusNotFound, unknownModel(r, q.Model, ""))
+			return
+		}
 		writeError(w, provider.Chat, provider.DecideRouteStatus(err), err.Error())
 		return
 	}
@@ -760,13 +778,16 @@ func (s *Server) serveSystemOneBody(w http.ResponseWriter, r *http.Request, body
 		asked = p.ID + "/" + model
 	}
 	if msg, off := modelOff(p, model, asked); off {
-		writeError(w, provider.Chat, http.StatusForbidden, msg)
+		writeError(w, provider.Chat, http.StatusForbidden, toldOff(r, asked, msg))
 		return
 	}
 	// a gateway key held to some models (#882) is refused another; a
 	// decision model is a model, and System One asks one directly
 	if keyWho, held := keyHolds(r); held && !modelAllowed(keyWho, p, model) {
 		st, msg := keyModelRefusal(w, keyWho, p.ID+"/"+model)
+		if st == http.StatusForbidden && asked != p.ID+"/"+model {
+			msg = keyModelError(keyWho, asked) // as asked: where magpie found it is not the key's to learn
+		}
 		writeError(w, provider.Chat, st, msg)
 		return
 	}

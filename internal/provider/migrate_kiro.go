@@ -21,7 +21,7 @@ import (
 func init() {
 	movers["kiro"] = &mover{
 		pkg:    "@magpie-community/opencode-kiro-auth",
-		min:    "0.1.45", // 0.1.45: a failed renewal waits 1 minute, then twice as long each time up to an hour, before Kiro is asked again, and is reported once, not on every pass; a refresh token Kiro refused (400, 401, 403) marks the account signed out once, from the renewal too, and a network failure or 5xx is never final (plugins#1716, plugins#1740); the reasons for earlier mins are in this line's git history
+		min:    "0.1.49", // 0.1.49: the input is estimated from the prompt sent, not Kiro's context percentage, which came out at about twice it (plugins#1774); the reasons for earlier mins are in this line's git history
 		agents: []string{"kiro"},
 		out: func() ([]Moving, error) {
 			var out []Moving

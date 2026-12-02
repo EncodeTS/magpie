@@ -300,6 +300,19 @@ test("groups: a like is once an app, taken back, and counts the app as a user", 
   assert.equal((await api(req("POST", "/api/groups/like", { body: { id: DEV(3), group: a.id, on: true }, ip: "192.0.2.1" }), s.env, s.ctx, now)).status, 429);
 });
 
+test("groups: a like from the group's page is a like, not a user", async () => {
+  const s = setup();
+  const now = Date.UTC(2026, 10, 26, 10);
+  const a = await share(s);
+  const like = async (device, on) => (await (await api(req("POST", "/api/groups/like", { body: { id: DEV(device), group: a.id, on, web: true } }), s.env, s.ctx, now)).json()).likes;
+  assert.equal(await like(1, true), 1);
+  assert.equal(await like(2, true), 2);
+  assert.equal(await like(2, false), 1);
+  const one = await (await api(req("GET", `/api/groups/${a.id}`), s.env, s.ctx, now)).json();
+  assert.equal(one.likes, 1);
+  assert.equal(one.uses, 0);
+});
+
 test("groups: a use counts for a week, and is pruned after a month", async () => {
   const s = setup();
   const now = Date.UTC(2026, 10, 26, 10);
@@ -333,9 +346,23 @@ test("groups: a group's page shows its models, routing and rules, escaped, with 
   assert.ok(scripts.length >= 2);
   for (const a of scripts) assert.equal(a, ` nonce="${nonce}"`);
   assert.ok(html.includes(`href="magpie://group?id=${got.id}"`));
-  assert.ok(html.includes("anthropic/claude-opus-4-6</span><span class=\"arr\">→</span>"));
-  assert.match(html, /“a quick question”/);
-  assert.match(html, /≥ 200,000 tokens/);
+  // the models, by name with the provider's logo, in their order
+  assert.ok(html.includes('<span class="mc" title="anthropic/claude-opus-4-6"><span class="ix">1</span><img class="ic" src="/icons/claude-color.svg" alt=""><span class="mn">claude-opus-4-6</span></span>'));
+  // the stage: each rule says what turn it takes and the model it goes to,
+  // and whatever no rule takes stays with the routing
+  assert.ok(html.includes('<div class="rt-node rt-hub"><img class="bird" src="/img/magpie-small.svg" alt=""><b>magpie</b><i>Rules</i></div>'));
+  assert.ok(html.includes('<li data-k="intent" data-turn="a quick question" data-m="deepseek-v4"><i class="no">1</i><b>a quick question</b><em><span class="mc" title="deepseek/deepseek-v4">'));
+  assert.ok(html.includes('<b>≥ 200,000 tokens</b>'));
+  assert.ok(html.includes('<li data-k="rest" data-turn="Anything else" data-m="Smart">'));
+  assert.ok(html.includes('<span class="mn">Smart</span><span class="eff">3 models</span>'));
+  assert.ok(html.includes("No rule matches, so “Smart” picks from all 3 models."));
+  // the stage's script runs under the page's nonce
+  assert.ok(html.includes('document.getElementById("demo")'));
+  // a like button, with the count, that the page's script may send
+  assert.ok(html.includes(`<p class="counts"><span>0 using it</span><button class="like" id="like" type="button" aria-pressed="false" aria-label="Like" data-g="${got.id}"><svg`));
+  assert.ok(html.includes('<span>0</span></button></p>'));
+  assert.match(csp, /connect-src 'self'/);
+  assert.ok(html.includes('fetch("/api/groups/like"'));
   assert.match(html, /<meta property="og:description" content="A routing group for magpie: anthropic\/claude-opus-4-6 → openai\/gpt-5.5 → deepseek\/deepseek-v4">/);
   assert.match(html, /og:image" content="https:\/\/usemagpie.ai\/img\/og.png"/);
   assert.match(html, /mailto:yetoneful@gmail.com\?subject=Report%20a%20shared%20routing%20group%3A%20/);
@@ -350,13 +377,34 @@ test("groups: a group's page shows its models, routing and rules, escaped, with 
   assert.equal(await (await page(req("HEAD", `/g/${got.id}`), s.env)).text(), "");
 });
 
+test("groups: a group without rules shows its routing at work on its first models; a long list folds", async () => {
+  const s = setup();
+  const members = Array.from({ length: 12 }, (_, i) => `openai/gpt-${i}`);
+  const got = await share(s, { group: { ...GROUP, group: { ...GROUP.group, members, rules: [], routing: "weight", weights: { "openai/gpt-0": 3 } } } });
+  const html = await (await page(req("GET", `/g/${got.id}`), s.env)).text();
+  assert.match(html, /<section class="sec flow sim" id="demo" data-routing="weight" data-t="[^"]*Requests are spread by each model’s weight\.[^"]*">/);
+  assert.equal([...html.matchAll(/<li[^>]* data-m="gpt-\d+">/g)].length, 5);
+  assert.ok(html.includes('<li data-w="3" data-m="gpt-0"><i class="no">1</i><b><span class="mc" title="openai/gpt-0">'));
+  assert.match(html, /<div class="models" id="models">/);
+  assert.equal([...html.matchAll(/<span class="mc" title="openai\/gpt-\d+">/g)].length, 5 + 12);
+  assert.ok(html.includes('<button class="more" id="more" type="button">Show all 12</button>'));
+  // a rule's text is the author's: it is escaped like the rest
+  const bad = await share(s, { group: { ...GROUP, group: { ...GROUP.group, rules: [{ use: "openai/gpt-5.5", intent: '<img src=x onerror=alert(1)>. "Then" more' }] } } }, "198.51.100.9");
+  const b = await (await page(req("GET", `/g/${bad.id}`), s.env)).text();
+  assert.equal(b.includes("<img src=x"), false);
+  assert.ok(b.includes('data-turn="&lt;img src=x onerror=alert(1)&gt;"'));
+});
+
 test("groups: an unlisted group's page isn't indexed; the page speaks the browser's language", async () => {
   const s = setup();
-  const got = await share(s, { public: false, group: { ...GROUP, group: { ...GROUP.group, routing: "rotate" } } });
+  const got = await share(s, { public: false, group: { ...GROUP, group: { ...GROUP.group, routing: "rotate", affinity: "turn" } } });
   const html = await (await page(req("GET", `/g/${got.id}`), s.env)).text();
   assert.match(html, /<meta name="robots" content="noindex">/);
-  assert.match(html, /Each in turn/);
-  assert.ok(html.includes('<span class="arr">·</span>'));
+  assert.match(html, /<dt>Routing<\/dt><dd>Each in turn<\/dd>/);
+  // what stays, in words: a turn's tool rounds stay on its model
+  assert.match(html, /<dt>Stays<\/dt><dd>Within a turn<\/dd>/);
+  // in turn, the models have no order to number
+  assert.equal(html.includes('<span class="ix">'), false);
   const zh = await (await page(req("GET", `/g/${got.id}`, { lang: "zh-CN,zh;q=0.9,en;q=0.8" }), s.env)).text();
   assert.match(zh, /在 magpie 中打开/);
   assert.match(zh, /<html lang="zh-CN">/);

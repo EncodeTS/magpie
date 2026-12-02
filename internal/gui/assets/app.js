@@ -1392,7 +1392,7 @@ function staleSaid(a) {
 
 // connectLine: the dot and the words under an agent's name
 function connectLine(a, kind) {
-  const line = el("div", "ag-st");
+  const line = el("div", "ag-st"), runs = a.runs && { agents: new Intl.ListFormat(intlLang()).format(a.runs) };
   const dot = el("span", "ag-dot");
   const words = el("span", "ag-st-t");
   line.append(dot, words);
@@ -1418,7 +1418,6 @@ function connectLine(a, kind) {
     // on magpie through another app's gateway, which it reads and can't
     // stay off alone (agent.ThroughApp: agy and the Antigravity app, KorwinTeo on X)
     if (a.through) say(t("On magpie through the {app} app · goes off only with it", { app: a.through }), "on");
-    else if (kindOf(a) === "agy" && !sw) say(t("Not connected · once connected, start it with magpie's command"));
     // through magpie only for failover (#1385): the line says so
     else if (a.failover) {
       say(t("Not connected · goes through magpie only to fail over to your other ChatGPT accounts"));
@@ -1438,6 +1437,9 @@ function connectLine(a, kind) {
       const n = src.slice(10);
       say(t(n === "1" ? "Not connected · now has 1 provider of its own" : "Not connected · now has {n} providers of its own", { n }));
     }
+    // runs other agents on their own settings (Orca's Codex and Claude
+    // Code), so it switches with them (agent.Runs, eerttreeeert on X)
+    else if (runs) say(t("Not connected · switches on and off with {agents}, which it runs", runs));
     else say(t("Not connected · {agent} uses its own settings", { agent: a.name }));
     if (sw) line.append(sw.button);
     if (a.appRestart) line.append(appRestart(a));
@@ -1489,6 +1491,7 @@ function connectLine(a, kind) {
     words.append(pre, el("b", "", t("{n} new", { n: fresh })), post || "");
     return line;
   }
+  if (runs) { say(t("Connected · switches on and off with {agents}, which it runs", runs)); return line; }
   const at = PICKS_IN[kindOf(a)];
   if (menuFromList(a)) say(connectSaid(a));
   else if (kindOf(a) === "claude") say(t("Connected · switch the opus · sonnet · haiku tiers in /model"));
@@ -2463,71 +2466,10 @@ function changesList(changes, back) {
   return box;
 }
 
-// askDisconnect takes magpie out of an agent's config once asked (agent.Disconnect)
-function askDisconnect(a) {
-  const ed = el("div", "editor disconnect-ask");
-  const head = el("div", "ehead");
-  head.append(icon(a.icon), el("b", "", t("Disconnect {agent} from magpie?", { agent: a.name })));
-  ed.append(head);
-  ed.append(el("p", "lib-confirm", t("{agent} goes back to how it was before it was connected; these are the places put back.", { agent: a.name })));
-  // what changes, line by line, read from a dry run on a copy (preview.go);
-  // where none can be had, the old words
-  const said = el("p", "lib-confirm", t("magpie takes its endpoint, key, models and effort out of {agent}'s config, restoring what it had. Providers and accounts stay.", { agent: a.name }));
-  const body = el("div", "ag-diff-wrap");
-  const show = (changes) => {
-    if (changes?.length) body.replaceChildren(changesList(changes, 1));
-    else body.replaceChildren(said);
-  };
-  if (previews[a.id]) show(previews[a.id]);
-  else body.append(el("div", "ag-diff-loading", t("Reading what changes…")));
-  let previewBlocked = !!a.native, revision = "", offline = false;
-  loadPreview(a).then((preview) => {
-    show(preview.changes);
-    revision = preview.revision;
-    previewBlocked = !!a.native && !revision;
-    go.disabled = previewBlocked;
-  }, (err) => { if (!a.native) { show(null); return; } previewBlocked = true; go.disabled = true; body.replaceChildren(el("p", "lib-confirm", t(err.message))); });
-  ed.append(body, el("p", "ag-note", t("The Library's MCP servers, skills and hooks stay")));
-  if (kindOf(a) === "codex") ed.append(el("p", "ag-note", t("magpie's provider table stays, so sessions opened on magpie's models still open")));
-  const bar = el("div", "bar");
-  const go = el("button", "text primary danger-fill", t("Disconnect and restore"));
-  go.disabled = previewBlocked;
-  go.onclick = async (e) => {
-    e.stopPropagation();
-    if (previewBlocked) return;
-    go.disabled = true;
-    go.classList.add("busy");
-    try {
-      state = await api("agents/" + (offline ? "disconnect-offline/" : "disconnect/") + a.id, offline ? { revision } : {});
-      closeConfirmAsk();
-      delete previews[a.id];
-      if (agentExpanded === a.id) agentExpanded = null;
-      renderAgents();
-      const msg = t(offline ? "Saved settings restored; magpie was removed from {agent}" : "{agent} no longer goes through magpie; its own settings are back", { agent: a.name });
-      saidOk(msg);
-    } catch (err) {
-      go.disabled = false;
-      go.classList.remove("busy");
-      if (!offline && err.code === "runtime_unavailable" && err.offline === "disconnect" && revision) {
-        offline = true;
-        head.querySelector("b").textContent = t("Restore saved settings and remove magpie?");
-        ed.querySelector(".lib-confirm").textContent = t("Restore saved settings and remove magpie without contacting Aside? Close Aside first if it is running.");
-        go.textContent = t("Restore saved settings and remove magpie");
-        cancel.focus(NO_SCROLL);
-        return;
-      }
-      status(t(err.message), "err");
-    }
-  };
-  const cancel = el("button", "text", t("Cancel"));
-  cancel.onclick = cancelAsk;
-  bar.append(reopenNote(a), el("span", "grow"), cancel, go);
-  ed.append(bar);
-  confirmAsk = ed;
-  openModal(ed);
-  $("#modal").classList.add("lib");
-  cancel.focus(NO_SCROLL);
-}
+// askDisconnect takes magpie out of an agent's config once asked
+// (agent.Disconnect); the ask is in agentdisconnect.js, imported when one is
+// asked, so it weighs nothing on the core
+const askDisconnect = (a) => import("./agentdisconnect.js").then(() => askDisconnectNow(a), statusErr);
 
 async function keepAgent(a) {
   try { state = await api("agents/keep/" + a.id, {}); renderAgents(); } catch (e) { statusErr(e); }
@@ -5916,42 +5858,9 @@ function leavesMagpie(a, field, value, opt) {
   return value === "" || !!opt?.direct;
 }
 
-// askLeave: what such a pick does, and the way back, before it is made.
-// Default isn't Disconnect: it leaves the agent as installed, where
-// Disconnect puts back what it had before magpie, so both are offered.
-function askLeave(a, field, value, opt) {
-  const model = opt?.label || value;
-  const ed = el("div", "editor disconnect-ask leave-ask");
-  const head = el("div", "ehead");
-  head.append(icon(a.icon), el("b", "", t("Take {agent} off magpie?", { agent: a.name })));
-  ed.append(head);
-  ed.append(el("p", "lib-confirm", value === "" && kindOf(a) === "reasonix"
-    ? t("Restores {agent}'s previous {field} selection. Magpie's provider and private credential are removed when neither executor nor planner uses them.", { agent: a.name, field: t(field.label) })
-    : value === ""
-    ? t("Default is {agent} as installed: magpie's endpoint and models come out, and {agent} starts on its own default model. What it had before magpie isn't put back; Disconnect and restore does that.", { agent: a.name })
-    : t("{model} is {agent}'s own model: {agent} asks {vendor} for it itself, with its own sign-in, not through magpie. Picking it takes {agent} off magpie, and it starts on {model}.", { agent: a.name, model, vendor: opt.direct })));
-  const others = state.agents.some((x) => x.id !== a.id && onMagpie(x) && !isHidden(x));
-  ed.append(el("p", "lib-confirm", others
-    ? t("The switch that connects it to magpie goes off, and {agent} is listed under Not set up with the agents not connected. Switch it on again to go back through magpie.", { agent: a.name })
-    : t("The switch that connects it to magpie goes off. Switch it on again to go back through magpie.")));
-  const bar = el("div", "bar");
-  const go = el("button", "text primary", value === "" ? t("Use default") : t("Use {model}", { model }));
-  go.onclick = (e) => { e.stopPropagation(); closeConfirmAsk(); setPick(a, field, value, opt); };
-  const cancel = el("button", "text", t("Cancel"));
-  cancel.onclick = cancelAsk;
-  bar.append(reopenNote(a), el("span", "grow"), cancel);
-  if (value === "") {
-    const restore = el("button", "text", t("Disconnect and restore"));
-    restore.onclick = (e) => { e.stopPropagation(); closeConfirmAsk(); askDisconnect(a); };
-    bar.append(restore);
-  }
-  bar.append(go);
-  ed.append(bar);
-  confirmAsk = ed;
-  openModal(ed);
-  $("#modal").classList.add("lib");
-  cancel.focus(NO_SCROLL);
-}
+// askLeave: what such a pick does, and the way back, asked before it is
+// made (askLeaveNow, in agentdisconnect.js, loaded when one is asked)
+const askLeave = (a, field, value, opt) => import("./agentdisconnect.js").then(() => askLeaveNow(a, field, value, opt), statusErr);
 
 // setPick writes a value picked for an agent's field
 async function setPick(agent, field, value, opt) {
@@ -7774,6 +7683,12 @@ function samePrice(a, b) {
     (p.tiers || []).map((x) => [x.above, x.input, x.output, x.cache_read || 0, x.cache_write || 0, x.cache_write_1h || 0])]);
   return norm(a) === norm(b);
 }
+// keyEye: Show/Hide for a key (#8205), its click in keyeye.js
+function keyEye(key, read, typed) {
+  const eye = el("button", "text", t("Show"));
+  eye.onclick = () => import("./keyeye.js").then(() => keyEyeClick(key, eye, read, typed), statusErr);
+  return eye;
+}
 function input(value, placeholder, type = "text") {
   const i = el("input");
   i.type = type;
@@ -8027,6 +7942,11 @@ function concurrencyField(p) {
   // the rest wait in reserve (01huadalang: ZCode bans 3 per IP)
   const accounts = input(draft.maxAccounts ?? "", p?.pluginAccounts ? t("{n}, as its plugin says", { n: p.pluginAccounts }) : t("No limit"), "number");
   accounts.classList.add("max-accounts");
+  // conversations at once (gakiclin1 on X), and what a limit typed wrong
+  // says, from provlimits.js, fetched with advgroups.js (advMod) so the
+  // rows are drawn whole and Advanced measured once
+  const ses = self.sessionsField ? sessionsField() : [el("span")];
+  if (!self.sessionsField) ses[0].hidden = 1, import("./provlimits.js").then(() => ses[0].isConnected && ses[0].replaceWith(...sessionsField()), () => {});
   for (const [b, max, k] of [[box, 1000, "concurrency"], [queue, 10000, "queueLimit"], [wait, 3600, "queueWait"], [first, 600, "firstToken"], [rpm, 10000, "maxRPM"], [accounts, 1000, "maxAccounts"]]) {
     b.min = "0";
     b.max = String(max);
@@ -8041,6 +7961,7 @@ function concurrencyField(p) {
     ...field(t("Requests at once"), box, (plugin ? t("Over it, requests queue and go out in order; empty takes the plugin's {n}, 0 is no limit", { n: plugin }) : t("Over it, requests queue and go out in order; 0 or empty is no limit"))),
     ...field(t("Accounts at once"), accounts, t("How many of its accounts or keys take requests at once, the first in the list; the next takes over when one runs out or fails. 0 is no limit")),
     ...field(t("Requests per minute"), rpm, t("How many requests each key or account sends in any minute, retries included; one more waits for room, up to 2 minutes. 0 or empty is no limit")),
+    ...ses,
     ...field(t("Queue size"), queue, t("How many requests may wait for each key or account; one more is turned away at once. 0 or empty is no bound")),
     ...field(t("Queue wait"), wait, t("Seconds a request waits for a free slot before it is turned away. 0 or empty waits as long as it takes")),
     ...field(t("Slow to start"), first, t("Seconds a streamed reply may take to begin before the next key, account or member is asked; the last is waited for. Empty follows the group")),
@@ -8232,15 +8153,15 @@ document.addEventListener("click", (e) => {
 }, true); // before the editor, which keeps its clicks to itself
 // groupAdvanced: the editor's Advanced rows under small headings
 // (advgroups.js, fetched as Providers first draws, so an editor opens with
-// them in place)
-const advMod = () => (advMod.p ||= import("./advgroups.js").catch(() => {}).finally(() => advMod.done = true));
+// them in place), and its Sessions at once (provlimits.js) with them
+const advMod = () => (advMod.p ||= Promise.all([import("./advgroups.js"), import("./provlimits.js")].map((m) => m.catch(() => {}))).finally(() => advMod.done = true));
 const groupAdvanced = (b) => self.advGroups?.(b);
 // advancedSet says whether a setting under the editor's Advanced is set,
 // which opens it: none hides behind a fold
 function advancedSet(d, p) {
   return (d.headers || []).some(([k]) => (k || "").trim()) || !!(d.extraBody || "").trim() || !!(d.replyHeaders || d.passHeaders || "").trim() ||
-    !!d.proxyMode || Object.values(d.accountProxies || {}).some((x) => x?.mode) || Object.values(d.keyPriceRates || {}).some((v) => String(v).trim()) ||
-    [d.concurrency, d.maxAccounts, d.queueLimit, d.queueWait, d.firstToken, d.maxRPM, d.priceRate, d.topUpRate ?? p?.topUpRate, d.contexts, d.outputs, d.compacts].some((v) => String(v ?? "").trim()) ||
+    !!d.proxyMode || Object.values(d.accountProxies || {}).some((x) => x?.mode) || Object.values({ ...d.keyPriceRates, ...(d.endpointPriceRates || p?.endpointPriceRates) }).some((v) => String(v).trim()) ||
+    [d.concurrency, d.maxAccounts, d.queueLimit, d.queueWait, d.firstToken, d.maxRPM, d.maxSessions, d.priceRate, d.topUpRate ?? p?.topUpRate, d.contexts, d.outputs, d.compacts].some((v) => String(v ?? "").trim()) ||
     !!d.rateWindows?.length ||
     !!(d.searches || d.authHeader || d.passUserAgent === false || d.unredacted || d.countFree || d.billing || d.pinUpstream || d.nativeCompaction || d.balanceToken || d.limitRestOff || d.noBalanceProbe || d.http1 || d.socket || d.imageFilesOff || d.passErrors || p?.streamOff || d.clientCert || d.serverCA || d.serverPin || d.resolve) ||
     !!d.fallback?.length || !!(p?.balanceToken?.set || p?.connectAgents || p?.maxImages) ||
@@ -8250,16 +8171,18 @@ function priceRateError(ed) {
   shown(ed.querySelector("input.price-rate"))?.focus(NO_SCROLL);
   return editorError(t("Price rate: a number from 0 to 1000, at most three decimals"), "warn");
 }
+// concurrencyDraft: the editor's text of a provider's limits and rates;
+// s(k, z) is p[k] as text, "" when unset (z: when null, so 0 is kept).
+// Each API's own rate is put in the draft by keyrates.js, which draws it.
 function concurrencyDraft(p) {
-  return { concurrency: p?.maxConcurrency == null ? "" : String(p.maxConcurrency), priceRate: p?.priceRate ? String(p.priceRate) : "",
-    queueLimit: p?.queueLimit ? String(p.queueLimit) : "", queueWait: p?.queueWait ? String(p.queueWait) : "", firstToken: p?.firstToken ? String(p.firstToken) : "",
-    maxRPM: p?.maxRPM ? String(p.maxRPM) : "", maxAccounts: p?.maxAccounts == null ? "" : String(p.maxAccounts),
-    keyPriceRates: { ...p?.keyPriceRates } };
+  const s = (k, z) => (z ? p?.[k] != null : p?.[k]) ? String(p[k]) : "";
+  return { concurrency: s("maxConcurrency", 1), priceRate: s("priceRate"), queueLimit: s("queueLimit"), queueWait: s("queueWait"),
+    firstToken: s("firstToken"), maxRPM: s("maxRPM"), maxSessions: s("maxSessions"), maxAccounts: s("maxAccounts", 1), keyPriceRates: { ...p?.keyPriceRates } };
 }
-// queueOfDraft: { queueLimit, queueWait, firstToken, maxRPM } as saved, 0 for none, or { bad }
+// queueOfDraft: { queueLimit, queueWait, firstToken, maxRPM, maxSessions } as saved, 0 for none, or { bad }
 function queueOfDraft() {
   const out = {};
-  for (const [k, max] of [["queueLimit", 10000], ["queueWait", 3600], ["firstToken", 600], ["maxRPM", 10000]]) {
+  for (const [k, max] of [["queueLimit", 10000], ["queueWait", 3600], ["firstToken", 600], ["maxRPM", 10000], ["maxSessions", 1000]]) {
     const v = String(draft[k] ?? "").trim();
     if (!v) { out[k] = 0; continue; }
     if (!/^\d+$/.test(v) || +v > max) return { bad: k };
@@ -8267,18 +8190,8 @@ function queueOfDraft() {
   }
   return out;
 }
-function queueError(ed, bad) {
-  if (bad === "maxRPM") {
-    shown(ed.querySelector("input.rpm"))?.focus(NO_SCROLL);
-    return editorError(t("Requests per minute: a whole number from 0 to 10000"), "warn");
-  }
-  if (bad === "firstToken") {
-    shown(ed.querySelector("input.first-token"))?.focus(NO_SCROLL);
-    return editorError(t("Slow to start: a whole number of seconds from 0 to 600"), "warn");
-  }
-  shown(ed.querySelector(bad === "queueLimit" ? "input.queue-limit" : "input.queue-wait"))?.focus(NO_SCROLL);
-  return editorError(bad === "queueLimit" ? t("Queue size: a whole number from 0 to 10000") : t("Queue wait: a whole number of seconds from 0 to 3600"), "warn");
-}
+// queueError, what a limit typed wrong says, is in provlimits.js, which
+// concurrencyField loads as the editor draws
 // concurrencyOfDraft: draft[k] as saved, null for none, undefined if typed wrong
 function concurrencyOfDraft(k = "concurrency") {
   const v = String(draft[k] ?? "").trim();
@@ -9614,6 +9527,11 @@ function renderEditor(p, presetID) {
 function drawEditor(p, presetID) {
   const pr = presetID ? providers.presets.find((x) => x.id === presetID) : p?.preset ? providers.presets.find((x) => x.id === p.preset) : null;
   const isNew = !p, custom = !pr && !p?.account, decides = !!(p?.decide || pr?.decide);
+  // "Set it aside when out of quota or rate limited", its row in
+  // limitrest.js: a provider of the user's and a plugin's, a moved
+  // built-in's among them (provider.TakesLimitRestOff)
+  const restOff = custom || p?.takesLimitRestOff;
+  const restRow = () => { const at = document.createComment(""), of = draft; advIn.append(at); import("./limitrest.js").then(() => draft === of && limitRestRow({ draft, at }), statusErr); };
   // a preset added again only through "Add another"
   const another = isNew && !!pr?.added;
   // Model settings folded afresh (#868)
@@ -9866,7 +9784,10 @@ function drawEditor(p, presetID) {
       if (a.agent === "claude" && !p.switchOnly) ed.append(claudeModeRow());
       // switched connected or not (Greatrobbort on X)
       const via = a.wsl ? t("Runs through WSL · {distro}: Claude Code there signs in and answers; Windows has none of its own.", { distro: a.wsl }) + " " : "", alone = /^c(laude|odex)$/.test(a.agent) ? " " + t("Just want accounts switched? {agent} needn't be connected to magpie.", { agent: a.agentName }) : "";
-      ed.append(...field(t(sub.plugin?.keys ? "Keys" : "Accounts"), renderAccounts(a, p), via + (p.switchOnly && (p.routing || sub.own || sub.plugin) ? t("magpie only switches {agent}'s own sign-in between these accounts; no requests go through magpie.", { agent: a.agentName || p.name }) : p.routing ? t("Tick every account to use; Routing says how requests spread over them.") + (sub.own ? " " + t("Only requests through magpie use them; {agent} itself stays signed in as it is.", { agent: a.agentName || p.name }) : "") : sub.single ? t("{agent} keeps one account; the gateway runs it for every request. Signing in to another replaces it.", { agent: a.agentName }) : sub.plugin ? t("The gateway tries the ticked accounts that list the model first, in order, and moves on to the next when one is out of quota or fails.") : sub.own && (a.logins || []).some((l) => l.own) ? t("The gateway uses the first. Tick more and it moves on to the next when the one before it is out of quota. {agent} itself stays signed in as it is.", { agent: a.agentName && a.agentName !== a.agent ? a.agentName : p.name }) : sub.own ? t("The gateway uses the first. Tick more and it moves on to the next when the one before it is out of quota.") : t("{agent} signs in to the first. Tick more and magpie moves on to the next when the one before it is out of quota. Sessions already running keep theirs until restarted.", { agent: a.agentName })) + (p.switchOnly ? "" : alone)));
+      // a subscription whose agent keeps a sign-in of its own says so,
+      // moved onto its plugin too (#4393)
+      const ownSays = sub.own && (a.logins || []).some((l) => l.own) ? " " + t("{agent} itself stays signed in as it is.", { agent: a.agentName && a.agentName !== a.agent ? a.agentName : p.name }) : "";
+      ed.append(...field(t(sub.plugin?.keys ? "Keys" : "Accounts"), renderAccounts(a, p), via + (p.switchOnly && (p.routing || sub.own || sub.plugin) ? t("magpie only switches {agent}'s own sign-in between these accounts; no requests go through magpie.", { agent: a.agentName || p.name }) : p.routing ? t("Tick every account to use; Routing says how requests spread over them.") + (sub.own ? " " + t("Only requests through magpie use them; {agent} itself stays signed in as it is.", { agent: a.agentName || p.name }) : "") : sub.single ? t("{agent} keeps one account; the gateway runs it for every request. Signing in to another replaces it.", { agent: a.agentName }) : sub.plugin ? t("The gateway tries the ticked accounts that list the model first, in order, and moves on to the next when one is out of quota or fails.") + ownSays : sub.own ? t("The gateway uses the first. Tick more and it moves on to the next when the one before it is out of quota.") + ownSays : a.agent === "claude" ? t("{agent} signs in to the first. Tick more and magpie moves on to the next when the one before it is out of quota.", { agent: a.agentName }) : t("{agent} signs in to the first. Tick more and magpie moves on to the next when the one before it is out of quota. Sessions already running keep theirs until restarted.", { agent: a.agentName })) + (a.agent === "claude" && p.signInMoves?.byMagpie ? " " + t("A session begun on another account may ask: Copy to … goes on in a copy; switch back to resume it.") : "") + (p.switchOnly ? "" : alone)));
       ed.append(...pluginOptionsField(sub, true));
       if ((a.logins || []).filter((l) => l.active || l.on).length > 1) advIn.append(...routingAdvanced(p));
       if (p.move) ed.append(...renderMove(p));
@@ -9907,6 +9828,8 @@ function drawEditor(p, presetID) {
     advIn.append(...priceRateField(), ...countFreeField(), ...billingField(), ...rateWindowsField());
     if (p.cline) advIn.append(...upstreamField());
     advIn.append(...unmaskRow(""));
+    // a plugin's accounts likewise (SenseNova's 429s, on X)
+    if (restOff) restRow();
     ed.append(...pluginOptionsField(subOf(a.agent)));
     // a plugin's provider is reached inside magpie: its plugin:// URLs go
     // nowhere to show or test
@@ -9946,7 +9869,7 @@ function drawEditor(p, presetID) {
       const maxAccounts = concurrencyOfDraft("maxAccounts");
       if (maxAccounts === undefined) return accountsError(ed);
       const queue = queueOfDraft();
-      if (queue.bad) return queueError(ed, queue.bad);
+      if (queue.bad) return self.queueError?.(ed, queue.bad);
       const priceRate = priceRateOfDraft();
       if (priceRate === undefined) return priceRateError(ed);
       const rateWindows = self.rateWindowsOfDraft?.();
@@ -9955,6 +9878,7 @@ function drawEditor(p, presetID) {
       const picked = accountModelsDraft(p);
       if (picked === false) return pickError();
       const body = { id: p.id, models: chosenIds(), noModels: noneChosen(), bestInFamily: bestChosen(), freeOnly: freeChosen(), unlisted: draft.unlisted, hiddenDrawers: draft.hiddenDrawers, hiddenVideomakers: draft.hiddenVideomakers, fallback: draft.fallback, contexts: cx.map, outputs: ox.map, compacts: cpx.map, maxImages, proxy, accountProxies: own.map, maxConcurrency, maxAccounts, ...queue, priceRate, rateWindows, modelPrefs: modelPrefsOfDraft(), pinUpstream: !!draft.pinUpstream, unredacted: !!draft.unredacted, countFree: !!draft.countFree, billing: draft.billing || "", ...(p.carriesCompaction ? { nativeCompaction: !!draft.nativeCompaction } : {}), ...routingOfDraft(p) };
+      if (restOff) body.limitRestOff = !!draft.limitRestOff;
       saving(saveBtn, t("Saving…"));
       saveAccountModelsDraft(picked).then(() => savePluginOptions(subOf(a.agent))).then(() => self.saveGatewayKeys?.(p)).then(() => self.saveAgentAccounts?.(p)).then(() => providerAction("save", body, t("{name} saved", { name: p.name })), (e) => { doneSaving(saveBtn); editorError(e.message || String(e)); }); };
     bar.append(cancel, saveBtn);
@@ -10058,21 +9982,7 @@ function drawEditor(p, presetID) {
   key.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter" && isNew) save(); else if (e.key === "Escape") cancelEdit(); };
   const side = el("div", "side");
   side.append(keyCount);
-  const eye = el("button", "text", t("Show"));
-  let revealed = false; // the saved key is in the box, not a draft
-  eye.onclick = async () => {
-    if (key.type === "password") {
-      if (!key.value && p?.key.set) {
-        try { key.value = (await api("provider/key", { id: p.id })).key; revealed = true; } catch (e) { statusErr(e); return; }
-      }
-      key.type = "text"; eye.textContent = t("Hide");
-    } else {
-      if (revealed && !draft.key) key.value = "";
-      revealed = false;
-      key.type = "password"; eye.textContent = t("Show");
-    }
-  };
-  side.append(eye);
+  side.append(keyEye(key, p?.key.set && (async () => (await api("provider/key", { id: p.id })).key), () => draft.key));
   const keysUrl = p?.keysUrl || pr?.keysUrl;
   // the link follows the plan picked: a region's keysUrl goes with its
   // endpoints, and one without falls back to the preset's own page
@@ -10188,7 +10098,7 @@ function drawEditor(p, presetID) {
   if (perKey) proxies.append(perKey);
   advIn.append(...field(t("Proxy"), proxies));
   advIn.append(...concurrencyField(p), ...gatewayKeysRow(p), ...agentAccountsRow(p));
-  advIn.append(...priceRateField(), ...keyRateField(p, "topUpRateField", custom || p?.topUpRate), ...keyRateField(p), ...countFreeField(), ...billingField(), ...rateWindowsField());
+  advIn.append(...priceRateField(), ...keyRateField(p, "endpointRateField", p?.rateEndpoints?.length > 1), ...keyRateField(p, "topUpRateField", custom || p?.topUpRate), ...keyRateField(p), ...countFreeField(), ...billingField(), ...rateWindowsField());
 
   if (p?.cline || (isNew && pr?.id === "clinepass")) advIn.append(...upstreamField());
 
@@ -10262,11 +10172,7 @@ function drawEditor(p, presetID) {
   advIn.append(sockAt);
   import("./socketrow.js").then(() => draft === certDraft && socketRow({ p, draft, at: sockAt, socketable, addressOf, remote: () => remote, show: (f) => { showSocket = f; f(); } }), statusErr);
   // off, a 429 or quota refusal rests none of its keys (LimitRestOff, zoecats)
-  if (custom) {
-    const [rtk, rcb] = tick(t("Set it aside when out of quota or rate limited"), !draft.limitRestOff);
-    rcb.onchange = () => { draft.limitRestOff = !rcb.checked; };
-    advIn.append(...field(t("Rests"), rtk, t("Off: a 429 or an out-of-quota refusal doesn't rest its keys, and the next request is sent to it as usual. For a relay whose limits pass in a moment.")));
-  }
+  if (restOff) restRow();
 
   // Errors and Streaming (passerrors.js)
   if (p ? p.takesPassErrors : custom) {
@@ -10573,35 +10479,15 @@ function drawEditor(p, presetID) {
     const balPath = input(draft.balancePath, balanceFieldOf(draft.balanceURL));
     balPath.classList.add("bal-path");
     balPath.oninput = () => { draft.balancePath = balPath.value; };
-    // asked as the form has it, before a Save: what the Usage page would show
+    // its Check balance comes with the Quota groups, from quotagroups.js
     const balPair = el("div", "pair");
     balPair.append(balPath);
-    if (p) {
-      const side = el("div", "side");
-      const check = el("button", "text action bal-check", t("Check balance"));
-      check.title = t("Ask the Balance URL now, as the form has it");
-      side.append(check);
-      balPair.append(side);
-      const res = el("div", "bal-res");
-      check.onclick = async () => {
-        check.classList.add("busy");
-        res.className = "bal-res wait"; res.textContent = "…"; res.title = "";
-        const body = { id: p.id, balanceURL: (draft.balanceURL || "").trim(), balancePath: (draft.balancePath || "").trim(), balanceMethod: draft.balanceMethod || "", noBalanceProbe: !!draft.noBalanceProbe, headers: headersOf(draft.headers) };
-        if (draft.balanceToken) body.balanceToken = draft.balanceToken;
-        else if (draft.clearBalanceToken) body.clearBalanceToken = true;
-        try {
-          const r = await api("provider/balance", body);
-          res.className = "bal-res " + (r.error ? "bad" : r.ok ? "ok" : "");
-          res.textContent = r.error ? balanceError(r.error) || r.error : r.ok ? t("Balance") + " " + r.amount : t(r.looked ? "No balance at /v1/usage or /api/usage/token" : "No Balance URL to ask");
-          if (r.looked) window.balFoundShow?.(r);
-          res.title = r.error || "";
-        } catch (e) { res.className = "bal-res bad"; res.textContent = e.message; }
-        check.classList.remove("busy");
-      };
-      balPair.append(res);
-      balPair.classList.add("wrap");
-    }
     balSlot.append(...field(t("Balance field"), balPair, t("Where the amount is in the reply, e.g. data.balance; it can be a sum with + - * / and brackets, e.g. data.total / 500000 or (1 - credits.used / 70) %; \"$\" in front adds the sign, \"%\" after it shows a percent, with a bar; several, each with a label, go apart by \";\", e.g. 5h: a.used / a.cap %; $credits.left; a list's items are a.*.used, or a[status=active].used for those that match, put in sum(), max(), min() or count(); a path with \"@\" after it is a time (Unix seconds or milliseconds, or a date), shown as its date, e.g. Reset: quota.resetsAt@; an amount the reply hasn't shows \"—\" and the others still show")));
+    // Quota groups, from quotagroups.js
+    const qg = el("i");
+    qg.hidden = 1;
+    balSlot.append(qg);
+    import("./quotagroups.js").then(() => { if (qg.isConnected && draft) { if (p) balanceCheck(p, balPair); qg.replaceWith(...quotaGroupFields(p)); } }, () => {});
     ed.append(more);
   }
 
@@ -10660,7 +10546,7 @@ function drawEditor(p, presetID) {
     if (p?.takesListOff) body.listOff = !!draft.listOff;
     if (p) { body.fallback = draft.fallback; body.unlisted = draft.unlisted; body.hiddenDrawers = draft.hiddenDrawers; body.hiddenVideomakers = draft.hiddenVideomakers; body.noModels = noneChosen(); body.bestInFamily = bestChosen(); body.freeOnly = freeChosen(); body.modelPrefs = modelPrefsOfDraft(); Object.assign(body, routingOfDraft(p)); }
     body.searches = !!draft.searches && searchable();
-    for (const k of ["libraryMCP", "libraryShared", "connectAgents", "mediaURL", "mediaAPI", "streamOff"]) if (draft[k] != null) body[k] = draft[k];
+    for (const k of ["libraryMCP", "libraryShared", "connectAgents", "mediaURL", "mediaAPI", "quotaGroups", "streamOff"]) if (draft[k] != null) body[k] = draft[k];
     body.pinUpstream = !!draft.pinUpstream;
     if (twoKeyHeaders()) body.authHeader = draft.authHeader || "";
     body.unredacted = !!draft.unredacted;
@@ -10671,7 +10557,7 @@ function drawEditor(p, presetID) {
     if (certTakes()) for (const k of CERT_FIELDS) body[k] = onHTTPS() ? (draft[k] || "").trim() : "";
     pinBody(body, certTakes());
     if (socketable()) body.socket = draft.socket || "";
-    if (custom) body.limitRestOff = !!draft.limitRestOff;
+    if (restOff) body.limitRestOff = !!draft.limitRestOff;
     body.noBalanceProbe = !!draft.noBalanceProbe;
     if ((p?.preset || pr?.id) === "remote-magpie") body.upstreamProviders = !!draft.upstreamProviders;
     if (p?.takesImageFiles) body.imageFilesOff = !!draft.imageFilesOff;
@@ -10706,7 +10592,7 @@ function drawEditor(p, presetID) {
     body.maxAccounts = concurrencyOfDraft("maxAccounts");
     if (body.maxAccounts === undefined) return accountsError(ed);
     const queue = queueOfDraft();
-    if (queue.bad) return queueError(ed, queue.bad);
+    if (queue.bad) return self.queueError?.(ed, queue.bad);
     Object.assign(body, queue);
     body.priceRate = priceRateOfDraft();
     if (body.priceRate === undefined) return priceRateError(ed);
@@ -11232,9 +11118,7 @@ function renderImport(im) {
   key.oninput = () => { im.key = key.value; };
   key.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter") add(); else if (e.key === "Escape") cancelEdit(); };
   const side = el("div", "side");
-  const eye = el("button", "text", t("Show"));
-  eye.onclick = () => { const on = key.type === "password"; key.type = on ? "text" : "password"; eye.textContent = t(on ? "Hide" : "Show"); };
-  side.append(eye);
+  side.append(keyEye(key));
   if (p.keysUrl && !p.key) { const b = el("button", "link", t("Get a key ↗")); b.onclick = () => api("open", { url: p.keysUrl }); side.append(b); }
   const keyWrap = el("div", "pair");
   keyWrap.append(key, side);
@@ -13884,6 +13768,9 @@ function renderAccounts(a, p) {
   const pausable = (a.agent === "claude" || a.agent === "codex") && ls.some((l) => !unusable(l) && !l.active && l.on);
   // none read of Antigravity's (provider.UsageWithheld)
   const quota = a.noUsage ? null : loginUsageOf(a.agent);
+  // Select, its several ticked accounts removed at once, and its head (accountsbox.js)
+  if (p && window.drawLoginPicks?.(list, p, ls, (l) => unusable(l) || signedOut(l), isOn)) return list;
+  if (p && editing === p.id) window.loginPickStart?.(list, p, ls);
   // signed out while spent, back once it has room (#408)
   const back = ls.find((l) => l.returns && !l.active);
   // the setup-token Claude Code itself uses over its sign-in
@@ -13937,7 +13824,7 @@ function renderAccounts(a, p) {
     // the gateway, which holds a lone capped account there and goes on to
     // the fallbacks (not_4O4 on X)
     const direct = l.active && !several && (a.agent === "claude" || a.agent === "codex" && !state.agents?.some((x) => x.id == "codex" && (x.wired || x.failover))) ? a.agentName : "";
-    if (p) pill(accountCapPill(p, l.user, cap, direct));
+    if (p) pill(accountCapPill(p, l.user, cap, direct, false, a.agent === "claude"));
     // and each window's own, set on its meter (willz on Discord)
     const capFor = (w) => windowCapOf(p, l.user, w);
     // how many requests it has out at once, and waiting (#892)
@@ -14132,21 +14019,9 @@ function renderAccounts(a, p) {
     if (window.switchTicks) list.append(...switchTicks(a, p, several));
     else list.append(at), import("./switchticks.js").then(() => at.isConnected && at.replaceWith(...switchTicks(a, p, several)), () => {});
   }
-  // how a pool ends at its caps (plugins#349)
-  const capped = (l) => accountCapOf(p, l.user) || windowCapsOf(p, l.user);
-  if (p && (ls.some(capped) || p.capStop || p.capCareful)) {
-    const box = el("div", "pool-ends");
-    for (const [k, say, tip] of [["capStop", "Don't go to fallbacks when every account is at its cap", "Off: once every account in use is at its cap, requests go on to this provider's fallbacks (other providers or keys). On: they get 429 and nothing else is tried."],
-      ["capCareful", "Check usage again near a cap", "On: an account near its cap has its usage read again before a request. One whose usage can't be read is held."]]) {
-      const [l, c] = tick(t(say), !!p[k]);
-      l.title = t(tip);
-      c.onchange = () => accountAction("provider/" + k.toLowerCase(), { id: p.id, [k]: c.checked }, t("Saved"));
-      box.append(l);
-    }
-    const open = ls.filter((l) => !unusable(l) && !l.paused && (l.active || l.on) && !capped(l)).map((l) => l.user);
-    if (open.length) box.append(el("span", "note", t("No cap on {users}: used to 100% of each window", { users: open.join(", ") })));
-    list.append(box);
-  }
+  // how a pool ends at its caps (plugins#349, accountsbox.js)
+  const ends = p && window.accountPoolEnds?.(p, ls, isOn);
+  if (ends) list.append(ends);
   const pv = a.agent === "codex" ? providers || {} : {};
   if (pv.codexDaemon) list.append(renderCodexDaemon(pv.codexDaemon));
   if (pv.codexApp) list.append(renderCodexApp(pv.codexApp));
@@ -14233,40 +14108,6 @@ async function startImport(agent, accessOnly = false) {
   signing = { agent, state: "import", text: "", files: [], behind, accessOnly };
   renderProviders();
   document.querySelector(".signing.import textarea")?.focus();
-}
-
-async function runImport(agent) {
-  const files = signing.files.map((f) => f.text);
-  // each file's name, to say which one held no account (a result's file)
-  const names = signing.files.map((f) => f.name);
-  if (signing.text.trim()) { files.push(signing.text); names.push(t("The pasted text")); }
-  if (!files.length) return;
-  const behind = signing.behind, accessOnly = agent === "codex" && !!signing.accessOnly;
-  signing = { agent, state: "importing", names, behind, accessOnly };
-  renderProviders();
-  try {
-    const r = await api("signin/import", accessOnly ? { agent, files, accessOnly } : { agent, files });
-    if (signing?.agent !== agent) return;
-    providers = r.providers;
-    const added = r.results.filter((x) => x.status === "added" || x.status === "updated");
-    signing = { agent, state: "imported", results: r.results, names, behind };
-    delete loginUsage[agent];
-    const p = providers.providers.find((x) => x.account?.agent === agent);
-    if (p && added.length) {
-      editing = p.id; draft = null; adding = false; presetQuery = "";
-      justAdded = added[0].user;
-      setTimeout(() => { justAdded = ""; }, 2000);
-    }
-    renderProviders();
-    const failed = r.results.filter((x) => x.status === "failed").length;
-    status(t("{n} added, {m} not added", { n: added.length, m: failed }), added.length || !failed ? "ok" : "err");
-    state = await api("state");
-    renderAgents();
-  } catch (e) {
-    if (signing?.agent !== agent) return;
-    signing = { agent, state: "import", text: "", files: [], error: e.message, behind, accessOnly };
-    renderProviders();
-  }
 }
 
 // Each account's allowance loads on its own and fills the rows in.
@@ -14563,7 +14404,7 @@ function accountQuota(data, user, capFor = () => 0, settable = null, prov) {
     fill.style.width = quotaFill(w) + "%";
     track.append(fill);
     capMark(track, w, capFor(w));
-    m.append(el("span", "aq-n", t(w.name)), ...(quotaNoShare(w) ? [] : [track]), el("b", "", quotaText(w)));
+    m.append(el("span", "aq-n", winName(w)), ...(quotaNoShare(w) ? [] : [track]), el("b", "", quotaText(w)));
     if (w.resetsAt) {
       const at = new Date(w.resetsAt);
       m.title = resetTip(at);
@@ -14572,6 +14413,8 @@ function accountQuota(data, user, capFor = () => 0, settable = null, prov) {
     const out = runsOutText(w, (at) => at.toLocaleString(intlLang()));
     if (out) m.title = tipLines(m.title, out);
     if (w.tiers) m.title = tiersText(w);
+    // how much of the window's time has gone by (fysly on X)
+    elapsedMark(track, w, m);
     line.append(settable ? settable(m, w) : m);
   }
   return line;
@@ -14584,7 +14427,7 @@ function poolLine(line, ws, q, capFor = () => 0, settable = null) {
   for (const w of ws) {
     const k = w.members ? w.pool : "\0" + pools.length;
     const p = pools.find((x) => x.k === k);
-    if (p) p.ws.push(w); else pools.push({ k, name: w.members ? w.pool : t(w.name), ws: [w] });
+    if (p) p.ws.push(w); else pools.push({ k, name: w.members ? w.pool : winName(w), ws: [w] });
   }
   if (q.asOf) line.title = asOfText(q);
   for (const p of pools) {
@@ -14596,12 +14439,14 @@ function poolLine(line, ws, q, capFor = () => 0, settable = null) {
       fill.style.width = quotaFill(w) + "%";
       track.append(fill);
       capMark(track, w, capFor(w));
+      elapsedMark(track, w);
       const part = el("span", "aq-win");
       part.append(el("span", "aq-k", w.window ? shortWindow(w.window) : ""), ...(quotaNoShare(w) ? [] : [track]), el("b", "", quotaText(w)));
       m.append(settable ? settable(part, w) : part);
     }
     const w = p.ws[0];
-    m.title = p.ws.map((x) => t(x.name) + " " + quotaText(x) + (x.resetsAt ? " · " + resetTip(new Date(x.resetsAt)) : "")).join("\n")
+    m.title = p.ws.map((x) => winName(x) + " " + quotaText(x) + (x.resetsAt ? " · " + resetTip(new Date(x.resetsAt)) : "")
+      + (elapsedTip(x) && " · " + elapsedTip(x))).join("\n")
       + (w.members ? "\n\n" + poolTip(w) : w.tiers ? "\n\n" + tiersText(w) : "");
     line.append(m);
   }
@@ -14701,7 +14546,7 @@ function capHeldOf(q, capFor) {
     const h = w.capsSome ? some : all;
     h.n++;
     if (w.used >= h.used) { h.used = w.used; h.cap = cap; }
-    const nm = w.pool && !w.family ? w.pool + " · " + t(w.name) : w.name;
+    const nm = w.pool && !w.family ? w.pool + " · " + winName(w) : w.name;
     if (w.capsSome && !some.names.includes(nm)) some.names.push(nm);
     if (!r) h.unknown = true; else h.back = Math.max(h.back, r);
   }
@@ -14774,7 +14619,7 @@ function windowCapMeter(m, p, user, w) {
   const amount = new Set(amounts).size > 1 ? 0 : amounts[0];
   if (!ids.every(Boolean) || w.ownCap && !(owns[0] % 100) && !amount && !(w.limit > 0)) return m;
   const own = new Set(owns).size > 1 ? 0 : owns[0], cap = accountCapOf(p, user);
-  const name = t(w.name);
+  const name = winName(w);
   const unit = w.limit > 0 && w.unit ? t(w.unit) : "";
   const amountText = (v) => (countFormat.format(v) + " " + unit).trim();
   const b = spanBtn(el("span", m.className + " aq-set" + (own || amount ? " own" : "")));
@@ -14817,7 +14662,7 @@ function windowCapMeter(m, p, user, w) {
   };
   return b;
 }
-function accountCapPill(p, user, cap, direct, forKey) {
+function accountCapPill(p, user, cap, direct, forKey, claudeCode) {
   // with no cap of its own but some windows', it says so
   const byWindow = !cap && windowCapsOf(p, user) > 0;
   const pill = el("button", "acap" + (cap || byWindow ? " set" : ""), cap ? t("Cap {n}%", { n: cap }) : byWindow ? t("Caps by window") : t("No cap"));
@@ -14825,6 +14670,9 @@ function accountCapPill(p, user, cap, direct, forKey) {
   pill.title = (cap ? t("Stops at {n}% of each usage window: once magpie reads a window at {n}% or past it, it counts this account as used up and sends it nothing more until the window renews. A turn already under way can still take it past {n}%, so the cap doesn't promise the rest is left. Click to change", { n: cap })
     : t("Used to 100% of its usage windows. Click to cap it at a share of each, so magpie goes on to the other accounts past it"))
     + (forKey ? "" : "\n" + t("A window can have a cap of its own: click its meter below"))
+    // the room a cap keeps on a Claude account is Claude Code's auto mode
+    // check's (maoye_eth on X)
+    + (claudeCode && (cap || byWindow) ? "\n" + t("Claude Code's auto mode check isn't held by a cap: it may use the room past it") : "")
     + (direct ? "\n\n" + directNote(direct) : "");
   menuOf(pill);
   const set = (v) => accountAction("provider/accountcap", { id: p.id, account: user, cap: v },
@@ -14946,6 +14794,9 @@ function quotaFill(w) {
   const used = Math.round(to100(w.used));
   return quotaLeft ? 100 - used : used;
 }
+// winName is a window's name as shown: a quota group's as the user named
+// it, never taken for a word to translate ("Month" is not 本月)
+function winName(w) { return w.group ? w.name : t(w.name); }
 function quotaText(w) {
   if (w.unlimited) return t("Unlimited");
   if (w.balance != null) return t("{n} left", { n: (countFormat.format(w.balance) + " " + t(w.unit || "")).trim() });
@@ -14959,13 +14810,33 @@ function quotaText(w) {
   const count = quotaCount(w);
   return count ? count + " · " + pct : pct;
 }
+// quotaElapsed: how much of a window's time has gone by, 0–100, from its
+// start (its reset less its length, provider.WithWindowStarts) to its
+// reset (fysly on X, as tools.simonwillison.net/week-progress); null when
+// either isn't known, the window has no share, or now is outside it
+function quotaElapsed(w, now = Date.now()) {
+  const s = Date.parse(w.startsAt), e = Date.parse(w.resetsAt);
+  return w.unlimited || quotaNoShare(w) || w.historyMissing || !(e > s && now >= s && now < e) ? null : (100 * (now - s)) / (e - s);
+}
+// elapsedTip: "14% of the window gone by", for a meter's tooltip; "" when
+// that isn't known
+const elapsedTip = (w, g = quotaElapsed(w)) => g == null ? "" : t("{n} of the window gone by", { n: Math.round(g) + "%" });
+// elapsedMark: a faint tick across a window's meter (or ring) where its
+// time has got to, so its fill reads against an even pace, and the line
+// for it on tip's tooltip
+function elapsedMark(track, w, tip) {
+  const g = quotaElapsed(w);
+  if (g == null) return;
+  track.classList.add("elapsed");
+  track.appendChild(el("span", "q-elapsed")).style.setProperty("--e", quotaLeft ? 100 - g : g);
+  if (tip) tip.title = tipLines(tip.title, elapsedTip(w));
+}
 // quotaPace: a window's distance from an even pace, in points (fflake33);
 // null with no known start or reset; over: more used than even
 function quotaPace(w, now = Date.now()) {
-  if (w.unlimited || quotaNoShare(w) || w.historyMissing || !w.startsAt || !w.resetsAt) return null;
-  const s = Date.parse(w.startsAt), e = Date.parse(w.resetsAt);
-  if (!(e > s) || now < s || now >= e) return null;
-  const d = to100(w.used) - (100 * (now - s)) / (e - s);
+  const gone = quotaElapsed(w, now);
+  if (gone == null) return null;
+  const d = to100(w.used) - gone;
   const n = Math.round(quotaLeft ? -d : d);
   return { n: n === 0 ? 0 : n, over: Math.round(d) > 0, under: Math.round(d) < 0, by: Math.abs(Math.round(d)) };
 }
@@ -15060,7 +14931,7 @@ function poolWindows(ws) {
       out.push(...fam.filter(mine));
       fam = fam.filter((w) => !mine(w));
     }
-    for (const w of own) out.push({ ...w, name: pool + " · " + t(w.name), window: w.name, members });
+    for (const w of own) out.push({ ...w, name: pool + " · " + winName(w), window: w.name, members });
   }
   return out.concat(fam);
 }
@@ -15166,7 +15037,9 @@ async function accountAction(path, body, okMsg, confirmed = false, say = (m) => 
     renderProviders();
     state = await api("state");
     renderAgents();
-    saidMoved(okMsg);
+    // a pick of agy's account that what runs held back (provider.AgyPick),
+    // said by switchticks.js, whichever list it was made from
+    saidMoved(providers?.agyPick ? await import("./switchticks.js").then(() => agyPickSaid(providers.agyPick)) : okMsg);
     return true;
   } catch (e) {
     if (!editorError(say(e.message), "err")) status(say(e.message), "err");
@@ -15472,8 +15345,9 @@ function renderKeyAccounts(p) {
     for (const i of [name, key]) i.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter") go(); else if (e.key === "Escape") { addingKey = null; renderProviders(); } };
     const x = el("button", "text", t("Cancel"));
     x.onclick = () => { addingKey = null; renderProviders(); };
-    const fields = el("div", "kf");
-    fields.append(name, key);
+    const fields = el("div", "kf"), keyWrap = el("div", "kw");
+    keyWrap.append(key, keyEye(key));
+    fields.append(name, keyWrap);
     const proto = protoPicker(p, addingKey.protocol || "", (v) => { addingKey.protocol = v; });
     const bar = el("div", "kb");
     if (p.keysUrl) { const g = el("button", "link", t("Get a key ↗")); g.onclick = () => api("open", { url: p.keysUrl }); bar.append(g); }
@@ -17013,7 +16887,7 @@ function quotaLines(sub) {
     const name = w.pool ? w.pool + " · " + w.name : w.name;
     const l = h.lines.find((x) => x.name === name);
     if (!l?.points?.length || out.some((x) => x.name === l.name)) continue;
-    out.push({ name, label: w.pool ? w.pool + " · " + t(w.name) : t(w.name), window: w, points: quotaPoints(l) });
+    out.push({ name, label: w.pool ? w.pool + " · " + winName(w) : winName(w), window: w, points: quotaPoints(l) });
   }
   return out;
 }
@@ -17446,12 +17320,12 @@ function quotaSpark(q, w) {
   if (!(c.start < x1)) return null;
   const W = 200, H = 30;
   const g = sv("svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none", class: "pq-spark", role: "img" });
-  g.setAttribute("aria-label", t("{name}: this cycle", { name: t(w.name) }));
+  g.setAttribute("aria-label", t("{name}: this cycle", { name: winName(w) }));
   drawQuotaPlot(g, [line], c.start, x1, W, H, now, true);
   const gap = c.reset && sparkGap(line.points, c.start, c.reset, now, W, H);
   if (gap) g.prepend(gap);
   const s = el("span", "pq-spark-box");
-  s.title = t("{name}: what was left this cycle, against an even burn", { name: t(w.name) });
+  s.title = t("{name}: what was left this cycle, against an even burn", { name: winName(w) });
   const pace = quotaPace(w, now);
   if (pace) s.title += "\n" + t("Pace {n}", { n: paceNumber(pace.n) });
   s.append(g);
@@ -18173,7 +18047,7 @@ function panelQuotaCard(q, first = false) {
   // a pool's 5-hour and weekly rings, every pool's (a third pool once left
   // Claude's out: 01huadalang on Discord), else three
   const fam = familyWindows(q.windows.filter((w) => !w.unlimited && !quotaNoShare(w)));
-  const says = (f) => q.windows.filter(f).map((w) => t(w.name) + " " + quotaText(w)).join(" · ");
+  const says = (f) => q.windows.filter(f).map((w) => winName(w) + " " + quotaText(w)).join(" · ");
   const tx = says(quotaNoShare), wallets = says((w) => w.balance != null);
   if (!fam.length && (tx || q.windows.some((w) => w.unlimited))) {
     card.append(pqLine(tx || t("Unlimited"), q));
@@ -18205,11 +18079,14 @@ function panelQuotaCard(q, first = false) {
     const dial = el("span", "pq-dial");
     dial.style.setProperty("--p", quotaFill(w));
     dial.append(el("b", "", quotaFill(w) + "%"));
+    // how much of the window's time has gone by, a tick on the ring (fysly on X)
+    elapsedMark(dial, w);
     // a pool's ring: its first word over its span, too long for one line
     const two = ringParts(w), rn = el("span", "pq-rn" + (two ? " pq-rn2" : ""), two ? void 0 : ringName(w));
     two?.forEach((x) => rn.append(el("span", "", x)));
     r.append(dial, rn);
-    r.title = t(w.name) + " · " + quotaText(w) + (w.resetsAt ? "\n" + resetTip(at) + (at > Date.now() ? " · " + untilText(at) : "") : "")
+    r.title = winName(w) + " · " + quotaText(w) + (w.resetsAt ? "\n" + resetTip(at) + (at > Date.now() ? " · " + untilText(at) : "") : "")
+      + (elapsedTip(w) && "\n" + elapsedTip(w))
       + (w.tiers ? "\n\n" + tiersText(w) + "\n" : "")
       + (w.members ? "\n\n" + poolTip(w) + "\n" : "")
       + "\n" + t(quotaLeft ? "Show how much of each window is used" : "Show how much of each window is left");
@@ -18220,7 +18097,7 @@ function panelQuotaCard(q, first = false) {
   card.append(rings);
   // each account's own counted allowance (WorkBuddy's credits), as the
   // strip above adds them up, named when the card has several (#7946)
-  for (const w of ws) if (w.limit > 0) card.append(el("span", "pq-sub pq-own", (ws.length > 1 ? t(w.name) + " " : "") + quotaText(w)));
+  for (const w of ws) if (w.limit > 0) card.append(el("span", "pq-sub pq-own", (ws.length > 1 ? winName(w) + " " : "") + quotaText(w)));
   // a wallet beside the rings (Kimi Code's booster, "Extra usage"): what
   // is left on it, not only on the Usage page (apple_test_src on X)
   if (wallets) card.append(el("span", "pq-sub", wallets));
@@ -19117,7 +18994,7 @@ function quotaWindows(sub) {
     n.title = w.historyMissing ? text : text + "\n" + t(quotaLeft ? "Show how much of each window is used" : "Show how much of each window is left");
     n.disabled = !!w.historyMissing;
     n.onclick = () => setQuotaLeft(!quotaLeft);
-    labels.append(el("span", "quota-name", t(w.name)), n);
+    labels.append(el("span", "quota-name", winName(w)), n);
     const track = el("div", "quota-track");
     const fill = el("i");
     fill.style.width = w.historyMissing ? "0%" : `${quotaFill(w)}%`;
@@ -19171,6 +19048,8 @@ function quotaWindows(sub) {
     if (w.tiers) quota.title = t("{family}: the most used of its models", { family: w.name }) + "\n" + tiersText(w);
     // a pool's: when it starts again, and the models it counts
     if (w.members) quota.title = tipLines(quota.title, poolTip(w));
+    // how much of the window's time has gone by (fysly on X)
+    if (!sub.history) elapsedMark(track, w, quota);
     windows.append(quota);
   }
   quotaFit.observe(windows);
@@ -19324,7 +19203,15 @@ function ledAxis(max) {
 function ledCategories(l, split, metric, chart) {
   const v = chart && ledMean(metric) ? (x) => ledValue(metric, x) > 0 ? x.decode_n || x.timed || 1 : 0 : (x) => ledRankValue(metric, x);
   const list = (l.by?.[split] || []).slice().sort((a, b) => v(b) - v(a) || allTokens(b) - allTokens(a));
-  const top = list.slice(0, LED_SHOWN).map((x, i) => ({ ...x, color: `var(--c${i + 1})` }));
+  const top = list.slice(0, LED_SHOWN).map((x) => ({ ...x })), used = [];
+  // each keeps its own colour through a reload or a change of rank (#3361):
+  // the palette's slot its id hashes to, or the next free one, taken in id
+  // order so two that hash alike don't swap when they swap places
+  for (const x of top.slice().sort((a, b) => a.id < b.id ? -1 : 1)) {
+    let s = [...String(x.id)].reduce((h, c) => (h * 31 + c.codePointAt(0)) >>> 0, 0) % LED_SHOWN;
+    while (used[s]) s = (s + 1) % LED_SHOWN;
+    used[s] = x.color = `var(--c${s + 1})`;
+  }
   return { top, rest: list.slice(LED_SHOWN), list };
 }
 // a speed's (or a first token's) point's timed ones past the colours, faint
@@ -20510,6 +20397,7 @@ function renderSettings() {
   renderRedact(s, keep);
   renderDiscovery(s, keep);
   renderSessionReads(s);
+  renderGatewayKeep(s, keep);
   renderOTel(s, keep);
   renderPort(s);
   renderBareIds(s);
@@ -23803,15 +23691,8 @@ function renderBack() {
   b.hidden = !on;
   fitTop();
 }
-$("#navBack").onclick = async () => {
-  const b = backTo;
-  if (!b) return;
-  if (b.edit) await openProvider(b.edit);
-  else if (!await show(b.view)) return;
-  if (!b.tab) return;
-  setSetTab(b.tab);
-  if (b.q) { $("#setQ").value = b.q; searchSettings(b.q); }
-};
+// its click, the mouse's Back and Forward buttons and their keys
+mode == "window" && import("./backforward.js");
 // openSettingsAt: Settings at a row, in sight and lit; e is the click
 async function openSettingsAt(e, tab, row) {
   const go = scrollOnPurpose(e, 3000);

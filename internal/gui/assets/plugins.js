@@ -421,21 +421,9 @@
       }
       checked = { at: r.at, by };
       merge();
-      const asked = (r.plugins || []).filter((c) => c.status === "update" || c.status === "current" || c.status === "unknown");
-      const ups = asked.filter((c) => c.status === "update" && !c.off).length;
-      const unknown = asked.filter((c) => c.status === "unknown");
-      if (asked.length && unknown.length === asked.length) {
-        status(t("Couldn't check for updates: {error}", { error: whyText(unknown[0]) }), "err", 8000);
-      } else {
-        // with some not checked, "every plugin" isn't known to be up to
-        // date: only the ones checked are (#1942)
-        let msg = ups ? (ups === 1 ? t("1 plugin has an update") : t("{n} plugins have updates", { n: ups }))
-          : unknown.length ? t("No updates for the plugins checked") : t("Every plugin is up to date");
-        if (unknown.length) {
-          msg += " · " + t("{n} couldn't be checked: {error}", { n: unknown.length, error: whyText(unknown[0]) });
-          status(msg, "warn", 8000);
-        } else status(msg, "ok");
-      }
+      // what it found, said once (pluginupdates.js)
+      await import("./pluginupdates.js");
+      pmChecked(r.plugins || [], whyText);
     } catch (e) {
       status(t("Couldn't check for updates: {error}", { error: e.message }), "err", 8000);
     }
@@ -553,8 +541,9 @@
     b.disabled = busy.size > 0 || checking;
     if (npm) {
       b.title = t("Update to {v}", { v: "v" + e.latest });
-      // the community's would come by itself: Update brings it now
-      if (pkg.startsWith("@magpie-community/") && !/@(?!latest$)[^@/]+$/.test(e.spec.slice(pkg.length))) b.title += "\n" + t("magpie updates it by itself within the hour; Update does it now");
+      // one magpie updates by itself would come within the hour: Update
+      // brings it now
+      if (e.auto) b.title += "\n" + t("magpie updates it by itself within the hour; Update does it now");
     } else b.title = t("Fetches it from {repo} again", { repo: e.spec }) + "\n" + t("{have} installed, {repo} is at {head}", { have: e.commit, repo: e.spec, head: e.head });
     b.onclick = (ev) => {
       ev.stopPropagation();
@@ -1242,7 +1231,7 @@
     spec.autocomplete = "off";
     spec.setAttribute("aria-label", t("Plugin"));
     spec.onkeydown = (ev) => ev.stopPropagation();
-    const go = el("button", "text primary", t("Install"));
+    const go = el("button", "pm-act primary", t("Install"));
     go.type = "submit";
     go.disabled = busy.size > 0;
     if (busy.has("+")) { go.textContent = t("Installing…"); spec.disabled = true; }
@@ -1516,7 +1505,7 @@
     if (updateButton(up, e)) val.append(up);
     const here = !e.off && !e.error && !subs.some((x) => x.signedIn) && cands[0];
     if (here && !ask) {
-      const mv = el("button", "text primary", b === "move" ? t("Moving…") : t("Move {name} here", { name: here.name }));
+      const mv = el("button", "pm-act primary", b === "move" ? t("Moving…") : t("Move {name} here", { name: here.name }));
       mv.title = t("Runs {name} on this plugin in place of the built-in, with the same accounts; nothing changes if one doesn't work through it", { name: here.name });
       mv.disabled = busy.size > 0;
       mv.onclick = () => move(here);
@@ -1534,7 +1523,7 @@
       // CN; #556): a blue Sign in read as the plugin signed out, so the
       // button names the one it signs in to and stays quiet
       const outs = subs.filter((x) => !x.signedIn), some = subs.some((x) => x.signedIn);
-      const s = el("button", "text" + (here || some ? "" : " primary"), !some ? t("Sign in") : outs.length > 1 ? t("Sign in to another…") : t("Sign in to {name}", { name: subName(outs[0]) }));
+      const s = el("button", here || some ? "text" : "pm-act primary", !some ? t("Sign in") : outs.length > 1 ? t("Sign in to another…") : t("Sign in to {name}", { name: subName(outs[0]) }));
       if (outs.length > 1) s.setAttribute("aria-haspopup", "menu");
       s.onclick = (ev) => { ev.stopPropagation(); signInTo(s, outs, ev); };
       val.append(s);
@@ -1546,7 +1535,7 @@
     const remove = () => act(pkg, "remove", { spec: e.spec }, () => status(t("{name} removed", { name: l?.name || pkg }), "ok"));
     if (ask) {
       // asked in the row, not a dialog: the user sees which go back
-      const yes = el("button", "text primary", t(ask === "move" ? "Move" : ask === "remove" ? "Remove" : "Switch off"));
+      const yes = el("button", "pm-act primary", t(ask === "move" ? "Move" : ask === "remove" ? "Remove" : "Switch off"));
       yes.onclick = () => { asking = null; ask === "move" ? move(cands[0]) : ask === "remove" ? remove() : off(); };
       const no = el("button", "text", t(ask === "move" ? "Not now" : "Cancel"));
       no.onclick = () => { asking = null; draw(); };
@@ -1618,7 +1607,7 @@
       editing = null;
       act(name(e.spec), "options", { spec: e.spec, options: v }, () => status(t("{name}'s options saved", { name: shownName(e) }), "ok"));
     };
-    const ok = el("button", "text primary", t("Save"));
+    const ok = el("button", "pm-act primary", t("Save"));
     ok.onclick = save;
     const no = el("button", "text", t("Cancel"));
     no.onclick = () => { editing = null; draw(); };
@@ -1981,6 +1970,8 @@
     const upd = el("span", "v", "…");
     fact(t("Updated"), upd);
     if (l.providers?.length) fact(t("Signs in to"), l.providers.join(t(", ")));
+    // an installed one's own Automatic updates switch (pluginupdates.js)
+    import("./pluginupdates.js").then(() => pmAuto(fact, l.package, { entryOf, refresh, isPath }), () => {});
     main.append(facts);
     const links = el("div", "pm-links");
     const link = (label, href) => {

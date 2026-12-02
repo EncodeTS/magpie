@@ -241,6 +241,10 @@ func revealable(v *library.View) []string {
 	for _, s := range v.FoundSkills {
 		out = append(out, s.Link, s.Shared)
 	}
+	// an agent's own by a library skill's name, and where it links to
+	for _, s := range v.SameNameSkills {
+		out = append(out, s.Path, s.Link)
+	}
 	for _, h := range v.FoundHooks {
 		out = append(out, h.File)
 	}
@@ -1166,6 +1170,10 @@ func libraryRoutes(mux *http.ServeMux, w Windows) {
 		case "skills/router":
 			// magpie's one skill listing the rest (skill_router.go)
 			res, err = library.SetSkillRouter(in.On)
+		case "skills/router-name":
+			// that one skill's name in place of magpie-skills; "" for it
+			// again (qingnianxiaozhe on X)
+			res, err = library.SetSkillRouterName(in.Name)
 		case "skills/router-direct":
 			// a skill kept out of the router, each agent's own link
 			res, err = library.SkillRouterHow(in.Name, in.On)

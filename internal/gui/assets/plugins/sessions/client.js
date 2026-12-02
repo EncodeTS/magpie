@@ -479,6 +479,9 @@ magpie.plugin("sessions", (ctx) => {
   const recordingApplies = () => typeof data?.recording === "boolean"
     && (data.recording || data.recorded || (typeof gatewayMode !== "undefined" && gatewayMode) || !!data.sessions?.some((s) => s.gateway));
 
+  // how long and how much is kept, as the listing read it (Settings ›
+  // Privacy › Advanced sets it)
+  const keptAs = () => typeof data?.keepDays === "number" ? { gatewayKeepDays: data.keepDays, gatewayKeepMB: data.keepMB } : prefs;
   function recordingCard() {
     const on = data.recording;
     const card = el("div", "list row sm-record" + (on ? " on" : ""));
@@ -492,13 +495,15 @@ magpie.plugin("sessions", (ctx) => {
     const name = el("span", "sm-record-name", t("Record gateway conversations"));
     name.id = "smRecordName";
     sw.setAttribute("aria-labelledby", name.id);
+    // how long and how much: Settings › Privacy › Advanced (gatewayKeepWords)
+    const keep = gatewayKeepWords(keptAs());
     words.append(name, el("span", "sm-record-sub", t(on
-      ? "On: what agents send through the gateway, and the replies, are kept on this computer only, for up to 7 days (256 MiB), to read under each gateway session"
-      : "Off: gateway sessions show only what they used. Turned on, their text is kept on this computer only, for up to 7 days (256 MiB)")));
+      ? "On: what agents send through the gateway, and the replies, are kept on this computer only, {keep}, to read under each gateway session"
+      : "Off: gateway sessions show only what they used. Turned on, their text is kept on this computer only, {keep}", { keep })));
     sw.onclick = async (e) => {
       e.stopPropagation();
       if (sw.disabled) return;
-      if (!on && !await confirmAction(t("Record gateway conversations"), t("Prompts, replies and tool results may contain private code and files. Store them on this server for up to 7 days (256 MiB total)? Recognized secrets are masked, but this is not a privacy guarantee."), t("Enable"))) return;
+      if (!on && !await confirmAction(t("Record gateway conversations"), t("Prompts, replies and tool results may contain private code and files. Store them on this server {keep}? Recognized secrets are masked, but this is not a privacy guarantee.", { keep }), t("Enable"))) return;
       recordingBusy = true;
       sw.disabled = true;
       try {
@@ -723,20 +728,28 @@ magpie.plugin("sessions", (ctx) => {
     tr.onclick = () => { trashOn = !trashOn; selecting = false; picked.clear(); draw(); speedsOn(); };
     // which agents' history is read is Settings › Privacy's (the scattered
     // settings audit after netube99 on X); gateway mode reads none there.
-    // The terminal a session opens in is General's: with that row here,
-    // a menu names both
+    // How long recorded conversations are kept is Privacy's Advanced
+    // (wangdepan on X), named wherever the recording card shows. The
+    // terminal a session opens in is General's. With more than one, a menu
+    // names each
     const go = el("button", "text sm-toset");
     go.type = "button";
     go.append(el("span", "", t("Settings")), " ›");
-    go.hidden = !!data?.reads?.gateway;
-    const at = { privacy: "#sessionReadsList .row", general: "#sessionTerminalRow" };
+    const gw = !!data?.reads?.gateway;
+    const to = [...(gw ? [] : ["privacy"]), ...(recordingApplies() ? ["keep"] : []), ...(!gw && sessionTerminalShows(prefs) ? ["general"] : [])];
+    go.hidden = !to.length;
+    const at = { privacy: ["privacy", "#sessionReadsList .row", "Agents' session history"], keep: ["privacy", "#gatewayKeepDaysRow", "Keep recorded gateway conversations"],
+      general: ["general", "#sessionTerminalRow", "Session terminal"] };
     const where = (tab) => t("Settings") + " › " + $("#setTab-" + tab).textContent;
+    const reach = (ev, v) => {
+      if (v === "keep") $("#privacyMore").open = true;
+      openSettingsAt(ev, at[v][0], at[v][1]);
+    };
     go.onclick = (e) => {
-      if (!sessionTerminalShows(prefs)) return openSettingsAt(e, "privacy", at.privacy);
+      if (to.length === 1) return reach(e, to[0]);
       e.stopPropagation();
       if (go.classList.contains("open")) return closeProtoMenu();
-      openProtoMenu(go, [{ v: "privacy", name: "Agents' session history", note: where("privacy") }, { v: "general", name: "Session terminal", note: where("general") }],
-        null, (v, ev) => openSettingsAt(ev, v, at[v]), "Settings", "sess-menu", "right");
+      openProtoMenu(go, to.map((v) => ({ v, name: at[v][2], note: where(at[v][0]) })), null, (v, ev) => reach(ev, v), "Settings", "sess-menu", "right");
     };
     h.append(q, sel, tr, go);
     return h;
@@ -950,7 +963,9 @@ magpie.plugin("sessions", (ctx) => {
       for (const s of list) all.checked ? picked.add(s.id) : picked.delete(s.id);
       redrawList();
     };
-    const n = el("span", "note sm-count", picked.size ? t("{n} selected", { n: picked.size }) : t(list.length === 1 ? "{n} session" : "{n} sessions", { n: list.length }));
+    // conversations, as the folders and the agent count them (convs)
+    const ones = convs(list).length, chosen = picked.size && convs((data.sessions || []).filter((s) => picked.has(s.id))).length;
+    const n = el("span", "note sm-count", picked.size ? t("{n} selected", { n: chosen || picked.size }) : t(ones === 1 ? "{n} session" : "{n} sessions", { n: ones }));
     const del = el("button", "text danger sm-delete");
     del.type = "button";
     del.disabled = !picked.size;
@@ -999,6 +1014,28 @@ magpie.plugin("sessions", (ctx) => {
     if (cwds.size !== 1) return undefined;
     const [cwd] = cwds;
     return all.filter((s) => groupOf(s) === cwd).every((s) => set.has(s.id)) ? cwd : undefined;
+  }
+
+  // convs is the conversations among list: a subagent that is a session of
+  // its own (Codex's threads), drawn under the one over it, is part of that
+  // one when it is in list too, as a Claude Code subagent is part of its
+  // session and as the agent's count has it (shangyuan0818 on X: a
+  // conversation with 86 subagents counted 87). A chain that loops, or is
+  // deeper than is drawn, is on top as nest() leaves it.
+  function convs(list) {
+    const byId = new Map(list.map((s) => [s.id, s]));
+    return list.filter((s) => {
+      const seen = new Set([s.id]);
+      let p = s;
+      while (p.role === "subagent" && p.parent_session) {
+        const up = byId.get(p.parent_session);
+        if (!up || up === p) break;
+        if (seen.has(up.id) || seen.size > MAX_DEPTH) return true;
+        seen.add(up.id);
+        p = up;
+      }
+      return p === s;
+    });
   }
 
   function redrawList() {
@@ -1189,7 +1226,9 @@ magpie.plugin("sessions", (ctx) => {
     };
     const when = el("span", "sm-when");
     if (latest?.last) when.append(el("span", "sm-ago", ago(latest.last)));
-    when.append(el("span", "note", t(members.length === 1 ? "{n} session" : "{n} sessions", { n: members.length })));
+    // conversations: a subagent's thread is part of the one it is under
+    const ones = convs(members).length;
+    when.append(el("span", "note", t(ones === 1 ? "{n} session" : "{n} sessions", { n: ones })));
     r.append(fold, when);
     const acts = [];
     const allInFolder = (data.sessions || []).filter((s) => groupOf(s) === cwd);
@@ -1570,8 +1609,8 @@ magpie.plugin("sessions", (ctx) => {
 
   // carryPick is the other agents that can carry a session on (#845):
   // from its file as it is (oh-my-pi forks a Pi session), or from a new
-  // session of theirs converted from it (Claude Code and Codex), in the
-  // app's menu: copy the command, or open it in the session terminal.
+  // session of theirs converted from it (Claude Code, Codex, OpenCode, Grok
+  // Build, Pi and omp, each into the others), in the app's menu: copy the command, or open it in the session terminal.
   function carryPick(s) {
     const b = el("button", "sess-pick sess-carry");
     b.type = "button";
@@ -1604,7 +1643,7 @@ magpie.plugin("sessions", (ctx) => {
   }
 
   // carryOver converts a session for another agent (Claude Code's for
-  // Codex, Codex's for Claude Code) when the user picks it, then copies the
+  // Codex, OpenCode's for Grok Build...) when the user picks it, then copies the
   // line that opens the new one, or opens it in the session terminal
   function carryOver(s, to, open, btn) {
     const agent = agentOf(to).name;
@@ -1954,22 +1993,25 @@ magpie.plugin("sessions", (ctx) => {
     const a = current();
     const ed = el("div", "editor sm-ask");
     const h = el("div", "ehead");
-    const whole = folder !== undefined && list.length > 1;
+    // said in conversations, as the folders count them: a subagent's
+    // thread goes with the one it is under (convs)
+    const ones = convs(list), n = ones.length;
+    const whole = folder !== undefined && n > 1;
     // picked folders each whole: how many folders, as well as sessions
     const cwds = new Set(list.map((s) => groupOf(s)));
     const folders = !whole && cwds.size > 1 && (data?.sessions || []).every((s) => !cwds.has(groupOf(s)) || ids.includes(s.id)) ? cwds.size : 0;
-    h.append(icon(a.icon), el("b", "", list.length === 1 ? t("Delete this session?")
-      : whole ? t("Delete all {n} sessions in {folder}?", { n: list.length, folder: groupName(folder) })
-      : folders ? t("Delete all {n} sessions in {k} folders?", { n: list.length, k: folders })
-      : t("Delete {n} sessions?", { n: list.length })));
+    h.append(icon(a.icon), el("b", "", n === 1 ? t("Delete this session?")
+      : whole ? t("Delete all {n} sessions in {folder}?", { n, folder: groupName(folder) })
+      : folders ? t("Delete all {n} sessions in {k} folders?", { n, k: folders })
+      : t("Delete {n} sessions?", { n })));
     ed.append(h);
     if (folder && folder !== GW && folder !== DRAFTS) ed.append(el("p", "sub sm-ask-path", folder));
     // picked by size: the dialog says by which
     const under = smallUnder(ids);
     if (under) ed.append(el("p", "sm-ask-small", t("Each used fewer than {n} tokens", { n: small(under) })));
     const names = el("ul", "sm-ask-list");
-    for (const s of list.slice(0, 5)) names.append(el("li", "", s.title || s.id));
-    if (list.length > 5) names.append(el("li", "more", t("+{n} more", { n: list.length - 5 })));
+    for (const s of ones.slice(0, 5)) names.append(el("li", "", s.title || s.id));
+    if (n > 5) names.append(el("li", "more", t("+{n} more", { n: n - 5 })));
     ed.append(names);
     // a gateway session has no files of its agent's here: say what goes
     if (list.some((s) => !s.gateway && !s.forget)) ed.append(el("p", "lib-confirm", t("Their files are moved to magpie's trash ({dir}), not erased: Trash puts them back. A session written to in the last minute is left alone, as {agent} may still be running it.", { dir: data.trashDir, agent: a.name })));
@@ -1999,7 +2041,8 @@ magpie.plugin("sessions", (ctx) => {
         status(active.length ? t(active.length === 1 ? "{title} is still being written to; close it in {agent} and try again in a minute" : "{n} sessions are still being written to; close them in {agent} and try again in a minute", { title: s?.title || first.id, n: active.length, agent: a.name })
           : (s?.title || first.id) + ": " + first.error, "err");
       } else {
-        status(t(out.deleted.length === 1 ? "Moved to magpie's trash" : "{n} sessions moved to magpie's trash", { n: out.deleted.length }), "ok");
+        const gone = convs(out.deleted.map((id) => byID.get(id) || { id })).length;
+        status(t(gone === 1 ? "Moved to magpie's trash" : "{n} sessions moved to magpie's trash", { n: gone }), "ok");
       }
       await load();
     };
@@ -2120,7 +2163,10 @@ magpie.plugin("sessions", (ctx) => {
     }
     out.push(el("p", "usage-note", t("Deleted sessions are kept in {dir} until you erase them here; magpie never erases them by itself.", { dir: data.trashDir })));
     // the recording's promise holds in the trash too
-    if (items.some((x) => x.gateway)) out.push(el("p", "usage-note sm-gw-trash-note", t("Conversations magpie recorded through the gateway still expire after 7 days here, and Delete saved conversations… erases them too.")));
+    const days = gatewayKeepDaysOf(keptAs());
+    if (items.some((x) => x.gateway)) out.push(el("p", "usage-note sm-gw-trash-note", days
+      ? t("Conversations magpie recorded through the gateway still expire after {days} here, and Delete saved conversations… erases them too.", { days: days === 1 ? t("1 day") : t("{n} days", { n: days }) })
+      : t("Conversations magpie recorded through the gateway are kept here too until you erase them, and Delete saved conversations… erases them too.")));
     return out;
   }
 

@@ -298,14 +298,11 @@ button.row.lib-hubfolded:hover { background: var(--pill); }
 :root[data-theme="dark"] .lib-switch.on i { background: var(--bg); }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .lib-switch.on i { background: var(--bg); } }
 
-/* the sets of shared instructions: a radio picks the one the agents read */
+/* the sets of shared instructions, each switched on or off */
 .lib-sets .lib-cardhead { padding-bottom: 8px; }
-.lib-radio { flex: none; width: 17px; height: 17px; border-radius: 50%; border: 1.5px solid var(--faint); display: grid; place-items: center; transition: border-color .14s; }
-.lib-radio:hover { border-color: var(--fg-2); }
-.lib-radio.on { border-color: var(--mark); }
-.lib-radio.on::after { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--mark); }
 .lib-set.on .name { font-weight: 600; }
-.lib-sets .lib-detail { padding-left: 40px; }
+.lib-sets .lib-detail { padding-left: 11px; }
+.lib-setagents { padding: 0; min-height: 0; }
 .lib-sets > .lib-cardhead + .row, .lib-sets .lib-detail + .row, .lib-sets .lib-detail + .lib-setadd, .lib-sets .row + .lib-setadd { border-top: 1px solid var(--line-2); }
 .lib-setadd { padding: 8px 10px 10px; }
 input.lib-setname { height: 28px; padding: 0 9px; border-radius: 7px; border: 1px solid var(--line); background: var(--card); font-size: 12.5px; outline: none; max-width: 280px; transition: border-color .12s, box-shadow .12s; }
@@ -814,6 +811,14 @@ input.lib-setname:focus { border-color: var(--accent); box-shadow: 0 0 0 3px col
 /* a project's skills out of view are neither laid out nor painted until they near it */
 .lib-projskill { content-visibility: auto; contain-intrinsic-size: auto 76px; }
 .lib-grouphead .lib-rowacts { min-width: 26px; }
+/* narrow, a heading's trash beside its link (rigentei on X) keeps the
+   chevron in the card: a closer row, no gap for empty tags, and a name
+   that gives up some of the room #936 keeps for it */
+@media (max-width: 560px) {
+  .lib-row.lib-grouphead { gap: 8px; }
+  .lib-grouphead > .lib-tags:empty { display: none; }
+  .lib-row.lib-grouphead.with-agents > .who { min-width: min(140px, 24%); }
+}
 /* A group's skills are drawn near the view first (library.js, windowed),
    room kept for the rest, which are drawn in while nothing else is going
    on and then stay. Every row is held to the height the list counts on —

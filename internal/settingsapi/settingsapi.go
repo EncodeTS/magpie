@@ -40,7 +40,7 @@ var Keys = []string{
 	"proxy", "pluginProxy", "updateProxy", "updateSource",
 	// privacy
 	"redact", "redactPersonal", "redactKinds", "redactWords", "redactWordsAnyCase", "redactWordsWhole", "redactShape",
-	"hideRequestText", "noStats", "noUsageStats", "otel",
+	"hideRequestText", "noStats", "noUsageStats", "otel", "gatewayKeepDays", "gatewayKeepMB",
 	// warm-ups and check-ins
 	"codexWarmup", "claudeWarmup", "codexWarmAt", "claudeWarmAt", "codexWarmAts", "claudeWarmAts",
 	"workbuddyCheckin", "traeCheckin", "minimaxCheckin", "qoderCheckin", "checkinAt",
@@ -235,6 +235,14 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	if _, sent := fields["classifyTimeout"]; !sent {
 		in.ClassifyTimeout = cur.ClassifyTimeout
 	}
+	// nor how long and how much recorded gateway conversations are kept,
+	// which a page or a CLI from before them never sends
+	if _, sent := fields["gatewayKeepDays"]; !sent {
+		in.GatewayKeepDays = cur.GatewayKeepDays
+	}
+	if _, sent := fields["gatewayKeepMB"]; !sent {
+		in.GatewayKeepMB = cur.GatewayKeepMB
+	}
 	// nor what every routing group does that says nothing of its own,
 	// which the Routing groups page sets (jiezhengj on Discord)
 	if _, sent := fields["groupSink"]; !sent {
@@ -328,7 +336,7 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	in.PluginOptions = cur.PluginOptions     // set on its own (plugin-option)
 	in.CheckinOff = cur.CheckinOff           // set on its own (checkin-account)
 	settings.CarryPerModel(&in, &cur)
-	in.Wallpaper = cur.Wallpaper // set on its own (appearance/wallpaper)
+	in.Wallpaper, in.WallpaperShow = cur.Wallpaper, cur.WallpaperShow // set on their own (appearance/wallpaper)
 	in.LAN, in.LANKey = cur.LAN, cur.LANKey
 	in.LANKeyID = cur.LANKeyID
 	// Bark has its own route (bark); the page never sees its key

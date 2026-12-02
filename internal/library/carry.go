@@ -64,6 +64,11 @@ type Bundle struct {
 	// (plugin_carry.go). nil in a bundle from a magpie before they were
 	// carried: Put keeps this computer's then.
 	Plugins *[]*CarriedPlugin `json:"plugins,omitempty"`
+	// SkillGroups are the groups the user made of the skills (#791), in
+	// the order the page shows them. nil in a bundle from a magpie before
+	// they were carried (#8410): Put keeps this computer's then. Collect
+	// always sets it, empty too, so taking the last one out is carried.
+	SkillGroups *[]SkillGroup `json:"skillGroups,omitempty"`
 	// NoAgents says the Library was told by a magpie whose page shows no
 	// agent (a container, a NAS, gateway mode; Shared): its skills and
 	// prompts are ticked for none there, and a magpie that takes them
@@ -128,11 +133,13 @@ func Collect() (*Bundle, error) {
 	}
 	b := &Bundle{Instructions: l.Instructions, Texts: map[string]string{}, Extra: extras(), MCP: []*Server{}, Skills: []*CarriedSkill{}, Icons: l.Icons}
 	b.Instructions.Agents = orNone(b.Instructions.Agents)
+	b.Instructions.Active = l.firstOn()
 	// a set's own file is this computer's: its text goes, where it is
 	// doesn't
 	b.Instructions.Sets = slices.Clone(b.Instructions.Sets)
 	for i := range b.Instructions.Sets {
 		b.Instructions.Sets[i].File = ""
+		b.Instructions.Sets[i].Agents = slices.Clone(b.Instructions.Sets[i].Agents)
 	}
 	for _, s := range l.sets() {
 		if text := setText(l.textPath(s.ID)); text != "" {
@@ -253,6 +260,10 @@ func Collect() (*Bundle, error) {
 		envs = append(envs, &c)
 	}
 	b.Env = &envs
+	// in the library's own order, the page's: the same library carries
+	// the same list
+	groups := l.skillGroups()
+	b.SkillGroups = &groups
 	b.Bili = carriedBili()
 	b.ClaudePlugins = carriedClaudePlugins()
 	return b, nil
@@ -354,7 +365,7 @@ func readSkillsMax(dirs []string, perFile, all int64) []*CarriedSkill {
 // that isn't one, a file's path that climbs out of its skill.
 func (b *Bundle) check() error {
 	for _, s := range b.Instructions.Sets {
-		if err := checkName("set", s.ID); err != nil {
+		if err := checkSet(s.ID); err != nil {
 			return err
 		}
 	}
@@ -631,6 +642,7 @@ func filled(m, have map[string]string, secret func(string) bool) map[string]stri
 // replace the ones here too, unless b is from a magpie that didn't carry
 // them.
 func Put(b *Bundle) (*Result, error) {
+	b = b.withSetIDs()
 	if err := b.check(); err != nil {
 		return nil, err
 	}
@@ -814,7 +826,13 @@ func Put(b *Bundle) (*Result, error) {
 			}
 		}
 		l.Instructions = Instructions{Agents: slices.Sorted(slices.Values(orNone(b.Instructions.Agents))),
-			Sets: slices.Clone(b.Instructions.Sets), Active: b.Instructions.Active}
+			Sets: slices.Clone(b.Instructions.Sets), Active: b.Instructions.Active, Each: b.Instructions.Each}
+		for i := range l.Instructions.Sets {
+			l.Instructions.Sets[i].Agents = slices.Clone(l.Instructions.Sets[i].Agents)
+		}
+		// a bundle from a magpie before each set had a switch: its Active
+		// set is the one on, for every agent, as it was there
+		l.Instructions.each()
 		for i := range l.Instructions.Sets {
 			s := &l.Instructions.Sets[i]
 			s.File = files[s.ID]
@@ -900,6 +918,11 @@ func Put(b *Bundle) (*Result, error) {
 		if b.Plugins != nil {
 			fetch, gone, plProblems = l.putPlugins(*b.Plugins, stage)
 		}
+		// after the skills and plugins are in: a group keeps only the
+		// skills there are here
+		if b.SkillGroups != nil {
+			l.putSkillGroups(*b.SkillGroups)
+		}
 		if b.Bili != nil {
 			wrote, err := putBili(*b.Bili, kept)
 			if err != nil {
@@ -925,6 +948,13 @@ func Put(b *Bundle) (*Result, error) {
 		res.Problems = append(res.Problems, skProblems...)
 		fetchPlugins(fetch, res)
 		fetchSkills(fetchS, res)
+		// a plugin fetched from its source brings its skills only now,
+		// and installing it kept the groups as they were without them
+		if b.SkillGroups != nil && len(fetch) > 0 {
+			if err := regroupFetched(*b.SkillGroups); err != nil {
+				res.Problems = append(res.Problems, Problem{What: "skill groups", Error: err.Error()})
+			}
+		}
 	}
 	return res, err
 }

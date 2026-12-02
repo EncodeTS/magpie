@@ -117,19 +117,29 @@ func slowUpstream(t *testing.T, release <-chan struct{}) *httptest.Server {
 	return up
 }
 
-// servedByPid is the pid of the magpie answering at addr, 0 when none.
+// servedByPid is the pid of the magpie answering at addr within 2s, 0
+// when none: for a poll. A check that something answers uses answeredBy.
 func servedByPid(addr string) int {
-	c := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	pid, _ := answeredBy(addr, 2*time.Second)
+	return pid
+}
+
+// answeredBy is the pid that answers GET / on addr, or why none did within
+// wait.
+func answeredBy(addr string, wait time.Duration) (int, error) {
+	c := &http.Client{Timeout: wait, Transport: &http.Transport{DisableKeepAlives: true}}
 	r, err := c.Get("http://" + addr + "/")
 	if err != nil {
-		return 0
+		return 0, err
 	}
 	defer r.Body.Close()
 	var info struct {
 		Pid int `json:"pid"`
 	}
-	json.NewDecoder(r.Body).Decode(&info)
-	return info.Pid
+	if err := json.NewDecoder(r.Body).Decode(&info); err != nil {
+		return 0, err
+	}
+	return info.Pid, nil
 }
 
 // xuanwo on X: a restart to update on a Mac or Linux hands the gateway to
@@ -233,9 +243,15 @@ func TestRestartHandsTheGatewayOver(t *testing.T) {
 		t.Fatal("quit with a reply streaming")
 	case <-time.After(3 * time.Second):
 	}
+	// an answer is waited for: a busy CI runner kept one past the 2s the
+	// polls above give, and that read as "reached pid 0" (#8419)
 	for range 5 {
-		if pid := servedByPid(addr); pid != child.Process.Pid {
-			t.Fatalf("a request after the handover reached pid %d", pid)
+		pid, err := answeredBy(addr, 30*time.Second)
+		if err != nil {
+			t.Fatalf("a request after the handover got no answer: %v", err)
+		}
+		if pid != child.Process.Pid {
+			t.Fatalf("a request after the handover reached pid %d, not the new magpie's %d", pid, child.Process.Pid)
 		}
 	}
 	stop()
@@ -303,8 +319,8 @@ func TestHandoverNotMadeRestartsAsBeforeOnceIdle(t *testing.T) {
 			if relaunched.Load() {
 				t.Fatal("restarted with a reply streaming")
 			}
-			if servedByPid(gw.Addr()) != os.Getpid() {
-				t.Fatal("the gateway isn't this one's while the restart waits")
+			if pid, err := answeredBy(gw.Addr(), 30*time.Second); pid != os.Getpid() {
+				t.Fatalf("the gateway isn't this one's while the restart waits: pid %d, %v", pid, err)
 			}
 			release <- struct{}{}
 			rest, err := io.ReadAll(stream)
@@ -367,29 +383,44 @@ func TestHandedOverQuitsByItsDeadline(t *testing.T) {
 // nothing to bring it back. When neither starts, this one stays up and
 // says why, as a restart without a handover does.
 func TestHandoverNeitherStartsStaysUpAndSaysSo(t *testing.T) {
-	gw := handoverSandbox(t, "http://127.0.0.1:1")
-	o := updates
-	updates = &updater{state: "ready"}
-	defer func() { updates = o }()
-	startBeside = func(string, bool, string) error { return errors.New("the shell that opens the new version didn't run") }
-	relaunchBinary = func(string, string, bool, string) error {
-		return errors.New("the shell that opens the new version didn't run")
-	}
-	if !beginHandover("", startExe, false, "", false) {
-		t.Fatal("the restart didn't try to hand over")
-	}
-	quit := make(chan struct{})
-	leave(func() { close(quit) })
-	eventually2(t, 10*time.Second, "the restart never gave up", func() bool { return pending.Load() == nil })
-	select {
-	case <-quit:
-		t.Fatal("quit with nothing started to come back")
-	case <-time.After(200 * time.Millisecond):
-	}
-	if servedByPid(gw.Addr()) != os.Getpid() {
-		t.Error("the gateway isn't this one's any more")
-	}
-	if j := updates.json(); !strings.Contains(j.Error, "couldn't be started") {
-		t.Errorf("nothing says why: %+v", j)
+	// the caller's leave as it comes: at once, or after the handover has
+	// given up, since a restart leaves on a goroutine of its own
+	for _, late := range []bool{false, true} {
+		t.Run(map[bool]string{false: "leave at once", true: "leave after it gave up"}[late], func(t *testing.T) {
+			gw := handoverSandbox(t, "http://127.0.0.1:1")
+			o := updates
+			updates = &updater{state: "ready"}
+			defer func() { updates = o }()
+			startBeside = func(string, bool, string) error { return errors.New("the shell that opens the new version didn't run") }
+			relaunchBinary = func(string, string, bool, string) error {
+				return errors.New("the shell that opens the new version didn't run")
+			}
+			if !beginHandover("", startExe, false, "", false) {
+				t.Fatal("the restart didn't try to hand over")
+			}
+			quit := make(chan struct{})
+			if late {
+				eventually2(t, 10*time.Second, "the restart never gave up", func() bool {
+					return strings.Contains(updates.json().Error, "couldn't be started")
+				})
+				// past the give-up: without stay's wait, nothing is pending
+				// by now (the pause only makes the old order likelier; the
+				// fix passes in either)
+				time.Sleep(100 * time.Millisecond)
+			}
+			leave(func() { close(quit) })
+			eventually2(t, 10*time.Second, "the restart never gave up", func() bool { return pending.Load() == nil })
+			select {
+			case <-quit:
+				t.Fatal("quit with nothing started to come back")
+			case <-time.After(200 * time.Millisecond):
+			}
+			if pid, err := answeredBy(gw.Addr(), 30*time.Second); pid != os.Getpid() {
+				t.Errorf("the gateway isn't this one's any more: pid %d, %v", pid, err)
+			}
+			if j := updates.json(); !strings.Contains(j.Error, "couldn't be started") {
+				t.Errorf("nothing says why: %+v", j)
+			}
+		})
 	}
 }

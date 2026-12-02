@@ -1273,6 +1273,11 @@ body.panel .row.pref.flash { border-radius: 10px; }
 .quota-reset .quota-holds-why { flex-basis: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: help; }
 .quota-track { height: 4px; border-radius: 2px; background: var(--pill); overflow: hidden; }
 .quota-track i { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
+/* how much of a window's time has gone by (fysly on X): a faint tick
+   across its meter, past it top and bottom so it shows on the fill too.
+   The meter keeps its size; the tick is laid over it */
+.quota-track.elapsed, .acc .aq-track.elapsed { position: relative; overflow: visible; }
+.q-elapsed { position: absolute; top: -2px; bottom: -2px; left: calc(var(--e) * 1%); width: 1px; margin-left: -.5px; background: var(--muted); pointer-events: none; }
 /* a provider's accounts together (CryptoSarom on X): a quiet inset under
    the card's head, each window's figure over a thin bar, side by side
    while they fit, the accounts as they were below it */
@@ -2449,6 +2454,11 @@ body.panel .profiles #save { height: 25px; } /* the field's: the line keeps its 
 .pq-sub.pq-line { display: flex; align-items: baseline; min-width: 0; }
 .pq-line > .pq-say { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pq-line > .quota-refresh { flex: none; }
+/* the line cuts off what runs past it, and the open refresh hangs 2px out
+   of its end (its -2px right margin), so once the words fill the line it
+   lost its right edge (@cool_zjy on X). Room for that hang, inside the
+   line; a balance's name line too */
+.pq-sub.pq-line, .pq-sub.pq-bn { padding-right: 2px; }
 .pq-sub.err.pq-line > .pq-say { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .pq-rings { grid-row: 1 / 3; grid-column: 2; display: flex; gap: 12px; }
 .pq-rings.many { gap: 7px; }
@@ -2460,6 +2470,10 @@ body.panel .profiles #save { height: 25px; } /* the field's: the line keeps its 
 .pq-card:has(> .pq-rings > .pq-ring:nth-child(6)) > .pq-rings { grid-row: auto; grid-column: 1 / -1; flex-wrap: wrap; gap: 8px 7px; margin-top: 2px; }
 .pq-ring { display: flex; flex-direction: column; align-items: center; gap: 3px; cursor: pointer; }
 .pq-dial { width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; background: conic-gradient(var(--fg-2) calc(var(--p) * 1%), color-mix(in srgb, var(--fg) 9%, transparent) 0); }
+/* the time gone by on a ring: the same tick, across the ring at its
+   share of a turn */
+.pq-dial { position: relative; }
+.pq-dial > .q-elapsed { top: -1px; bottom: auto; left: 50%; height: 5px; transform-origin: 50% 18px; transform: rotate(calc(var(--e) * 3.6deg)); }
 .pq-dial b { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; background: var(--card); font-size: 9.5px; font-weight: 600; color: var(--fg-2); font-variant-numeric: tabular-nums; }
 .pq-ring.full .pq-dial { background: conic-gradient(var(--amber) calc(var(--p) * 1%), color-mix(in srgb, var(--amber) 18%, transparent) 0); }
 .pq-ring.full b { color: var(--fg); }
@@ -3024,6 +3038,10 @@ body.window .ag-sk-icon { width: 22px; height: 22px; border-radius: 6px; }
 .connect .val { display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 4px 0 9px; border-radius: 7px; background: var(--pill); box-shadow: inset 0 0 0 1px var(--line-2); max-width: 100%; }
 .connect .val code { font-size: 12px; color: var(--fg); user-select: text; -webkit-user-select: text; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .connect .val > .val { min-width: 0; height: auto; padding: 0; background: none; box-shadow: none; }
+/* the snippets' model, picked in the model picker: its logo, the id, the chevron */
+.connect .val > .model-btn { max-width: none; border: 0; gap: 6px; }
+/* its id gives the row's baseline, as the other values' do, not the logo's foot */
+.connect .val > .model-btn > code { align-self: baseline; }
 .connect .segs { margin-top: -1px; }
 .connect .stack { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 @media (max-width: 520px) {
@@ -3244,6 +3262,23 @@ body.window .ag-sk-icon { width: 22px; height: 22px; border-radius: 6px; }
 /* every row of the box ruled off from the one above it, a setting's too
    (the owner, 10-29: Add another sat unruled under Only switch) */
 .accts > :is(.auto-switch, .switch-only, .restart-app, .pool-ends) + .acc { border-top: 1px solid var(--line-2); }
+/* Select at the box's head, and its mode (accountsbox.js) */
+.accts .login-pick-start { align-self: flex-end; height: 24px; margin: 3px 5px; padding: 0 8px; font-size: 12px; }
+.accts .login-pick-start + .acc { border-top: 1px solid var(--line-2); }
+.login-pick-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-height: 34px; padding: 4px 6px 4px 11px; border-bottom: 1px solid var(--line-2); font-size: 12.5px; }
+.login-pick-find { padding-right: 8px; }
+.login-pick-find input[type="search"] { flex: 1 1 150px; min-width: 0; height: 27px; padding: 0 9px; font-size: 12.5px; }
+.login-pick-find .sess-pick:only-child { margin-left: auto; }
+.login-pick-all { display: flex; align-items: center; gap: 6px; }
+.login-pick-all input, .login-pick-row input { flex: none; margin: 0; accent-color: var(--fg); }
+.login-pick-count { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.editor .login-pick-row { text-align: start; cursor: default; }
+.login-pick-who { display: grid; flex: 1; min-width: 0; gap: 2px; }
+.login-pick-who > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.login-pick-row > .note { max-width: 42%; text-align: end; }
+.login-pick-none { padding: 9px 11px; }
+.login-pick-errors { margin: 0; padding: 8px 11px 8px 26px; border-bottom: 1px solid var(--line-2); overflow-wrap: anywhere; color: var(--fg-2); font-size: 12.5px; }
+.login-pick-errors:empty { display: none; }
 .editor .accts .agy-on { display: flex; align-items: flex-start; gap: 7px; padding: 8px 11px; font-size: 12px; line-height: 18px; border-top: 1px solid var(--line-2); overflow-wrap: anywhere; }
 .editor .accts .agy-on::before { content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--amber); margin-top: 6px; }
 .editor .accts .switch-only, .editor .accts .restart-app, .editor .accts .pool-ends { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-height: 34px; padding: 6px 11px; font-size: 12px; border-top: 1px solid var(--line-2); }
@@ -3345,6 +3380,10 @@ body.window .ag-sk-icon { width: 22px; height: 22px; border-radius: 6px; }
 :where(html[data-fonts]) .acc .plan.mono { font-style: var(--code-style, inherit); font-weight: var(--code-weight, inherit); font-stretch: var(--code-stretch, 100%); }
 .acc.adding { display: grid; gap: 8px; padding: 10px 10px 8px 11px; background: var(--card-2); }
 .acc.adding .kf { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 6px; }
+/* Show/Hide sits in the key's field, so the field keeps its width */
+.acc.adding .kw { position: relative; min-width: 0; }
+.acc.adding .kw input { padding-inline-end: 96px; }
+.acc.adding .kw button { position: absolute; inset-inline-end: 3px; top: 50%; transform: translateY(-50%); }
 .acc.adding .kb { display: flex; align-items: center; gap: 4px; }
 .acc.adding .kb .grow { flex: 1; }
 .acc + .acc.adding { border-top: 1px solid var(--line-2); }
@@ -3362,6 +3401,7 @@ body.window .ag-sk-icon { width: 22px; height: 22px; border-radius: 6px; }
 .accts .acc.resting { flex-wrap: wrap; row-gap: 3px; }
 .acc .key-rest-line { flex: 1 0 100%; display: flex; align-items: center; gap: 8px; min-width: 0; padding-left: 25px; }
 .acc .key-rest-line .key-rest { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.acc .key-rest-line .key-spend-next { color: var(--muted); background: var(--pill-hover); }
 .acc .key-rest-line .key-unrest { flex: none; white-space: nowrap; }
 .acc .key-rest-line .key-rest-said { flex: 1 1 0; min-width: 0; font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .acc .proto { flex: none; display: inline-flex; align-items: center; gap: 3px; height: 20px; padding: 0 5px 0 7px; font: inherit; font-size: 11px; color: var(--muted); border: 0; border-radius: 5px; background: var(--pill); white-space: nowrap; cursor: default; transition: opacity .15s, background .12s, color .12s; }
@@ -3408,13 +3448,18 @@ body.window .ag-sk-icon { width: 22px; height: 22px; border-radius: 6px; }
 .acc :is(.aspend, .abal).at-cap { color: var(--accent); background: var(--accent-soft); font-weight: 500; }
 .acc :is(.aspend, .abal):hover, .acc :is(.aspend, .abal).open { color: var(--fg); background: var(--pill-hover); }
 .acc :is(.aspend-in, .abal-in) { width: 72px; }
-.acc .abal-cur { flex: none; display: inline-flex; align-items: center; gap: 1px; height: 24px; margin-left: -5px; padding: 0 3px 0 7px; font: inherit; font-size: 11px; color: var(--muted); border: 0; border-radius: 5px; background: none; box-shadow: inset 0 0 0 1px var(--line); cursor: default; }
-.acc .abal-cur:hover, .acc .abal-cur.open { color: var(--fg); background: var(--pill-hover); }
+.acc :is(.abal-cur, .aspend-cur) { flex: none; display: inline-flex; align-items: center; gap: 1px; height: 24px; margin-left: -5px; padding: 0 3px 0 7px; font: inherit; font-size: 11px; color: var(--muted); border: 0; border-radius: 5px; background: none; box-shadow: inset 0 0 0 1px var(--line); cursor: default; }
+.acc :is(.abal-cur, .aspend-cur):hover, .acc :is(.abal-cur, .aspend-cur).open { color: var(--fg); background: var(--pill-hover); }
 .acc .abal .abal-exp { margin-left: .3em; }
 .acc .abal .abal-exp.soon { color: var(--amber); }
 .sess-menu .pm-note.soon { color: var(--amber); }
 /* a grant's amount and last day, added together */
 .pop.abal-form { width: 248px; padding: 0 12px 12px; }
+.pop.spend-reset-form { width: 300px; }
+.spend-reset-form .spend-reset-note { margin: 2px 0 8px 82px; color: var(--muted); font-size: 11px; line-height: 1.35; }
+.spend-reset-form .spend-reset-zone { min-width: 150px; }
+.spend-reset-form .aspend-cur { flex: none; display: inline-flex; align-items: center; gap: 1px; margin-left: 4px; padding: 0 3px 0 5px; color: var(--muted); border: 0; border-radius: 5px; background: none; box-shadow: inset 0 0 0 1px var(--line); cursor: default; }
+.spend-reset-form .aspend-cur:hover, .spend-reset-form .aspend-cur.open { color: var(--fg); background: var(--pill-hover); }
 .abal-form .abal-f-h { padding: 10px 0 8px; font-size: 12px; font-weight: 600; }
 .abal-form .abal-f { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
 .abal-form .abal-f-l { flex: none; width: 72px; font-size: 12px; color: var(--muted); }
@@ -3589,8 +3634,21 @@ body.window .ag-sk-icon { width: 22px; height: 22px; border-radius: 6px; }
 .accent-pick .swatch.own:not(.on) { background: none; box-shadow: inset 0 0 0 1.5px var(--line); }
 /* the plus is drawn, not typed: a "+" glyph sits where its font puts it, off the circle's centre */
 .accent-pick .swatch.own:not(.on)::after { content: ""; position: absolute; inset: 0; border-radius: 50%; background: linear-gradient(var(--muted), var(--muted)) center / 8px 1.5px no-repeat, linear-gradient(var(--muted), var(--muted)) center / 1.5px 8px no-repeat; }
-.accent-pick .swatch.own input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; border: 0; padding: 0; cursor: default; }
+/* the own colour's picker (colorPop): hues in four tones over a row of
+   greys, and a hex field, in an app menu rather than the system's panel */
+.pop.color-pop { width: auto; max-height: none; padding: 10px; gap: 10px; border: 1px solid var(--line); }
+.color-pop .cp-grid { display: grid; grid-template-columns: repeat(var(--cols), 16px); gap: 5px; }
+.color-pop .swatch { position: relative; width: 16px; height: 16px; padding: 0; border: 0; border-radius: 50%; background: var(--sw); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--fg) 14%, transparent); cursor: default; outline: none; transition: transform .12s var(--ease-out); }
+.color-pop .swatch:active { transform: scale(.9); }
+.color-pop .swatch.on, .color-pop .swatch:focus-visible { box-shadow: 0 0 0 2px var(--pop-bg), 0 0 0 3.5px var(--fg); }
+@media (hover: hover) and (pointer: fine) { .color-pop .cp-grid .swatch:hover { transform: scale(1.15); } }
+.color-pop .cp-hex { display: flex; align-items: center; gap: 8px; padding: 0 8px; height: 30px; border-radius: 7px; background: var(--card-2); box-shadow: inset 0 0 0 1px var(--line); }
+.color-pop .cp-hex.bad { box-shadow: inset 0 0 0 1px var(--red); }
+.color-pop .cp-hex input { height: 28px; font: 12px var(--code-font, var(--code)); text-transform: lowercase; }
 .wall-pick { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+/* how much of the picture shows (wallShow), at rest under Increase contrast */
+.wall-pick .wall-show { width: 92px; flex: none; }
+.wall-pick .wall-show[aria-disabled] { opacity: .45; cursor: default; }
 .wall-pick .wall-thumb { width: 40px; height: 26px; border-radius: 5px; object-fit: cover; box-shadow: inset 0 0 0 1px var(--line), 0 0 0 .5px var(--line); }
 .pop.proto-menu { width: 262px; max-height: min(360px, 70vh); overflow-y: auto; overscroll-behavior: contain; padding: 4px; border: 1px solid var(--line); display: grid; gap: 1px; }
 .proto-menu .pm-head { padding: 6px 8px 5px; font-size: 11px; color: var(--muted); }
@@ -4022,12 +4080,12 @@ body:not(.side-nav) #addSheet > .row-head.stuck::before { opacity: 1; box-shadow
 .editor .agent-acct .who { font-size: 12px; font-weight: 500; color: var(--fg-2); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .editor .agent-acct > .rt-cond { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* a key's own price rate (@tnt12231 on X): its name, then the rate */
-.editor .key-rates { display: grid; gap: 8px; margin-top: 4px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
+.editor .key-rates, .editor .ep-rates { display: grid; gap: 8px; margin-top: 4px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
 .editor .key-rates > .hint { margin-top: 0; }
 .editor .key-rates > .acct-proxy-more { justify-self: start; }
-.editor .key-rate { display: grid; grid-template-columns: minmax(0, 1fr) 96px; align-items: center; gap: 8px; min-width: 0; }
-.editor .key-rate .who { font-size: 12px; font-weight: 500; color: var(--fg-2); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.editor .key-rate input { min-width: 0; width: 100%; }
+.editor .key-rate, .editor .ep-rate { display: grid; grid-template-columns: minmax(0, 1fr) 96px; align-items: center; gap: 8px; min-width: 0; }
+.editor .key-rate .who, .editor .ep-rate .who { font-size: 12px; font-weight: 500; color: var(--fg-2); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.editor .key-rate input, .editor .ep-rate input { min-width: 0; width: 100%; }
 /* a key's factor on its read rate (@YIXIE233 on X): a third column,
    named once over it, while the provider has a top-up rate */
 .editor .key-rate .key-rate-factor, .editor .key-rate-head { display: none; }
@@ -4082,6 +4140,9 @@ body:not(.side-nav) #addSheet > .row-head.stuck::before { opacity: 1; box-shadow
   transition: border-color .12s, box-shadow .12s;
 }
 .editor input:focus, .editor .headers textarea.json:focus, .editor .extra-body textarea.json:focus, .acc input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); outline: none; }
+/* a spend cap typed in place keeps its narrow field, so the currency button
+   beside it stays on the row (the generic input rule above stretches it) */
+.acc input.aspend-in { width: 72px; }
 .editor input::placeholder, .acc input::placeholder { color: var(--faint); }
 .editor .pair { display: flex; gap: 8px; align-items: center; }
 .editor .pair input:first-child { flex: 1; }
@@ -4090,6 +4151,21 @@ body:not(.side-nav) #addSheet > .row-head.stuck::before { opacity: 1; box-shadow
 .editor .pair.bal-ask input, .editor .pair.media-ask input { flex: 1 1 160px; min-width: 0; }
 .editor .pair.bal-ask .segs, .editor .pair.media-ask .segs { flex: none; align-self: center; }
 .editor .pair.bal-ask > .tick { flex-basis: 100%; }
+/* a custom provider's Quota groups (quotagroups.js): a card each, apart */
+.editor .qgs { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.editor .qg { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; min-width: 0; }
+.editor .qg-top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.editor .qg-top .qg-name { flex: 1 1 140px; min-width: 0; }
+.editor .qg-top .qg-rm { margin-left: auto; }
+.editor .qg-in { display: grid; grid-template-columns: fit-content(96px) minmax(0, 1fr); gap: 8px 10px; align-items: first baseline; }
+.editor .qg-in > label { padding-top: 0; }
+.editor .qg-adv { margin: 0; }
+.editor .qg-adv > .qg-in { margin-top: 8px; }
+.editor .qg .sess-pick { max-width: 100%; justify-self: start; }
+.editor .pair.qg-alert input { flex: 0 1 88px; width: 88px; min-width: 0; }
+.editor .qg-pct { color: var(--muted); font-size: 12px; }
+.editor .qgs > .qg-add { align-self: flex-start; }
+@media (max-width: 760px) { .editor .qg-in { grid-template-columns: minmax(0, 1fr); gap: 4px; } .editor .qg-in > label { text-align: left; } }
 .editor .bal-found { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; font-size: 12px; line-height: 1.45; color: var(--muted); }
 .editor .bal-found span { overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
 .editor .side { display: flex; gap: 4px; align-items: center; flex: none; min-width: 52px; justify-content: flex-end; }

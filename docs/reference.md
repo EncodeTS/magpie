@@ -442,8 +442,9 @@ keeps magpie's search; Settings › Models › Web search set to magpie's
 search for models that search by themselves wins over it.
 
 `magpie usage` (and `--csv`) takes `today`, `7d`, `30d` or `all`, each from a
-local midnight, or a window ending now: `--last 24h` (any Go duration, `90m`)
-or `--days 1.5`; the CSV then holds that window's calls only (#2075).
+local midnight, or a window ending now: `--last 24h` (any Go duration, `90m`,
+or days as `1d` and `1.5 days`) or `--days 1.5`; the CSV then holds that
+window's calls only (#2075).
 
 `magpie usage` also lists **upstream provider keys** to help check upstream bills.
 Each request records the fingerprint and saved name of the key that actually
@@ -2634,9 +2635,16 @@ and switch it, as Claude Code's does. With the setting off they offer the
 switch too, naming no account: picking one asks to turn the setting on
 first. magpie renews the account with
 Google first and keeps a copy of what agy had in `agy-keyring-backup.json`
-in magpie's folder. Quit agy and the Antigravity app first: one still
-running keeps the account it started on and writes it back over the
-switch, so magpie refuses, naming what is running, and changes nothing.
+in magpie's folder. agy and the Antigravity app keep the account they
+started on and write it back over a switch, so none is made while one
+runs or a turn is under way. A pick in the window is kept instead
+(jimlee0824v2 on X): with only the Antigravity app open, idle for two
+minutes, magpie quits it, switches agy and opens it again; otherwise a
+line says what it waits for, and magpie makes the switch once that has
+quit or finished, quitting and reopening the app then if it is still
+open and idle. A turn is never cut short, and an app still asking
+something in its window after the quit is left open. `magpie accounts
+switch` refuses as before, naming what is running, and changes nothing.
 agy started with a Gemini API key or Vertex AI in its environment isn't
 switched. The warm-up sends nothing on these accounts.
 
@@ -2883,7 +2891,9 @@ vendor's or your own), not a subscription, a sign-in or a plugin's
 account. A path with a `.` or `..` segment (encoded too), a backslash, a
 leading or encoded slash, or a scheme is refused. It takes the gateway key
 every route does, and a key held to models, accounts or a spend limit is
-refused it. With Settings › Privacy masking on, a JSON body is masked and
+refused it. A provider set to Select none is refused its chat models here
+too, while Ark's media paths below still reach it. With Settings › Privacy
+masking on, a JSON body is masked and
 put back in the answer, and a body that isn't JSON is refused. Each
 request is a Requests row and a usage record, with tokens when the
 answer reports them. Ark's short paths (`images/generations`,
@@ -3987,8 +3997,9 @@ as the plugins' Bun does, and a terminal opens in the container (`docker exec -i
 NAS panel's terminal; `magpie` is on its PATH), run as nonroot,
 with everything it keeps in a volume at `/config`: magpie's own files
 (`/config/magpie`), the sign-ins kept where their agent keeps them (HOME is
-`/config/home`, so `~/.codex`, `~/.claude`… are in it) and the cache with the
-Bun plugins run on (`/config/cache`, downloaded once). A volume made by an
+`/config/home`, so `~/.codex`, `~/.claude`… are in it), the Bun plugins run
+on (`/config/magpie/runtimes/bun`, downloaded once) and the cache
+(`/config/cache`). A volume made by an
 older image keeps working: magpie adds these folders to it on start, and only
 sign-ins made with that older image, which lived outside the volume, have to
 be made again.
@@ -4953,12 +4964,15 @@ Kept for the window:
 - `start-menu-shortcut` — the Start menu shortcut was made (Windows)
 - `install-id`, `stats-sent` — the [user count](#counting-users)'s
   random id and the last day it went
+- `runtimes/bun/` — on an installed Linux, the Bun plugins run on, kept
+  out of the cache a cleaner empties (#8376); elsewhere it is in the cache
 
 In `~/.cache/magpie`:
 
 - `bun/<version>/magpie-bun` — the Bun plugins run on, named
   so that a proxy app's PROCESS-NAME rule can match it (`magpie-bun.exe` on
-  Windows)
+  Windows); on an installed Linux it is in `~/.config/magpie/runtimes/bun`
+  and moved there from here once
 - `models.json` — models.dev catalog (OpenCode's cache at
   `~/.cache/opencode/models.json` is used when present)
 - `models/<provider>.json` — model lists fetched from vendors

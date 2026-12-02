@@ -97,7 +97,7 @@ func init() {
 	// names, as the built-in does: the homes stay where they are.
 	movers["grok"] = &mover{
 		pkg:    "@magpie-community/opencode-grok-auth",
-		min:    "0.2.9", // 0.2.9: a renewal that failed is not tried again until a wait has passed (1 minute, doubling to an hour), and a sign-in Grok ended is marked expired once instead of running Grok Build on every pass (plugins#1711); the reasons for earlier mins are in this line's git history
+		min:    "0.2.13", // 0.2.13: a renewal Grok Build logs as Failed(SelfHealing) (auth.x.ai slow or unreachable within its ~5 s) is told as one that passes by itself, after 30 min, once, and the backoff survives a restart (plugins#1711); the reasons for earlier mins are in this line's git history
 		agents: []string{"grok"},
 		out: func() ([]Moving, error) {
 			var out []Moving
@@ -210,7 +210,7 @@ func init() {
 	// the plugin reads cursor-agent's token as the built-in does.
 	movers["cursor"] = &mover{
 		pkg:    "@magpie-community/opencode-cursor-auth",
-		min:    "0.2.61", // 0.2.61: with Estimate tool steps on, a conversation Cursor hasn't counted a step of yet, as OpenCode's compaction starts one (its first user message becomes a <conversation-checkpoint>), is scaled by the last factor of the same account and session, else of the same account and model, before the plain estimate; each kept for the 256 counted last (plugins#1615, infinitr0us); the reasons for earlier mins are in this line's git history
+		min:    "0.2.62", // 0.2.62: a usage-limit refusal of Auto (Cursor Router's auto-smart) or of a model Other Models counts, while the account's last reading says Other Models is used up and Cursor Models isn't, says so after Cursor's words and names the Cursor Models models that still answer; nothing is asked again in their place (plugins#1785, gtk96); the reasons for earlier mins are in this line's git history
 		agents: []string{"cursor"},
 		out: func() ([]Moving, error) {
 			if CursorExecutable() == "" || cursorSignedOut() {

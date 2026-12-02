@@ -238,8 +238,12 @@ func (c WindowCaps) Holds() bool {
 
 // CapsOf is the caps of the account user of p: its usage cap
 // and its windows' own. As with AccountCap, an account made afresh beside
-// the agent's own reads them from providers.json.
+// the agent's own reads them from providers.json. None for a request
+// the caps don't hold (CapsPassed).
 func (p Provider) CapsOf(user string) WindowCaps {
+	if p.CapsPassed {
+		return WindowCaps{}
+	}
 	caps, wins, amts := p.AccountCaps, p.AccountWindowCaps, p.AccountWindowAmounts
 	if caps == nil && wins == nil && amts == nil {
 		if s, ok := storedPicks(p.ID); ok {
@@ -650,6 +654,22 @@ func capReached(q SubscriptionQuota, caps WindowCaps, now time.Time) bool {
 	for _, w := range q.Windows {
 		share, _, amount := caps.limitShare(w.Name, w.Limit, false)
 		if w.Aside || w.Model != "" || !past(share, amount, w.Used, w.Amount) {
+			continue
+		}
+		if w.ResetsAt != nil && !w.ResetsAt.After(now) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// capNear says whether one of the windows capReached reads is within
+// points of its cap at now, or past it.
+func capNear(q SubscriptionQuota, caps WindowCaps, points float64, now time.Time) bool {
+	for _, w := range q.Windows {
+		share, _, _ := caps.limitShare(w.Name, w.Limit, false)
+		if w.Aside || w.Model != "" || w.Unlimited || w.Text || share <= 0 || w.Used < share-points {
 			continue
 		}
 		if w.ResetsAt != nil && !w.ResetsAt.After(now) {
