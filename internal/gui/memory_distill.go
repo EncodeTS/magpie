@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/memdistill"
+	"github.com/yetone/magpie/internal/memory"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -99,62 +101,110 @@ func completeThrough(gw func() *gateway.Server) memdistill.Complete {
 	}
 }
 
+const (
+	distillReplyLimit      = 4096
+	distillRetryReplyLimit = 8192
+)
+
+// retryAfterUnknownLength is the reply budget for a model whose reasoning
+// levels aren't known when its first attempt stops at the reply limit
+// without text. The second attempt leaves room for default reasoning above
+// the usual answer budget; 0 means no retry.
+func retryAfterUnknownLength(stopReason, text string, unknownLevels bool, attempt int) int {
+	if attempt == 0 && unknownLevels && stopReason == "max_tokens" && strings.TrimSpace(text) == "" {
+		return distillRetryReplyLimit
+	}
+	return 0
+}
+
 func completeVia(gw *gateway.Server, ctx context.Context, model, effort, system, user string) (string, error) {
+	return completeAs(gw, memdistill.Agent, ctx, model, effort, system, user)
+}
+
+// completeAs is completeVia sent as agent: memdistill.Agent for memory's
+// work, gateway.OwnAgent for magpie's other own asks.
+func completeAs(gw *gateway.Server, agent string, ctx context.Context, model, effort, system, user string) (string, error) {
 	if gw == nil {
 		return "", errors.New("the gateway isn't served by this magpie")
 	}
-	body, err := json.Marshal(map[string]any{
-		"model": model, "max_tokens": 4096, "system": system,
-		"messages": []map[string]any{{"role": "user", "content": user}},
-	})
-	if err != nil {
-		return "", err
-	}
+	unknownLevels := false
 	if effort == "" {
 		effort = gateway.SideEffort(model, "none")
+		unknownLevels = len(gateway.ModelEfforts(model)) == 0
 	}
-	body = gateway.WithSideEffort(body, model, effort)
-	req, err := http.NewRequestWithContext(ctx, "POST", gateway.URL()+"/v1/messages", strings.NewReader(string(body)))
-	if err != nil {
-		return "", err
-	}
-	req.RemoteAddr = "127.0.0.1:0"
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("anthropic-version", "2023-06-01")
-	req.Header.Set("x-api-key", gateway.TokenFor(memdistill.Agent))
-	rec := httptest.NewRecorder()
-	gw.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		msg := strings.TrimSpace(rec.Body.String())
-		var e struct {
-			Error struct {
-				Message string `json:"message"`
-			} `json:"error"`
+	limit := distillReplyLimit
+	for attempt := 0; ; attempt++ {
+		body, err := json.Marshal(map[string]any{
+			"model": model, "max_tokens": limit, "system": system,
+			"messages": []map[string]any{{"role": "user", "content": user}},
+		})
+		if err != nil {
+			return "", err
 		}
-		if json.Unmarshal(rec.Body.Bytes(), &e) == nil && e.Error.Message != "" {
-			msg = e.Error.Message
+		body = gateway.WithSideEffort(body, model, effort)
+		req, err := http.NewRequestWithContext(ctx, "POST", gateway.URL()+"/v1/messages", strings.NewReader(string(body)))
+		if err != nil {
+			return "", err
 		}
-		if len(msg) > 300 {
-			msg = msg[:300] + "…"
+		req.RemoteAddr = "127.0.0.1:0"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("anthropic-version", "2023-06-01")
+		req.Header.Set("x-api-key", gateway.TokenFor(agent))
+		rec := httptest.NewRecorder()
+		gw.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			// the gateway fails a reply cut at its length with no text
+			// (cutVoidFailed) rather than passing it on as max_tokens
+			if next := retryAfterUnknownLength(voidCut(rec), "", unknownLevels, attempt); next > 0 {
+				limit = next
+				continue
+			}
+			msg := strings.TrimSpace(rec.Body.String())
+			var e struct {
+				Error struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if json.Unmarshal(rec.Body.Bytes(), &e) == nil && e.Error.Message != "" {
+				msg = e.Error.Message
+			}
+			if len(msg) > 300 {
+				msg = msg[:300] + "…"
+			}
+			return "", fmt.Errorf("%d: %s", rec.Code, msg)
 		}
-		return "", fmt.Errorf("%d: %s", rec.Code, msg)
-	}
-	var out struct {
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
-		return "", fmt.Errorf("a reply that isn't a message: %w", err)
-	}
-	var b strings.Builder
-	for _, c := range out.Content {
-		if c.Type == "text" {
-			b.WriteString(c.Text)
+		var out struct {
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+			StopReason string `json:"stop_reason"`
 		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			return "", fmt.Errorf("a reply that isn't a message: %w", err)
+		}
+		var b strings.Builder
+		for _, c := range out.Content {
+			if c.Type == "text" {
+				b.WriteString(c.Text)
+			}
+		}
+		text := b.String()
+		next := retryAfterUnknownLength(out.StopReason, text, unknownLevels, attempt)
+		if next == 0 {
+			return text, nil
+		}
+		limit = next
 	}
-	return b.String(), nil
+}
+
+// voidCut is the stop reason of a failed reply that the gateway says was
+// cut at its length having said nothing, "" for any other failure.
+func voidCut(rec *httptest.ResponseRecorder) string {
+	if gateway.CutVoid(rec.Body.Bytes()) {
+		return "max_tokens"
+	}
+	return ""
 }
 
 // keepDistilling reads conversations into memory while ctx lasts, a few
@@ -187,6 +237,13 @@ func keepMemory(ctx context.Context, gw func() *gateway.Server) <-chan struct{} 
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
+		// what an import left To review before imports were kept goes
+		// in use at start, not an hour on (ApocalypseYun on X)
+		if n, err := memory.KeepImports(); err != nil {
+			log.Println("memory: keeping imports:", err)
+		} else if n > 0 {
+			log.Printf("memory: %d imported memories in use", n)
+		}
 		keepDistilling(ctx, gw)
 	}()
 	go func() {
@@ -224,16 +281,18 @@ func memoryDistillRoutes(mux *http.ServeMux) {
 		}
 		writeJSON(rw, v)
 	})
-	// {on, model, effort?, days?}: switched or a model picked; switched
-	// on, it reads at once. effort and days, when sent, pick the
+	// {on, model, effort?, days?, keep?}: switched or a model picked;
+	// switched on, it reads at once. effort and days, when sent, pick the
 	// reasoning level and how far back it reads; a longer range reads at
-	// once too
+	// once too. keep, when sent, puts what is found in use at once
+	// (memdistill.SetKeep, #8712)
 	mux.HandleFunc("POST /api/memory/distill", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct {
 			On     bool    `json:"on"`
 			Model  string  `json:"model"`
 			Effort *string `json:"effort"`
 			Days   *int    `json:"days"`
+			Keep   *bool   `json:"keep"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			fail(rw, err)
@@ -246,6 +305,12 @@ func memoryDistillRoutes(mux *http.ServeMux) {
 		was, _ := memdistill.Load()
 		if in.Effort != nil {
 			if _, err := memdistill.SetEffort(*in.Effort); err != nil {
+				fail(rw, err)
+				return
+			}
+		}
+		if in.Keep != nil {
+			if _, err := memdistill.SetKeep(*in.Keep); err != nil {
 				fail(rw, err)
 				return
 			}

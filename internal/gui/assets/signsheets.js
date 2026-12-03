@@ -84,3 +84,85 @@ window.claudeTokenSheet = function () {
   setTimeout(() => { if (inp.isConnected) inp.focus({ preventScroll: true }); });
   return box;
 };
+
+// siteChoices: the sites a subscription's sign-in offers: a moved one's
+// those its plugin has a way for (an older plugin has no Z.ai China), the
+// built-in's those it signs in to itself
+function siteChoices(sub) {
+  if (!sub.plugin || !sub.moved) return (sub.sites || []).filter(([id]) => id !== "zai_cn");
+  return (sub.sites || []).filter(([, label, , word]) => sub.plugin.methods.some((m) => (m.label || "").includes(word || label)));
+}
+
+// Before anything opens (startSignIn): a subscription's ban warning, or, for
+// the Add sheet's Claude and ChatGPT, where it is signed in, this computer or
+// another (0xYaCo on X)
+window.chooseSheet = function (sub) {
+  const box = el("div", "signing");
+  const tt = el("span", "tt");
+  const risk = signing.state === "risk";
+  if (risk) {
+    box.append(el("span", "mark", "!"));
+    tt.append(el("span", "n", t("{name} accounts can be suspended", { name: sub.name })));
+    if (sub.hint) tt.append(el("span", "s", t(sub.hint)));
+    tt.append(el("span", "s", t(sub.riskNote || AGY_RISK)));
+  } else tt.append(el("span", "n", t("Sign in to {name}", { name: sub.name })));
+  box.append(tt);
+  const go = el("button", "text primary", t(risk ? "Sign in anyway" : "Sign in on this computer"));
+  const o = { user: signing.forUser, proxy: signing.picked };
+  go.onclick = () => startSignIn(sub.agent, true, undefined, o);
+  const close = el("button", "text", t("Cancel"));
+  close.onclick = cancelSignIn;
+  const away = awayWay(sub, "text");
+  const imp = sub.importable && risk;
+  // its buttons go under the words once they're more than two
+  if (away || imp) box.classList.add("choose");
+  box.append(close);
+  if (imp) {
+    const b = el("button", "text", importSay(sub.agent).instead || t("Import instead…"));
+    b.title = importSay(sub.agent).from;
+    b.onclick = () => startImport(sub.agent);
+    box.append(b);
+  }
+  if (away) box.append(away);
+  box.append(go);
+  return box;
+};
+
+// ZCode's sites, asked before its sign-in starts (startSignIn)
+window.siteSheet = function (sub) {
+  const box = el("div", "signing");
+  const tt = el("span", "tt");
+  // ZCode: a Z.ai account or a BigModel (智谱) one, a team's seat included
+  tt.append(el("span", "n", t("Where is your {name} account?", { name: sub.name })),
+    el("span", "s", t("Sign in where your GLM Coding Plan was bought, a team's plan too: z.ai, or bigmodel.cn for Zhipu.")));
+  box.classList.add("site-pick");
+  box.append(tt);
+  const close = el("button", "text", t("Cancel"));
+  close.onclick = cancelSignIn;
+  box.append(close);
+  const sites = el("div", "sites");
+  const flow = signing;
+  for (const [id, label, host] of siteChoices(sub)) {
+    const b = el("button", "text primary", t(label));
+    b.dataset.site = id;
+    b.title = host;
+    b.onclick = () => startSignIn(sub.agent, true, id, { user: flow.forUser, proxy: flow.picked });
+    sites.append(b);
+  }
+  box.append(sites);
+  // a plugin's other ways, after the sites: ZCode's app's own sign-in
+  // (Jinyu: use the account ZCode is signed in to), its API key
+  if (sub.plugin && sub.moved) {
+    const labels = sub.sites.map(([, label, , word]) => word || label);
+    const ways = el("div", "ways");
+    sub.plugin.methods.forEach((m, i) => {
+      if (labels.some((l) => (m.label || "").includes(l))) return;
+      const b = el("button", "link", inLang(m.labels, t(m.label || (m.type === "api" ? "API key" : "Browser"))));
+      b.dataset.method = String(i);
+      b.onclick = () => startPluginSignIn(sub, i, {}, { user: flow.forUser, proxy: flow.picked });
+      ways.append(b);
+    });
+    if (ways.childElementCount) box.append(ways);
+  }
+  return box;
+};

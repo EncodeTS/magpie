@@ -2,7 +2,7 @@
 // Rime_Nan on X: in a subscription magpie's gateway serves (Copilot, a
 // plugin's), the first account's tick was fixed, so it could be ticked off
 // only after dragging it down the list. With another account ticked, its
-// tick posts login/off, and the next ticked one is first (the server's);
+// tick posts login/off (for how long, from its menu), and the next ticked one is first (the server's);
 // with none, it stays fixed and says to tick another. Both engines, every
 // language.
 const assert = require("node:assert/strict");
@@ -35,6 +35,8 @@ function serve(lang, list, posts) {
     if (url.pathname === "/api/state") return json(state);
     if (url.pathname === "/api/providers") return json(providers);
     if (url.pathname === "/api/groups") return json({ groups: [] });
+    // the window in use (update/using, 10c4dc109) is not what is pressed
+    if (url.pathname === "/api/update/using") return json({});
     if (url.pathname.startsWith("/api/") && route.request().method() === "POST") {
       posts.push({ action: url.pathname.slice("/api/".length), body: route.request().postDataJSON() });
       return json(providers);
@@ -76,10 +78,12 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.equal(await tick.getAttribute("title"), await tr(page, offTitle));
       const n = posts.length;
       await tick.click();
+      // how long, from the app menu (offfor.js): until turned on again
+      await page.locator(".proto-menu.off-for .pm-item").first().click();
       for (let i = 0; i < 50 && posts.length === n; i++) await page.waitForTimeout(50);
       const p = posts.at(-1);
       assert.equal(p?.action, "login/off");
-      assert.deepEqual(p.body, { agent: "copilot", user: "first" });
+      assert.deepEqual(p.body, { agent: "copilot", user: "first", hours: 0 });
       assert.deepEqual(errors, []);
     });
 

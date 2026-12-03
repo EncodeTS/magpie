@@ -314,6 +314,14 @@ type Group struct {
 	// a number, which is how it is read; "" keeps magpie's. At most
 	// MaxClassifyPrompt characters.
 	ClassifyPrompt string `json:"classifyPrompt,omitempty"`
+	// ClassifyImage shows the classifier the first image a turn's
+	// message sends, made small (384 px on its long side), when the
+	// classifier is a model that takes images: "what's wrong in this
+	// screenshot" says little by its words. Off, it is told how many
+	// images there are and shown none, at no image tokens, and no image
+	// of the user's goes to the classifier's provider. A decision model
+	// (Jev) is told the count either way.
+	ClassifyImage bool `json:"classifyImage,omitempty"`
 	// Effort "auto" has the classifier — Jev, from TypeSafe's decision API,
 	// or any model, asked in words — judge how hard each turn is to think
 	// about as it begins, and the turn asks its model for that much
@@ -1639,7 +1647,7 @@ func membersFound(entries []Entry, find entryOf, all []Group, g Group, off func(
 				continue
 			}
 			model, effort := memberEffortIn(entries, id)
-			p, m, ok := resolveIn(entries, model)
+			p, m, ok := resolveAlso(entries, model, also)
 			if ok && unpicked(find, p, m) {
 				m = listedSpelling(entries, p.ID, m)
 			}
@@ -1678,6 +1686,26 @@ func membersFound(entries []Entry, find entryOf, all []Group, g Group, off func(
 		return nil // none, as before it was made at its size
 	}
 	return out
+}
+
+// resolveAlso resolves a group member that a media route says belongs to p
+// even though Select none keeps p out of resolveIn: its own id still serves
+// the embedding, rerank, speech, transcription, image or video model. also
+// is the route's check for that kind, and a chat group passes nil, so Select
+// none still stays out of chat groups.
+func resolveAlso(entries []Entry, id string, also func(p Provider, model string) bool) (Provider, string, bool) {
+	if p, model, ok := resolveIn(entries, id); ok || also == nil {
+		return p, model, ok
+	}
+	pid, model, ok := strings.Cut(id, "/")
+	if !ok {
+		return Provider{}, "", false
+	}
+	p := lookIn(sharedAll(), pid)
+	if p == nil || !p.On() || !also(*p, model) {
+		return Provider{}, "", false
+	}
+	return p.clone(), model, true
 }
 
 // unpicked reports whether p's model m is one the user unchecked in p's

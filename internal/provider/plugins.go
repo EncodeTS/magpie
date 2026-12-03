@@ -351,6 +351,30 @@ func pluginModel(pp plugin.Provider, id string) (plugin.Model, bool) {
 	return plugin.Model{}, false
 }
 
+// PluginSearchTool is whether p's plugin says its upstream runs a web
+// search tool offered to model on proto (m.searchTool, #1836): the
+// provider-wide Searches (#2027) for one model, as Command Code's Provider
+// API runs it for 12 of its models and not the rest (#1590). Only on
+// Anthropic's or Responses' API, and only one the plugin serves the model
+// on.
+func PluginSearchTool(p Provider, proto Protocol, model string) bool {
+	if !p.IsPlugin() {
+		return false
+	}
+	pp, ok := PluginOf(p.ID)
+	if !ok {
+		return false
+	}
+	m, ok := pluginModel(pp, model)
+	return ok && searchToolOn(pp.ID, m, proto)
+}
+
+// searchToolOn is whether the plugin pp's model m searches with the tool
+// offered on proto (PluginSearchTool).
+func searchToolOn(pp string, m plugin.Model, proto Protocol) bool {
+	return m.SearchTool && (proto == Anthropic || proto == Responses) && slices.Contains(pluginProtocols(pp, m), proto)
+}
+
 // PluginTiers are the service tiers p's plugin says its vendor serves
 // model at (m.serviceTiers, #2514): none for a provider not a plugin's, or
 // a model it doesn't list.
@@ -414,8 +438,11 @@ func pluginCatalog(pp plugin.Provider) []catalog.Model {
 		if c.Name == "" {
 			c.Name = m.ID
 		}
-		// a model that searches the web by itself, asked in plain words
-		if m.Searches {
+		// a model that searches the web by itself, asked in plain words,
+		// or one that runs the web search tool offered on an API it is
+		// served on (searchToolOn): one magpie may search with too, as a
+		// keyed Command Code's searching models are
+		if m.Searches || searchToolOn(pp.ID, m, Anthropic) || searchToolOn(pp.ID, m, Responses) {
 			c.WebSearch = "native"
 		}
 		if m.Reasoning {
@@ -613,7 +640,10 @@ func pluginProviderServing(pp plugin.Provider, l pluginLogin, keys []string) Pro
 		return serves(pp)
 	}
 	a.fetch = func(ctx context.Context) ([]catalog.Model, error) {
-		ps, err := plugin.Providers(ctx)
+		// this provider is asked, though it acts only when asked
+		// (AskedOnly): a fetch of its list is the user's, or a
+		// request's routed to it (newDue leaves it alone)
+		ps, err := plugin.ProvidersAsking(ctx, pp.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -1019,6 +1049,7 @@ func init() {
 	// a plugin provider switched off in magpie isn't asked its models:
 	// Off means no request goes to it (ChangQiu on Discord)
 	plugin.ListingOff = pluginsOff
+	plugin.ListingAskedOnly = askedOnlyIDs
 	// a models hook saying its account's sign-in expired marks it, as a
 	// built-in whose model list the vendor refused marked the account
 	plugin.OnSignIn(signInToldByHost)

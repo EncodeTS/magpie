@@ -42,16 +42,17 @@ var sessionsTextHow = sessions.TextHow{
 var errNotAsked = errors.New(notAskedLine)
 
 type searchOpts struct {
-	words []string
-	agent string
-	days  int // -1: every day
-	limit int
-	wait  time.Duration
-	json  bool
-	find  string
-	from  int
-	most  int
-	full  bool // show: each message whole, never cut at 8000 characters
+	words   []string
+	agent   string
+	days    int // -1: every day
+	limit   int
+	wait    time.Duration
+	json    bool
+	find    string
+	from    int
+	fromSet bool
+	most    int
+	full    bool // show: each message whole, never cut at 8000 characters
 }
 
 // parseSearchArgs reads the arguments of search (or show): words, and
@@ -138,6 +139,7 @@ func parseSearchArgs(args []string, show bool) (searchOpts, error) {
 			o.find = v
 		case "--from":
 			o.from, err = num()
+			o.fromSet = err == nil
 		case "--max-chars":
 			o.most, err = num()
 		}
@@ -204,7 +206,9 @@ func sessionsSearchTo(w io.Writer, args []string) error {
 		y, m, d := time.Now().In(loc).Date()
 		since = time.Date(y, m, d-(o.days-1), 0, 0, 0, 0, loc)
 	}
-	found, err := sessions.SearchSaidSince(ctx, needle, o.agent, since, o.limit)
+	// the session an agent runs this from is left out: it holds what the
+	// agent was just told, not an earlier session (plugins#1878)
+	found, err := sessions.SearchSaidSince(ctx, needle, o.agent, since, o.limit, sessions.CallersOf(os.Getenv)...)
 	if errors.Is(err, sessions.ErrNoWords) {
 		return fmt.Errorf("nothing to search for: the words need a letter or digit\n%s", sessionsSearchUsage)
 	}
@@ -234,7 +238,7 @@ func sessionsShowTo(w io.Writer, args []string) error {
 	if err != nil {
 		return err
 	}
-	ask := sessions.ReadAsk{Find: o.find, From: o.from, MaxChars: o.most, Whole: o.full}
+	ask := sessions.ReadAsk{Find: o.find, From: o.from, FromSet: o.fromSet, MaxChars: o.most, Whole: o.full}
 	how := showHow(o)
 	if o.json {
 		// the parts the text would show, from where it would: --json

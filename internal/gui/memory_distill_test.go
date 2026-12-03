@@ -124,13 +124,15 @@ func TestDreamRoutes(t *testing.T) {
 	if v := post("/api/memory/dream", `{"on":true}`); !v.Dream || v.On {
 		t.Fatalf("on: %+v", v.State)
 	}
+	// from one conversation, so the tidy shows them together
 	text, kind, scope, st := "Old", memory.Fact, memory.Global, memory.Candidate
-	m, _, err := memory.Save(memory.Input{Text: &text, Kind: &kind, Scope: &scope, Status: &st}, memory.FromInferred, nil, nil)
+	src := &memory.Source{Agent: "codex", Session: "s1"}
+	m, _, err := memory.Save(memory.Input{Text: &text, Kind: &kind, Scope: &scope, Status: &st}, memory.FromInferred, src, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	text2 := "Other"
-	if _, _, err := memory.Save(memory.Input{Text: &text2, Kind: &kind, Scope: &scope, Status: &st}, memory.FromInferred, nil, nil); err != nil {
+	if _, _, err := memory.Save(memory.Input{Text: &text2, Kind: &kind, Scope: &scope, Status: &st}, memory.FromInferred, src, nil); err != nil {
 		t.Fatal(err)
 	}
 	cs, err := memdistill.Dream(context.Background(), "a/m", func(context.Context, string, string, string, string) (string, error) {
@@ -194,6 +196,48 @@ func TestDistillRangeAndEffortRoutes(t *testing.T) {
 		if code, _ := post(bad); code == 200 {
 			t.Fatalf("%s taken", bad)
 		}
+	}
+}
+
+// Advanced's "Keep what is learned at once" sends keep with the switch's
+// own {on, model}: it is saved and shown, reads nothing, and a body
+// without it leaves it as it was (#8712).
+func TestDistillKeepRoute(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	reads := 0
+	prev := distillNow
+	distillNow = func() { reads++ }
+	t.Cleanup(func() { distillNow = prev })
+	mux := http.NewServeMux()
+	memoryDistillRoutes(mux)
+	post := func(method, body string) map[string]any {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(method, "/api/memory/distill", strings.NewReader(body)))
+		var v map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &v); err != nil || rec.Code != 200 {
+			t.Fatalf("%s %s: %d %s", method, body, rec.Code, rec.Body)
+		}
+		return v
+	}
+	if v := post("POST", `{"on":true,"model":""}`); v["keep"] != nil || reads != 1 {
+		t.Fatalf("on: %+v %d", v, reads)
+	}
+	if v := post("POST", `{"on":true,"model":"","keep":true}`); v["keep"] != true || reads != 1 {
+		t.Fatalf("keep: %+v %d", v, reads)
+	}
+	if st, _ := memdistill.Load(); !st.Keep || !st.On {
+		t.Fatalf("not saved: %+v", st)
+	}
+	if v := post("GET", ``); v["keep"] != true {
+		t.Fatalf("not shown: %+v", v)
+	}
+	if v := post("POST", `{"on":true,"model":""}`); v["keep"] != true {
+		t.Fatalf("the switch's body changed it: %+v", v)
+	}
+	if v := post("POST", `{"on":true,"model":"","keep":false}`); v["keep"] != nil || reads != 1 {
+		t.Fatalf("off: %+v %d", v, reads)
 	}
 }
 

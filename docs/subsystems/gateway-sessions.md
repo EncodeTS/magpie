@@ -22,6 +22,12 @@ computed from the usage ledger and is not persisted. Window projections and
 routing summaries reuse versioned log snapshots; appends and rewrites invalidate
 them, and price/provider changes also invalidate priced projections. Single-session
 lookups use the cached identity index. Native exclusions are applied per caller.
+The kept projection goes with the Sessions page's stats, once no page has
+asked for two minutes or the app's page has gone away (`letGoStats`,
+`usage.ForgetGatewaySessions`); the next ask counts the ledger again. It was
+kept for the life of the process, and the start's warm-up builds it, so an
+idle app held it too: ~90 MB of a 140 MB idle heap over 250k calls in 17k
+gateway sessions (`TestForgetGatewaySessionsLetsGo`, `TestIdleStatsLetGo`).
 
 WorkBuddy and CodeBuddy Code name their conversation in `X-Conversation-ID`.
 The gateway reads it as a native session header, after the existing native
@@ -453,6 +459,14 @@ Delete forever keeps it hidden. The recording's promises hold in the trash:
 the hourly cleanup erases trashed gateway text past the days kept, "Delete
 saved conversations…" erases it too (the notes stay, so Restore can still
 list the session), and `HasGatewayConversations` counts it.
+A native session `sessions.Delete` moves to the trash hides the gateway's
+record of it the same way, by every id a request names it by (`GatewayKeys`)
+that the gateway has a record of (`DeleteSeen`), up to the delete
+(`hideGateway`; the note's `hid`): with its files gone, the
+record was listed in its place as seen only through the gateway, and its
+tab kept its count (handy on Discord). Restore takes those entries out
+(`unhideGateway`); a request after the delete lists it again. Test:
+`TestDeletedSessionIsNoGatewayRow`.
 Implementation: [`internal/sessions/gateway_delete.go`](../../internal/sessions/gateway_delete.go),
 `Restore` in [`internal/sessions/manage.go`](../../internal/sessions/manage.go), and
 [`internal/gui/sessions_manage.go`](../../internal/gui/sessions_manage.go).
@@ -462,7 +476,12 @@ rows in the agent's own database or store) and whose command is found nowhere
 registry's PATH, as `proc.FindTool` and the Agents page look) is forgettable (_SekiBetu_ on X): its rows get Delete, which
 only hides them through the same hidden list (`sessions.Forget`, trash note
 marked `forgot`; the agent's own files are not touched), and no Resume
-(`resumeFor`), for any agent with a command (Pi too). Restore unhides. With
+(`resumeFor`), for any agent with a command (Pi too). Restore unhides.
+The tab of such an agent not shown counts its rows as its list does, without
+the hidden ones (`forgottenOffCounts`), and an agent with none left has no
+tab: `agentCounts` counts files, so the tab said 2 after both were deleted,
+0 once clicked and 2 again from another tab (handy on Discord,
+`TestForgottenSessionsLeaveTheirTabsCount`). With
 the command installed nothing changes: a Pi in a Node manager's folder that
 magpie's PATH doesn't reach keeps its Resume (eachgo on Discord).
 Tests: `TestUninstalledAgentSessionsAreForgotten`, `TestCLIFoundOffPath`,
@@ -559,7 +578,10 @@ choice and the agents found (`sessions.Found`, by a stat of each agent's
 folder, nothing in it read; WSL distros are not looked into, Allow all
 covers them), and `sessions/manage` carries the same as `reads`. While
 `asked` is false the Sessions page shows the consent (`consentCard` in
-the sessions plugin): each agent found with a switch, off; Allow selected
+the sessions plugin, a card as wide as the gateway conversations card,
+which shows beside it since manage lists gateway sessions before any
+agent is read): each agent found a chip with its own switch, off, in a
+wrapping row, the buttons under it; Allow selected
 saves `all: false` with each agent picked or not, Allow all `all: true`.
 A choice with `all` false reads no agent it doesn't name. An agent off
 and found here is `new` in `found` unless it was turned off on its own:
@@ -569,8 +591,9 @@ Privacy row, `magpie sessions read off <agent>`) records it in
 agent found after the first choice, and one left off in that choice's
 list (Antigravity 2.0 beside agy CLI: baysonfox on X, whose app calls
 made without magpie were counted nowhere), are asked about once more:
-on the Sessions page (`laterCard`: Show their sessions sends each
-`true`, Keep off `false`) and above Usage › Requests' rows (`readsLater`
+on the Sessions page (`laterCard`, a card as wide as the gateway
+conversations card under it, its agents a wrapping row of chips beside
+the buttons: Show their sessions sends each `true`, Keep off `false`) and above Usage › Requests' rows (`readsLater`
 in the usage plugin's `page.js`: Count / Don't count, the same posts).
 An agent turned off in Settings before `kept` existed has no entry and
 is asked once (`TestSessionReadsUncheckedAgentAskedAgain`,
@@ -579,7 +602,11 @@ Settings › Privacy, *Agents' session history* (`renderSessionReads` in
 the sessions plugin's `settings.js`), has *Agents found later* (`all`, sent with each listed agent
 at the value its row shows) and a row per agent.
 `magpie sessions read [on|off all|<agent>…]` shows and changes the same
-choice from the CLI (`sessionReadsTo`); while it is not asked,
+choice from the CLI (`sessionReadsTo`). Its `on|off all` is every
+agent (`sessions.SetEveryRead`): `all`, each agent found, and each one a
+choice was saved for, its folder there or not, since an agent's own
+entry is asked before `all` (#8794,
+`TestSessionsReadAllIncludesAbsentSavedAgents`). While it is not asked,
 `magpie sessions` says so on stderr and the TUI's empty Sessions page
 says how (`sessNothing`). With no provider set up, Claude Code's and Codex's sessions, and each
 call's tokens and duration, need only this consent: the session files are
@@ -621,7 +648,16 @@ The stats' `keys` name these sessions too (`MergeExternalStats`), since
 Usage › Sessions lists only the keys it is given (linkaww on Discord: a
 Docker magpie in gateway mode listed almost none;
 `TestGatewayStatsNameTheGatewaySessions`,
-`TestGatewayModeStatsNameTheGatewaySessions`). Usage › Context's Tuned for
+`TestGatewayModeStatsNameTheGatewaySessions`). The stats are kept per
+range and read again behind once 10 s old (`statsForGen`), but the
+gateway's part follows the usage log at once: each range keeps its native
+stats, native keys and the log's version they were merged at
+(`statsBase`), and an ask after a call was written merges the gateway's
+sessions again onto them before answering (`gatewayNow`). Before, a new
+gateway session was in `/api/sessions` but not in the kept keys, so the
+page left it out until a later poll, and a Reload within seconds found
+nothing new (gakiclin1 on X: Requests kept updating, Sessions didn't;
+`TestStatsNameANewGatewaySessionAtOnce`). Usage › Context's Tuned for
 you is left out (`/api/tune` says `gateway: true`, and Use and Undo are
 refused): it replays this computer's agent files, so it said Claude Code
 made 0 requests (`TestTuneInGatewayModeIsLeftOut`,
@@ -658,6 +694,27 @@ they are the parent's `sub_usage`. There is no Calls reader, as the
 gateway's own record of LiveAgent's calls carries no session, and no
 resume command or delete. Tests: `TestLiveAgentSessions` (the issue's
 literal `session_meta`), `TestLiveAgentTranscript`, `TestLiveAgentRoot`.
+
+Devin CLI's sessions (cryingLiu on X: its calls were counted, but a search
+found nothing it said; [`devin.go`](../../internal/sessions/devin.go)) are
+the sessions its calls are read from (`devinCallFiles`,
+[`calls_devin.go`](../../internal/sessions/calls_devin.go)): a row of
+`<data>/devin/cli/sessions.db` as `sessions.db#<id>`, or a folder store's
+`sessions/<id>/log.jsonl` with `meta.json` beside it, a session in both
+listed once from the one written last. Either is parsed whole. The title
+column (or `meta.json`'s) is its name, the first message with
+`is_user_input` its prompt title, `working_directory` its folder. Devin
+writes a prompt again each time it builds its context
+(`compact/prior_node_ids`) and each reply twice, so a message is read once by
+its `message_id`, and a request's tokens once by its `request_id`, as
+Usage counts them. The transcript has what the user typed (a user message
+Devin wrote itself is context), and the agent's words and tool calls. The
+sessions testdata/devin holds (Devin CLI 3000.11.234) have no other kind
+of message, so what a tool answered and a compaction's summary are not
+read. `linesFile` is false for Devin, since a database row is no file to
+prefilter; the said index reads a changed session whole. No resume command
+or delete. Tests: `TestDevinSessions`, `TestDevinTranscript`,
+`TestDevinSearch`.
 
 CatPaw's sessions (KenyonCode on X,
 [`catpaw.go`](../../internal/sessions/catpaw.go)) are the conversations
@@ -918,6 +975,14 @@ it used to read the cut start again, so its "go on from" past the cut never
 reached the end. The Markdown export reads the whole file and was never
 cut. Verification: `TestTranscriptAfterReadsTheRest`,
 `TestSessionTextReadsPastTheCut`; browser `sessions-talk-rest.test.cjs`.
+
+A `from` that was given wins over `find`, 0 included (`ReadAsk.FromSet`):
+`--from 0` (or `from: 0`, `"0"` in `read_session`) starts at the first
+message. Without `from` (or with `null`), `find` starts a few messages
+before the words. Before, 0 couldn't be told from no `from`, so `--from 0
+--find …` started at the words and left the session's start out (#8103,
+ManTouMT). Verification: `TestSessionsShowExplicitFromZero`,
+`TestSessionsMCPReadAtTheWords`.
 
 Each part of a transcript is cut to its first `partMax` (8,000)
 characters, its `cut` the characters left off, while the search index
@@ -1263,6 +1328,12 @@ out, so it never leaves this computer. CSV export, OTel and middleware
 points name their columns and don't carry it. `rowText` packs it, or the
 ledger's cache reads it back empty
 (`TestUsageRowsKeepTheClientsAddress`, `TestClientIPKeptHereNotShared`).
+Beside it, `Record.ClientFwd` keeps the client a proxy said it passed on
+(`clientFwd`, a forwarding header's address; justforlxz on X, magpie in a
+cluster behind an ingress). It is only shown, on the request's page as
+"192.168.50.5 via 10.42.0.7" with "as the proxy reported it" under the
+pointer, and is kept and left out wherever `ClientIP` is. Adding it to
+`rowText` re-keys the request cache, so every ledger rebuilds it once.
 A held key is refused (`refuseHeld`, 403 `provider.KeyHeldCode`) the
 quotas, their history, kept cards and refresh, and `/v1/magpie/concurrency`
 (#1981); `/v1/magpie/route` tells it only routes whose `callerKey` is its

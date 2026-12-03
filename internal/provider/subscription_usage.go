@@ -177,6 +177,11 @@ type QuotaWindow struct {
 	// starts again, so a sum over accounts counts it as nothing left
 	// (#4791).
 	HeldBy string `json:"heldBy,omitempty"`
+	// ModelsOff is, for the GUI only (WithModelsOff), set on a window that
+	// counts some models only, every one of which the card's account was
+	// set not to serve (Axel Burks on Discord): Usage › Overview and the
+	// menu bar leave it out, the provider's editor shows it.
+	ModelsOff bool `json:"modelsOff,omitempty"`
 	// matches further scopes pools whose membership isn't one model word.
 	matches func(string) bool
 	// models and notModels are the lists a plugin's window named matches
@@ -253,6 +258,12 @@ type SubscriptionQuota struct {
 	// ReadDeferred distinguishes a reading deliberately not requested from
 	// a request that failed. AsOf and ReadAt still date the cached values.
 	ReadDeferred bool `json:"readDeferred,omitempty"`
+	// ReadWhenAsked says the reading AsOf is the one the user last asked
+	// for, kept until the next (agy-cli's, keptAgyUsage): its time is that
+	// refresh's, and nothing was put off, so the app doesn't say the
+	// reading wasn't refreshed this time (Zhenbao TONG on Discord: right
+	// after a refresh it said 本次未主动刷新).
+	ReadWhenAsked bool `json:"readWhenAsked,omitempty"`
 	// ReadError is why the reading AsOf stands in for failed, so a
 	// stand-in that has lasted days says why (tmr11235 on X: agy-cli's
 	// quota "as of" four days back, with no reason given).
@@ -701,6 +712,8 @@ func fetchSubscriptionUsage(ctx context.Context) []SubscriptionQuota {
 		}
 	}
 	fetches = append(fetches, pluginUsageFetches(via, hidden, placed)...)
+	// agy's usage, read only when the user refreshes it (agy_asked.go)
+	fetches = append(fetches, agyCardFetches(ctx, via, hidden)...)
 	// each fetch keeps what it read (keepLast) itself: an account's
 	// reading, shared with LoginUsage, is kept once
 	out := make([]SubscriptionQuota, len(fetches))

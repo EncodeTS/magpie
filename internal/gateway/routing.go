@@ -351,6 +351,12 @@ func creditBackoff(id string, header http.Header, body []byte, now time.Time) (d
 	return creditLadder[min(n, len(creditLadder))-1], "credit", n, true
 }
 
+// allowanceSpent: words saying an allowance is used up, in either order
+// ("You've used this period's free allowance", "allowance exhausted"),
+// for usedUpWords and plannedWords. "Allowance" alone is no refusal: a
+// reply's word for what a plan includes.
+const allowanceSpent = `(?:used|exhausted|exceeded|reached|spent|run out of)\b[^.]{0,40}\ballowance|\ballowance\b[^.]{0,24}\b(?:used|exhausted|exceeded|reached|spent|run out|depleted)`
+
 var (
 	// creditWords: the account or key has no money left.
 	creditWords = lazyre.New(`(?i)insufficient.?(balance|credit|fund)|balance|credit|billing|payment|arrear|overdue|suspended|余额|欠费|充值|账户.*(不足|停)`)
@@ -370,7 +376,7 @@ var (
 	// …" (#5111, wuxiaoqiang12) — its "has been" broke the pair, and read
 	// as a plain rate limit the key was asked again every half an hour, the
 	// user's quota-rest never read
-	usedUpWords = lazyre.New(`(?i)quota|usage.?limit|out of budget|budget.{0,32}(exceeded|exhausted)|limit.?reached|(?:hit|reached) your .*limit|limit.{0,24}resets|exceeded.*(plan|limit)|额度|用量|套餐|上限`)
+	usedUpWords = lazyre.New(`(?i)quota|usage.?limit|out of budget|budget.{0,32}(exceeded|exhausted)|limit.?reached|(?:hit|reached) your .*limit|limit.{0,24}resets|exceeded.*(plan|limit)|` + allowanceSpent + `|额度|用量|套餐|上限`)
 	// rateWords: a 429 that is a short rate limit — requests or tokens per
 	// minute — which usedUpWords took for a used-up plan ("Rate limit
 	// exceeded", "reached"): as magpie words an upstream error, with
@@ -384,7 +390,12 @@ var (
 	// rate_limit_exceeded). 使用上限 is "usage limit" in Chinese: Zhipu's
 	// 1308 and 1310 say "已达到 5 小时的使用上限", "已达到每周/每月使用上限"
 	// under rate_limit_error (#3013).
-	plannedWords = lazyre.New(`(?i)quota|usage.?limit|(?:hit|reached) your .*limit|limit.{0,24}resets|per.?(day|week|month)|daily|weekly|monthly|额度|用量|使用上限|套餐|限额已用完`)
+	// An allowance said used up is one too (allowanceSpent): Token
+	// Harbor's free model answers 429 "You've used this period's free
+	// allowance. Your next rolling 7-day period starts on 8 Dec 2026 at
+	// 12:56 UTC." (Boss_Xiaoyin on X), which named no quota and read as a
+	// minute's rate limit, the key asked again every minute for a week.
+	plannedWords = lazyre.New(`(?i)quota|usage.?limit|(?:hit|reached) your .*limit|limit.{0,24}resets|per.?(day|week|month)|daily|weekly|monthly|` + allowanceSpent + `|额度|用量|使用上限|套餐|限额已用完`)
 	// minuteWords: a 429 that names a window of a minute or less, or the
 	// rate itself — tokens or requests per minute, TPM, RPM — which some
 	// vendors call a quota all the same: Gemini's "You exceeded your
@@ -421,6 +432,19 @@ var (
 	// 2026-11-06 17:13:04 (UTC+8) 重置"): unread, the refusal rested the
 	// whole account a quarter of an hour as out of quota.
 	resetsWhen = lazyre.New(`(?i)(?:\bresets? at|将在|将于)\s*(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2}):(\d{2})\s*[(（]?\s*(?:(?:UTC|GMT)([+-])(\d{1,2})(?::?(\d{2}))?|([+-])(\d{2})(\d{2}) (?-i:[A-Z]{2,5}))\s*[)）]?(?:\s*(?:重置|[,.;，。；]))`)
+	// resetsDated: a refusal that writes when it is back as a date and a
+	// time of day in UTC, the date in words or as digits: Token Harbor's
+	// "Your next rolling 7-day period starts on 8 Dec 2026 at 12:56 UTC"
+	// (Boss_Xiaoyin on X), "resets on December 8, 2026 at 12:56 UTC",
+	// "renews on 2026-12-08 12:56 UTC". Only beside a word for coming
+	// back (resets, renews, refreshes, or a period, window, allowance,
+	// quota, limit or cycle that starts or begins), and only with UTC,
+	// GMT or Z after the time, with or without an offset after it: a date
+	// in passing, or a time with no zone, is no reset (resetsWhen). Like
+	// resetsWhen, the zone must be followed by something (a full stop, a
+	// quote), so a refusal cut short after "UTC" or in "UTC+8" is not read
+	// as UTC.
+	resetsDated = lazyre.New(`(?i)\b(?:resets?|renews?|refresh(?:es)?|(?:period|window|allowance|quota|limit|cycle)\s+(?:starts?|begins?))\s+(?:on|at)\s+(?:(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?,?\s+)?(?:(\d{1,2})\s+([a-z]{3,9})\.?,?\s+(\d{4})|([a-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})|(\d{4})-(\d{1,2})-(\d{1,2}))(?:\s*,?\s*at\s+|\s*,\s*|\s+|T)(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(?:UTC|GMT|Z)\b(?:\s*([+-])(\d{1,2})(?::?(\d{2}))?)?[^\w+\-:]`)
 	// monthlyWords: a refusal that says the allowance it used up is a
 	// month's, as Ark's does ("You have exceeded the monthly usage quota")
 	// and Zhipu's 1310 ("Weekly/Monthly Limit Exhausted"): the reset time
@@ -431,6 +455,11 @@ var (
 	// the model's, and the model alone rests
 	claudeFamilyWords = lazyre.New(`(?:hit|reached) your ([a-z][a-z0-9.]*) limit`)
 	otherModels       = lazyre.New(`(?i)switch(?:ing)? to (?:the )?other models?|切换(?:到)?其他模型`)
+	// paidModelOffered: a refusal of a free model's allowance that points
+	// to the paid one on the same key: Token Harbor's "Use the paid model
+	// 'deepseek-v4.1-flash' to keep going" (Boss_Xiaoyin on X). The free
+	// model's allowance is spent, not the key: the free model alone rests.
+	paidModelOffered = lazyre.New(`(?i)\b(?:use|switch to|try) (?:the|a) paid model\b`)
 	// words of a window that counts every model of a Claude account
 	claudeWindowWords = lazyre.New(`5.?hour|five.?hour|session|weekly|7.?day|seven.?day|usage limit|your limit|organization|overage|extra usage`)
 	// modelCooling is a relay that pools credentials per model saying
@@ -517,6 +546,11 @@ const (
 	// failOffline: this computer had no network (offline.go) — nothing
 	// reached the vendor, so the next one is asked, and nobody rests
 	failOffline = "offline"
+	// failUnreached: a subscription account's request got no reply, its
+	// connection to the vendor's host broken or never made (unreached.go)
+	// — the way there failed, not the account, so nobody rests; the same
+	// one is asked again once, then those that go another way
+	failUnreached = "unreached"
 	// failOverflow: the conversation is too long for the member's model
 	// (#700) — another member, with room for it, is asked, and nobody rests
 	failOverflow = "overflow"
@@ -562,7 +596,15 @@ var proxyDown = lazyre.New(`proxyconnect |socks connect `)
 // is dead, and the vendor never read a request it could answer. netproxy's
 // recordError reads the same words from an error to speak HTTP/1.1 to the
 // host after one.
-var recordWords = lazyre.New(`bad record MAC|received record with version|oversized record received`)
+//
+// A plugin's fetch says the same in Bun's words: from Bun 1.4.4 any TLS
+// error on a connection, a record mangled mid-reply as much as a server
+// that doesn't speak TLS, is "EPROTO: The TLS handshake failed. Does the
+// server speak TLS on this port?", where 1.4.3 said ECONNRESET. A Devin
+// reply broken off so (buaoye on Discord) rested the account as its own
+// failure. Node says EPROTO for a TLS record error too; Go never does, so
+// recordError needs no such word.
+var recordWords = lazyre.New(`bad record MAC|received record with version|oversized record received|\bEPROTO\b`)
 
 // wordsOf is catalog.Words: an error body as its words are matched, with
 // the strings of a JSON body that escapes what isn't ASCII decoded (#1669).
@@ -642,7 +684,7 @@ func failure(status int, body []byte) string {
 	case status == 402, creditWords.Match(body) && (status != 429 || brokeWords.Match(body)),
 		bodyHas(body, "insufficient_quota") && !minuteRate(body):
 		return failCredit
-	case status == 429 && (resetsWhen.Match(body) || zhipuResets.Match(body)):
+	case status == 429 && (resetsWhen.Match(body) || zhipuResets.Match(body) || resetsDated.Match(body)):
 		// out until the time it names, in whichever language it said so:
 		// WorkBuddy's Chinese refusal read as out of quota (用量), its
 		// English one as a rate limit, and each rested its own fallback
@@ -651,7 +693,9 @@ func failure(status int, body []byte) string {
 		// rate_limit_error, "[1308][已达到 5 小时的使用上限。您的限额将在 …
 		// 重置。]" read as a rate limit, so no reading of the key's windows
 		// lifted it, and a window reset on Zhipu's side was refused here
-		// till the old time (#3013, ColinWOoOOooo on X)
+		// till the old time (#3013, ColinWOoOOooo on X). A date written
+		// in words too (resetsDated): Token Harbor's "period starts on 8 Dec
+		// 2026 at 12:56 UTC" read as a minute's rate limit (Boss_Xiaoyin)
 		return failQuota
 	case status == 429 && minuteRate(body):
 		// a limit per minute, whatever it calls itself: back in a
@@ -740,7 +784,13 @@ func failureOf(c candidate, status int, body []byte) string {
 	if grokBalanceOut(c.p, status, body) {
 		return failQuota
 	}
-	return failure(status, body)
+	f := failure(status, body)
+	if f == failOther && unreached(c, status, body) {
+		// no reply from the account's host: the way there, not the
+		// account (unreached.go)
+		return failUnreached
+	}
+	return f
 }
 
 // Grok Build's 402 for a plan's allowance spent says "Grok Build usage
@@ -1602,7 +1652,7 @@ func longestSaid(body []byte) time.Duration {
 func resetsWritten(body []byte, now time.Time) time.Duration {
 	m := resetsWhen.FindSubmatch(wordsOf(body))
 	if m == nil {
-		return 0
+		return resetsOnDate(body, now)
 	}
 	// the offset after UTC or GMT, else as Go prints it (Ark's +0800 CST)
 	sign, oh, om := m[7], m[8], m[9]
@@ -1630,6 +1680,67 @@ func resetsWritten(body []byte, now time.Time) time.Duration {
 	}
 	if w := t.Sub(now); w > 0 && w <= longestSaid(body) {
 		return w
+	}
+	return 0
+}
+
+// resetsOnDate is how long until the date and time a refusal writes
+// (resetsDated), in UTC and the offset after it, if any. Zero when there is
+// none, its month isn't one, it isn't a real date, it has passed, or it is
+// further off than longestSaid: the rest is then what it would have been
+// without it, never "forever".
+func resetsOnDate(body []byte, now time.Time) time.Duration {
+	m := resetsDated.FindSubmatch(wordsOf(body))
+	if m == nil {
+		return 0
+	}
+	num := func(g []byte) int {
+		n, _ := strconv.Atoi(string(g))
+		return n
+	}
+	var y, mo, d int
+	switch {
+	case len(m[3]) > 0: // 8 Dec 2026
+		y, mo, d = num(m[3]), monthNamed(m[2]), num(m[1])
+	case len(m[6]) > 0: // Dec 8, 2026
+		y, mo, d = num(m[6]), monthNamed(m[4]), num(m[5])
+	default: // 2026-12-08
+		y, mo, d = num(m[7]), num(m[8]), num(m[9])
+	}
+	h, mi, sec := num(m[10]), num(m[11]), num(m[12])
+	offH, offM := num(m[14]), num(m[15])
+	if mo == 0 || offH > 14 || offM > 59 {
+		return 0
+	}
+	off := offH*3600 + offM*60
+	if string(m[13]) == "-" {
+		off = -off
+	}
+	t := time.Date(y, time.Month(mo), d, h, mi, sec, 0, time.FixedZone("", off))
+	// a date time.Date had to carry over (31 Feb, 24:61) isn't one
+	if t.Year() != y || int(t.Month()) != mo || t.Day() != d || t.Hour() != h || t.Minute() != mi || t.Second() != sec {
+		return 0
+	}
+	if w := t.Sub(now); w > 0 && w <= longestSaid(body) {
+		return w
+	}
+	return 0
+}
+
+// monthNamed is the month an English name or its abbreviation of three
+// letters or more names ("Dec", "Sept", "December"), else 0.
+func monthNamed(w []byte) int {
+	name := strings.ToLower(strings.TrimSuffix(string(w), "."))
+	if len(name) < 3 {
+		return 0
+	}
+	if name == "sept" {
+		return 9
+	}
+	for mo := time.January; mo <= time.December; mo++ {
+		if strings.HasPrefix(strings.ToLower(mo.String()), name) {
+			return int(mo)
+		}
 	}
 	return 0
 }
@@ -1695,6 +1806,14 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 		// this computer had no network: the provider is as good as it
 		// was, and is asked again once the network is back (offline.go)
 		return Rest{Why: failOffline, Status: status, By: "off", Until: now}
+	}
+	if why == failUnreached {
+		// a subscription account's request got no reply from its
+		// vendor's host (unreached.go): every account of it goes the same
+		// way and would have failed the same. Rested, each one asked in
+		// turn sat out a minute and more for the network's doing (Conan
+		// on Discord: six ChatGPT Team accounts "502 · failed" on EOF)
+		return Rest{Why: failUnreached, Status: status, By: "off", Until: now}
 	}
 	if lanUnreached(c, status, body) {
 		// a Remote magpie on a network this computer isn't on now: it
@@ -1783,10 +1902,11 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 	// account's fault (vendorOverloaded)
 	overloaded := why == failOther && !unserved && c.model != "" && vendorOverloaded(status, body)
 	r := Rest{Why: why, Status: status, By: "cooldown", Error: restError(status, body)}
-	if hint := c.p.NoCreditHint(status, body); hint != "" {
+	if hint := c.p.RefusalHint(status, body); hint != "" {
 		// a key at Anthropic's own API out of its organization's
-		// credit: the key's row says what that means, after the
-		// vendor's words (provider.NoCreditHint)
+		// credit, or a ClinePass key Cline doesn't take: the key's row
+		// says what that means, after the vendor's words
+		// (provider.RefusalHint)
 		r.Error += " — " + hint
 	}
 	// out of allowance or credit for as long as magpie guessed: the vendor
@@ -2079,6 +2199,11 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 	// models is the model's limit: the others still answer (WorkBuddy's
 	// "您也可以切换其他模型继续使用", #1669)
 	if pooled || unserved || modelBackoff || windowModel || overloaded || why == failQuota && resetsWhen.Match(wordsOf(body)) && otherModels.Match(wordsOf(body)) {
+		id = c.restID()
+	}
+	// a free model's allowance spent, the key's paid model offered, is the
+	// free model's (Token Harbor, Boss_Xiaoyin on X)
+	if why == failQuota && paidModelOffered.Match(wordsOf(body)) {
 		id = c.restID()
 	}
 	// Cline's daily limit of one free model is that model's: its others,
@@ -2653,7 +2778,9 @@ func (c candidate) allowance() (provider.Allowance, bool) {
 func keepRetry(dst, src http.Header, body []byte) {
 	for k, vs := range src {
 		l := strings.ToLower(k)
-		if l == "retry-after" || strings.Contains(l, "ratelimit") && strings.Contains(l, "reset") {
+		// retry-after-ms too, which OpenCode's gateway can send and
+		// OpenCode reads first (retryAfterSaid)
+		if l == "retry-after" || l == "retry-after-ms" || strings.Contains(l, "ratelimit") && strings.Contains(l, "reset") {
 			dst[k] = vs
 		}
 	}
@@ -2769,7 +2896,16 @@ func retryAfter(h http.Header, now time.Time) time.Duration {
 // longest wait: the time a limit's notice is shown till (limitEnd).
 func retryAfterSaid(h http.Header, now time.Time) time.Duration {
 	var d time.Duration
-	if v := h.Get("Retry-After"); v != "" {
+	// retry-after-ms first, as OpenCode's client reads its gateway's
+	// refusals (packages/ai/src/route/executor.ts, retryAfterMs, v2.4.4)
+	// and OpenAI's and Anthropic's SDKs read theirs: a free model Zen
+	// refused for 90 seconds rested 15 minutes (CorrectRoad on X)
+	if v := h.Get("Retry-After-Ms"); v != "" {
+		if n, err := strconv.ParseFloat(v, 64); err == nil && n > 0 && !math.IsInf(n, 0) {
+			d = time.Duration(min(n, float64(math.MaxInt64/int64(time.Millisecond))) * float64(time.Millisecond))
+		}
+	}
+	if v := h.Get("Retry-After"); v != "" && d <= 0 {
 		if n, err := strconv.ParseFloat(v, 64); err == nil {
 			d = time.Duration(n * float64(time.Second))
 		} else if t, err := http.ParseTime(v); err == nil {

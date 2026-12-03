@@ -275,6 +275,7 @@ func libraryRoutes(mux *http.ServeMux, w Windows) {
 	browserRoutes(mux, w)
 	memoryRoutes(mux)
 	memoryDistillRoutes(mux)
+	memoryClaudeMemRoutes(mux)
 	memorySemanticRoutes(mux)
 	mux.HandleFunc("GET /api/library", func(rw http.ResponseWriter, r *http.Request) {
 		v, err := libraryRead(nil, r.URL.Query().Get("glance") == "1")
@@ -329,6 +330,19 @@ func libraryRoutes(mux *http.ServeMux, w Windows) {
 			in.IDs = in.IDs[:60]
 		}
 		writeJSON(rw, library.SkillsAbout(in.IDs))
+	})
+	// the descriptions a page shows, in its language: "" for each that
+	// isn't translated yet (library.TranslateAbouts)
+	mux.HandleFunc("POST /api/library/market/translate", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Lang  string
+			Items []library.TranslateItem
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(rw, r.Body, 1<<20)).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, map[string]any{"texts": library.TranslateAbouts(r.Context(), in.Lang, in.Items)})
 	})
 	mux.HandleFunc("GET /api/library/icon", func(rw http.ResponseWriter, r *http.Request) {
 		b, ct, err := library.Icon(r.URL.Query().Get("u"))

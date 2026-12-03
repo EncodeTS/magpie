@@ -7,22 +7,33 @@ package gateway
 // (holdWriter.review), shown to the reviewer with the conversation, and
 // one the reviewer judges wrong or unfinished fails as reviewRedo: the
 // reviewer's candidates are asked next, nobody rests, and the rest of the
-// turn goes to the reviewer first (redoneTurns). A reply that calls a tool
+// turn goes to the reviewer first (reviewedTurns). A reply that calls a tool
 // goes on as it comes from its first call, so only the turn's last
-// request, the answer, waits on the review.
+// request, the answer, waits on the review. A turn of reviewStall steps
+// is checked once for a stall: its next reply is held whole whatever it
+// is, and one the reviewer finds stuck is taken by the reviewer.
 //
 // The review fails open: a reviewer that can't be asked, or answers
 // neither APPROVE nor REDO, lets the answer through as it would have gone.
+//
+// What a review costs is bounded as Switchyard bounds its gate's: only a
+// turn of work is reviewed, one whose answer comes after reviewLeast tool
+// results, and a turn once (reviewedIn); the conversation the reviewer
+// reads is cut in the middle to reviewMost tokens, or to what its window
+// takes (reviewRoom, reviewCut).
 
 import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -34,8 +45,12 @@ import (
 // reviewer for.
 const ReviewAgent = "magpie-review/1"
 
-// reviewRedo opens what an answer the reviewer sent back failed with.
-const reviewRedo = "the group's reviewer asked for another answer"
+// reviewRedo opens what an answer the reviewer sent back failed with, and
+// reviewStuck a step of work it found stuck (stallFor).
+const (
+	reviewRedo  = "the group's reviewer asked for another answer"
+	reviewStuck = "the group's reviewer found the work stuck"
+)
 
 // reviewerAsk is what the reviewer is asked after the conversation and the
 // answer. It goes to a vendor, so it names nobody.
@@ -64,47 +79,147 @@ func ownReview(r *http.Request) bool {
 	return ownAsked(r)
 }
 
-// redoneTurns keeps, for each conversation of a group (ruleKey), the turn
-// whose answer the reviewer sent back: the rest of that turn goes to the
-// reviewer first, as a turn moved up stays on the strong member.
-var redoneTurns = struct {
-	sync.Mutex
-	m map[string]redoneTurn
-}{m: map[string]redoneTurn{}}
+// reviewLeast is the fewest tool results a turn's answer comes after for
+// it to be reviewed: an answer to a question, or one after a look or two,
+// goes as it comes, streamed. Switchyard's gate_min_tool_results, at the 3
+// it benchmarked best with.
+const reviewLeast = 3
 
-type redoneTurn struct {
+// reviewStall is how many steps (turnRounds) a turn's work takes before the
+// reviewer checks it once for a stall: its next reply is held whole, tool
+// calls and all, and the reviewer reads it as the next step (stallFor). A
+// weak member going round in circles never reaches an answer to review.
+// Switchyard's gate_stall_turns, at the 30 it benchmarked best with.
+const reviewStall = 30
+
+// reviewMost is the most tokens of the conversation a reviewer is shown:
+// its task and its latest work, the middle left out (reviewCut), as
+// Switchyard's transcript_max_chars keeps it. Past that a review costs
+// more than a weak member's answer is worth reading for.
+const reviewMost = 100_000
+
+// reviewedTurns keeps, for each conversation of a group (ruleKey), the
+// turn the reviewer read: a turn's answer is reviewed once, its work is
+// checked for a stall once (reviewStall), and the rest of one the
+// reviewer sent back goes to the reviewer first, as a turn moved up stays
+// on the strong member.
+var reviewedTurns = struct {
+	sync.Mutex
+	m map[string]reviewedTurn
+}{m: map[string]reviewedTurn{}}
+
+type reviewedTurn struct {
 	turn int
-	at   time.Time
+	// open is what the turn began with (turnOpening): a conversation the
+	// agent compacted counts its turns afresh, and its turn of the same
+	// number is another one
+	open   string
+	answer bool // an answer of it was reviewed
+	stall  bool // its work was checked for a stall
+	redo   bool // the reviewer sent an answer or a step of it back
+	at     time.Time
 }
 
-// redoneLife is how long a sent-back turn is kept after its last
-// request: a conversation left that long begins its next turn afresh.
-const redoneLife = 2 * time.Hour
+// What the reviewer read of a turn (noteReviewed).
+const (
+	reviewedAnswer = "answer"
+	reviewedStall  = "stall"
+)
 
-// redone says whether key's turn had its answer sent back, and keeps it
-// for another redoneLife.
-func redone(key string, turn int, now time.Time) bool {
-	redoneTurns.Lock()
-	defer redoneTurns.Unlock()
-	t, ok := redoneTurns.m[key]
-	if !ok || t.turn != turn || now.Sub(t.at) > redoneLife {
-		return false
+// reviewedLife is how long a reviewed turn is kept after its last
+// request: a conversation left that long begins its next turn afresh.
+const reviewedLife = 2 * time.Hour
+
+// reviewedOf is key's turn as kept, and keeps it for another reviewedLife;
+// the zero reviewedTurn for one the reviewer read nothing of.
+func reviewedOf(key string, turn int, open string, now time.Time) reviewedTurn {
+	reviewedTurns.Lock()
+	defer reviewedTurns.Unlock()
+	t, ok := reviewedTurns.m[key]
+	if !ok || t.turn != turn || t.open != open || now.Sub(t.at) > reviewedLife {
+		return reviewedTurn{}
 	}
 	t.at = now
-	redoneTurns.m[key] = t
-	return true
+	reviewedTurns.m[key] = t
+	return t
 }
 
-// noteRedone keeps that key's turn had its answer sent back.
-func noteRedone(key string, turn int, now time.Time) {
-	redoneTurns.Lock()
-	defer redoneTurns.Unlock()
-	for k, t := range redoneTurns.m {
-		if now.Sub(t.at) > redoneLife {
-			delete(redoneTurns.m, k)
+// noteReviewed keeps that the reviewer read key's turn's answer, or
+// checked its work for a stall (what), and whether it sent it back (redo).
+func noteReviewed(key string, turn int, open, what string, redo bool, now time.Time) {
+	reviewedTurns.Lock()
+	defer reviewedTurns.Unlock()
+	for k, t := range reviewedTurns.m {
+		if now.Sub(t.at) > reviewedLife {
+			delete(reviewedTurns.m, k)
 		}
 	}
-	redoneTurns.m[key] = redoneTurn{turn: turn, at: now}
+	t, ok := reviewedTurns.m[key]
+	if !ok || t.turn != turn || t.open != open {
+		t = reviewedTurn{turn: turn, open: open}
+	}
+	switch what {
+	case reviewedAnswer:
+		t.answer = true
+	case reviewedStall:
+		t.stall = true
+	}
+	t.redo = t.redo || redo // a sent-back turn stays sent back
+	t.at = now
+	reviewedTurns.m[key] = t
+}
+
+// turnOpening tells req's turn, begun at at (turnBegun), from another of
+// the same number: a hash of what the user said as it began (userSaid),
+// or of its images when they said only those. An agent that compacts the
+// conversation numbers its turns from one again; the words that began
+// the turn stay as they were while it goes on.
+func turnOpening(req *Request, at turnAt) string {
+	if at.msg >= len(req.Messages) {
+		return ""
+	}
+	m := req.Messages[at.msg]
+	if at.part < len(m.Parts) {
+		m.Parts = m.Parts[at.part:]
+	}
+	h := sha256.New()
+	if said := userSaid(m); said != "" {
+		h.Write([]byte(said))
+	} else {
+		for _, p := range m.Parts {
+			if p.Kind == Image || p.Kind == File {
+				h.Write([]byte(p.URL))
+				h.Write([]byte(p.Data))
+			}
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)[:12])
+}
+
+// turnResults is how many tool results req's turn, begun at at
+// (turnBegun), has had so far.
+func turnResults(req *Request, at turnAt) int {
+	n := 0
+	for i := at.msg; i < len(req.Messages); i++ {
+		for j, p := range req.Messages[i].Parts {
+			if p.Kind == ToolResult && (i > at.msg || j >= at.part) {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// turnRounds is how many replies the assistant has given in req's turn,
+// begun at at, so far: the steps of its work.
+func turnRounds(req *Request, at turnAt) int {
+	n := 0
+	for i := at.msg + 1; i < len(req.Messages); i++ {
+		if req.Messages[i].Role == "assistant" {
+			n++
+		}
+	}
+	return n
 }
 
 // reviewerFirst puts the candidates of the group's member reviewer ahead
@@ -159,10 +274,199 @@ func finalAnswer(proto provider.Protocol, held []byte) (string, bool) {
 	return said, said != ""
 }
 
+// stepMost is how many runes of a held step the reviewer is shown, each
+// of its texts and calls (stepOf), and stepCallMost each call's arguments.
+const (
+	stepMost     = 8000
+	stepCallMost = 1500
+)
+
+// stepOf reads a held reply in proto as a step of the turn's work: its
+// words, and each tool it calls with what it gives it, one line each, cut
+// to stepMost. false when it is cut short or says nothing.
+func stepOf(proto provider.Protocol, held []byte) (string, bool) {
+	parts, cut := conversationOutput(proto, held)
+	if cut {
+		return "", false
+	}
+	var b strings.Builder
+	for _, p := range parts {
+		switch p.Kind {
+		case "text":
+			if t := strings.TrimSpace(p.Text); t != "" {
+				b.WriteString(cutMiddle(t, stepMost/2, stepMost/2))
+				b.WriteString("\n")
+			}
+		case "tool_use":
+			fmt.Fprintf(&b, "[calls %s: %s]\n", cmp.Or(p.Name, "a tool"), cutMiddle(strings.TrimSpace(p.Text), stepCallMost/2, stepCallMost/2))
+		}
+	}
+	step := strings.TrimSpace(b.String())
+	return cutMiddle(step, stepMost/2, stepMost/2), step != ""
+}
+
+// stallAsk is what the reviewer is asked of a turn's next step after the
+// conversation. It goes to a vendor, so it names nobody.
+const stallAsk = "The assistant has taken many steps on the user's latest request above. Its next step is below. Judge only whether the work is still making progress toward what the user asked, or is stuck: repeating the same calls, going round in circles, or drifting away from the request. Reply with a single line: APPROVE if it is making progress, or REDO: followed by what is going wrong, in one or two sentences. Do not call tools and do not take the step yourself.\n\n<next_step>\n%s\n</next_step>"
+
+// stallFor is the request the reviewer is asked to check a turn's work
+// for a stall: the conversation as the agent sent it, cut to about most
+// tokens (reviewCut), and the step it would take next in the ask.
+func stallFor(q *Request, step string, most int) *Request {
+	return reviewCut(consultFor(q, nil, fmt.Sprintf(stallAsk, step), reviewMaxTokens), most, false)
+}
+
 // reviewFor is the request the reviewer is asked: the conversation as the
-// agent sent it, the answer after it, and the ask (consultFor).
-func reviewFor(q *Request, answer string) *Request {
-	return consultFor(q, []Part{{Kind: Text, Text: answer}}, reviewerAsk, reviewMaxTokens)
+// agent sent it, cut to about most tokens (reviewCut), the answer after
+// it, and the ask (consultFor).
+func reviewFor(q *Request, answer string, most int) *Request {
+	return reviewCut(consultFor(q, []Part{{Kind: Text, Text: answer}}, reviewerAsk, reviewMaxTokens), most, true)
+}
+
+// reviewCutNote stands where reviewCut left the middle of a conversation
+// out. It goes to a vendor, so it names nobody.
+const reviewCutNote = "[The middle of this conversation is left out here.]"
+
+// reviewCut is c, a review to ask, with its conversation cut to about
+// most tokens (estimate) in the middle: its head, the messages before the
+// first answer, where agents put the task, and as many of its latest
+// messages as fit, from an answer on, so every tool result kept has its
+// call. No part of it takes more than a quarter of most (reviewParts): a
+// file read whole beside the answer leaves room for the rest. The ask,
+// and the answer under review (answer: the last assistant message), are
+// kept whatever they take; a note says where the middle was. c as it is
+// when it fits, or nothing can go.
+func reviewCut(c *Request, most int, answer bool) *Request {
+	if most <= 0 || estimate(c) <= most {
+		return c
+	}
+	c = reviewParts(c, max(most/4, 1), answer)
+	total := estimate(c)
+	if total <= most {
+		return c
+	}
+	msgs := c.Messages
+	head := 0
+	for head < len(msgs) && msgs[head].Role != "assistant" {
+		head++
+	}
+	last := -1 // the last answer: the one under review
+	for i := len(msgs) - 1; i >= head; i-- {
+		if msgs[i].Role == "assistant" {
+			last = i
+			break
+		}
+	}
+	if head == 0 || last <= head {
+		return c
+	}
+	size := func(ms []Message) int { return estimate(&Request{Messages: ms}) }
+	room := most - (total - size(msgs)) - size(msgs[:head]) - tokensOf(reviewCutNote)
+	from := last
+	for i := last - 1; i > head; i-- {
+		if msgs[i].Role != "assistant" {
+			continue
+		}
+		if size(msgs[i:]) > room {
+			break
+		}
+		from = i
+	}
+	out := *c
+	out.Messages = make([]Message, 0, head+len(msgs)-from)
+	out.Messages = append(out.Messages, msgs[:head]...)
+	end := &out.Messages[head-1]
+	end.Parts = append(slices.Clone(end.Parts), Part{Kind: Text, Text: reviewCutNote})
+	out.Messages = append(out.Messages, msgs[from:]...)
+	return &out
+}
+
+// reviewPartNote stands where reviewParts left the middle of a part out.
+// It goes to a vendor, so it names nobody.
+const reviewPartNote = "\n[…]\n"
+
+// reviewParts is c with each of its texts, tool results and calls' inputs
+// cut in the middle to about per tokens, but the ask (the last part) and,
+// when answer, the answer under review (the last assistant message). c's
+// own messages and parts are left as they were.
+func reviewParts(c *Request, per int, answer bool) *Request {
+	keep := -1
+	if answer {
+		for i := len(c.Messages) - 1; i >= 0; i-- {
+			if c.Messages[i].Role == "assistant" {
+				keep = i
+				break
+			}
+		}
+	}
+	shorten := func(text string) (string, bool) {
+		n := tokensOf(text)
+		if n <= per {
+			return text, false
+		}
+		r := []rune(text)
+		k := max(len(r)*per/n-len(reviewPartNote), 2)
+		return string(r[:k/2]) + reviewPartNote + string(r[len(r)-(k-k/2):]), true
+	}
+	var msgs []Message
+	for i, m := range c.Messages {
+		if i == keep {
+			continue
+		}
+		for j, p := range m.Parts {
+			if i == len(c.Messages)-1 && j == len(m.Parts)-1 {
+				break // the ask
+			}
+			cut := p
+			changed := false
+			switch p.Kind {
+			case Text, ToolResult, Thinking:
+				cut.Text, changed = shorten(p.Text)
+			case ToolCall:
+				if t, ok := shorten(string(p.Args)); ok {
+					// still an object: a call's input is one
+					cut.Args, _ = json.Marshal(map[string]string{"input": t})
+					changed = true
+				}
+			}
+			if !changed {
+				continue
+			}
+			if msgs == nil {
+				msgs = slices.Clone(c.Messages)
+			}
+			if &msgs[i].Parts[0] == &c.Messages[i].Parts[0] {
+				msgs[i].Parts = slices.Clone(m.Parts)
+			}
+			msgs[i].Parts[j] = cut
+		}
+	}
+	if msgs == nil {
+		return c
+	}
+	out := *c
+	out.Messages = msgs
+	return &out
+}
+
+// reviewRoom is the most tokens of a conversation the group's reviewer is
+// shown: reviewMost, or less when the least window of its candidates is
+// known, with room for its verdict and for an estimate (len/4) that
+// counts a CJK character as less than the token it is.
+func reviewRoom(cs []candidate, reviewer string) int {
+	window := 0
+	for _, c := range cs {
+		if c.member != reviewer {
+			continue
+		}
+		if n := contextOf(c.p, c.model); n > 0 && (window == 0 || n < window) {
+			window = n
+		}
+	}
+	if window == 0 {
+		return reviewMost
+	}
+	return max(min(reviewMost, window*6/10-reviewMaxTokens), 1)
 }
 
 // reviewVerdict reads the reviewer's reply: redo, and why, when it sent the
@@ -183,13 +487,13 @@ func reviewVerdict(said string) (redo bool, why string) {
 	return false, ""
 }
 
-// review asks the group's reviewer, model, whether answer answers q. It
-// fails open: an error lets the answer go.
-func (s *Server) review(ctx context.Context, q *Request, answer, model string) (redo bool, why string, err error) {
+// review asks the group's reviewer, model, the review c (reviewFor,
+// stallFor). It fails open: an error lets the reply go.
+func (s *Server) review(ctx context.Context, c *Request, model string) (redo bool, why string, err error) {
 	ctx, cancel := context.WithTimeout(ctx, reviewWait)
 	defer cancel()
 	began := time.Now()
-	body := buildAnthropic(reviewFor(q, answer), model)
+	body := buildAnthropic(c, model)
 	r, err := http.NewRequestWithContext(ownAsk(ctx), http.MethodPost, "http://magpie/v1/messages", nil)
 	if err != nil {
 		return false, "", err
@@ -206,7 +510,7 @@ func (s *Server) review(ctx context.Context, q *Request, answer, model string) (
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code >= 300 {
 		err = fmt.Errorf("%s: %d %s", model, w.Code, provider.APIError(w.Body.Bytes(), http.StatusText(w.Code)))
-		log.Printf("review: asking %s failed in %s, the answer goes as it is: %s", model, time.Since(began).Round(time.Millisecond), logSafe(err.Error()))
+		log.Printf("review: asking %s failed in %s, the reply goes as it is: %s", model, time.Since(began).Round(time.Millisecond), logSafe(err.Error()))
 		return false, "", err
 	}
 	var said bytes.Buffer

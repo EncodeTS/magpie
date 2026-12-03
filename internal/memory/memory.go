@@ -59,6 +59,22 @@ const (
 // "project:" and its key (ProjectOf), an agent's "agent:" and its id.
 const Global = "global"
 
+// GlobalKinds are the kinds a new memory with no scope given holds
+// everywhere: who the user is and how they want things. The others hold
+// in the project they were saved in. memory_save, memdistill and the
+// Memory tab's Add (from /api/memory) all default this way (#8188).
+var GlobalKinds = []string{Profile, Preference, Rule}
+
+// DefaultScope is where a new memory of kind goes when no scope is given:
+// everywhere for GlobalKinds, else p's scope. With no project it holds
+// everywhere.
+func DefaultScope(kind string, p *Project) string {
+	if s := ScopeOf(p); s != "" && !slices.Contains(GlobalKinds, kind) {
+		return s
+	}
+	return Global
+}
+
 // MaxText is the longest a memory's text may be: one fact, not a document.
 const MaxText = 2000
 
@@ -309,7 +325,9 @@ func norm(s string) string {
 //
 // One distilled from a conversation (FromInferred) is not added when the
 // user threw the same text away before (dismissed), or set it aside in
-// that scope: m is nil then, or the one set aside, and added false.
+// that scope: m is nil then, or the one set aside, and added false. One
+// that is waiting To review, distilled, gets the source once a session
+// (Confirms), and is in use once Confirms sessions proposed it (#8712).
 func Save(in Input, origin string, src *Source, proj *Project) (m *Memory, added bool, err error) {
 	t := now()
 	m = &Memory{Kind: Fact, Scope: Global, Origin: origin, Status: Active, Created: t, Updated: t}
@@ -362,7 +380,15 @@ func Save(in Input, origin string, src *Source, proj *Project) (m *Memory, added
 			if o.Status == Candidate && m.Status == Active {
 				o.Status = Active
 			}
+			if origin == FromInferred && o.Origin == FromInferred {
+				// a session read again proposes what it did before: one
+				// source a session, so it confirms nothing by itself
+				m.Sources = slices.DeleteFunc(m.Sources, func(s Source) bool { return fromSession(o.Sources, s) })
+			}
 			o.Sources = keepSources(append(o.Sources, m.Sources...))
+			if origin == FromInferred && o.Origin == FromInferred && o.Status == Candidate && sessionsOf(o.Sources) >= Confirms {
+				o.Status = Active
+			}
 			o.Updated = t
 			if origin == FromUser {
 				o.Edited = t
@@ -384,6 +410,30 @@ func Save(in Input, origin string, src *Source, proj *Project) (m *Memory, added
 		return nil, false, err
 	}
 	return m, added, nil
+}
+
+// Confirms is how many conversations must propose a distilled memory for
+// it to be in use without the user keeping it: a second one saying the
+// same is what tells a fact from one remark (#8712).
+const Confirms = 2
+
+// fromSession says s is from a session one of ss is from.
+func fromSession(ss []Source, s Source) bool {
+	if s.Session == "" {
+		return false
+	}
+	return slices.ContainsFunc(ss, func(o Source) bool { return o.Agent == s.Agent && o.Session == s.Session })
+}
+
+// sessionsOf counts the sessions ss come from.
+func sessionsOf(ss []Source) int {
+	seen := map[string]bool{}
+	for _, s := range ss {
+		if s.Session != "" {
+			seen[s.Agent+"/"+s.Session] = true
+		}
+	}
+	return len(seen)
 }
 
 // errSkip ends a change without writing it.
@@ -476,9 +526,10 @@ func editIn(f *file, m *Memory, in Input, byUser bool) error {
 // passed over; n is how many were changed, and none found is ErrNotFound.
 // A status that isn't one changes nothing.
 func SetStatus(status string, ids ...string) (n int, err error) {
+	picked := setOf(ids)
 	err = change(func(f *file) error {
 		for _, m := range f.Memories {
-			if !slices.Contains(ids, m.ID) {
+			if !picked[m.ID] {
 				continue
 			}
 			if err := editIn(f, m, Input{Status: &status}, true); err != nil {
@@ -497,6 +548,16 @@ func SetStatus(status string, ids ...string) (n int, err error) {
 	return n, err
 }
 
+// setOf is ids as a set: the Memory tab's Select sends every memory
+// listed, and a list scanned once a memory took 18,750 × 18,750 compares.
+func setOf(ids []string) map[string]bool {
+	s := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		s[id] = true
+	}
+	return s
+}
+
 // Forget sets the memory with id aside (archived): out of searches and
 // digests, kept to be brought back.
 func Forget(id string) (*Memory, error) {
@@ -506,10 +567,11 @@ func Forget(id string) (*Memory, error) {
 
 // Remove deletes the memories with ids for good.
 func Remove(ids ...string) error {
+	picked := setOf(ids)
 	return change(func(f *file) error {
 		n := len(f.Memories)
 		f.Memories = slices.DeleteFunc(f.Memories, func(m *Memory) bool {
-			if slices.Contains(ids, m.ID) {
+			if picked[m.ID] {
 				f.leaves(m, ByYou)
 				dismiss(f, m)
 				removed(f, m.ID)

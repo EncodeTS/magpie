@@ -68,6 +68,7 @@ func TestQuotaSpanCarriesEveryWindowField(t *testing.T) {
 		"trayKind":    "the GUI's menu bar picker (gui.withTrayKinds)",
 		"trayExtra":   "the GUI's menu bar picker (gui.withTrayKinds)",
 		"heldBy":      "the GUI's all-accounts sum (WithHeldWindows)",
+		"modelsOff":   "the GUI's Overview and menu bar, by this magpie's account lists (WithModelsOff)",
 		"alertAt":     "the usage alert's own share (dueAlerts)",
 		"cumulative":  "the local cumulative usage recorder (noteQuotaAmounts)",
 		"amountTrend": "the GUI's cumulative usage curve (WithQuotaAmountHistory)",

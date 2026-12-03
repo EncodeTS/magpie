@@ -146,6 +146,7 @@ func TestSettingsSaveKeepsWhatItDoesNotSend(t *testing.T) {
 		ModelSystemPrompts:   map[string]string{"p/m": "Answer in Chinese."},
 		ModelTiers:           map[string]string{"p/m": "ultrafast"},
 		ModelUpstreams:       map[string]string{"p/m": "deepinfra/fp4"},
+		ModelProxies:         map[string]string{"p/m": "direct"},
 		ModelEffortOverrides: map[string][]string{"p/m": {"low", "high"}},
 		ModelFastOffered:     map[string]bool{"p/m": true},
 		RedactRules:          []redact.Rule{{Kind: "prefix", Prefix: "oc_sk_"}},
@@ -172,8 +173,10 @@ func TestSettingsSaveKeepsWhatItDoesNotSend(t *testing.T) {
 		UsageCardsHidden:     []string{"stepfun|balance"},
 		UsageWindowsHidden:   []string{"antigravity|Claude & GPT"},
 		ClientAgents:         map[string]string{"hermes-codex-thread-bridge": "codex"},
+		UsageBound:           map[string]string{"relay-quota": "relay"},
 		PlainNames:           true,
 		PlainOwnNames:        true,
+		IDNames:              true,
 		AgentSuffix:          map[string]string{"pi": "off"},
 		BareModelIDs:         true,
 		CodexAgentsV1:        true,
@@ -266,9 +269,11 @@ func TestSettingsSaveKeepsWhatItDoesNotSend(t *testing.T) {
 	// routes (plugins#1346); a theme save sends the browser's zone and
 	// changes neither time
 	was.ClockZones = map[string]string{settings.ClockBarkDaily: "Asia/Tokyo", settings.ClockCodexWarmOf("me@example.com"): "America/New_York"}
-	// and Telegram, Discord and Pushover theirs (settings/alert-channels)
+	// and Telegram, Discord, Pushover, DingTalk and ServerChan theirs
+	// (settings/alert-channels)
 	was.TelegramToken, was.TelegramChat, was.DiscordWebhook = "1:kept", "12345", "https://discord.com/api/webhooks/1/kept"
 	was.PushoverToken, was.PushoverUser = "aKeptPushoverTokenForTests0001", "uKeptPushoverUserKeyForTest001"
+	was.DingTalkWebhook, was.DingTalkSecret, was.ServerChanKey = "https://oapi.dingtalk.com/robot/send?access_token=kept", "SECkept", "SCT1TkeptSendKey"
 	was.TelegramAPI = "https://tg.example.com/bot-api"
 	// and the update webhook a container calls, its own (settings/update-hook)
 	was.UpdateHook, was.UpdateHookToken = "http://watchtower:8080/v1/update?key=kept", "kept-watchtower-token"

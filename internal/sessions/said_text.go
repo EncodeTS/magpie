@@ -68,6 +68,9 @@ func SaidText(found SaidFound, needle string, how TextHow) string {
 		b.WriteString(ss.Last.Local().Format("2006-01-02 15:04"))
 		fmt.Fprintf(&b, "\n   %s: %s[%s]%s\n", h.Hit.Role, strings.TrimLeft(snipTail(flat(h.Hit.Before), 200), " "), flat(h.Hit.Match), strings.TrimRight(snipHead(flat(h.Hit.After), 300), " "))
 	}
+	if len(found.LeftOut) > 0 {
+		fmt.Fprintf(&b, "\nLeft out: %s, the session this search was run from.", strings.Join(found.LeftOut, ", "))
+	}
 	if found.Cut {
 		fmt.Fprintf(&b, "\nThere may be more: %s, or more words.", how.More)
 	}
@@ -83,12 +86,17 @@ func SaidText(found SaidFound, needle string, how TextHow) string {
 }
 
 // ReadAsk is what part of a session SessionText (and ReadTranscript)
-// gives: from message From on, or, with Find, from a few messages before
-// where those words were said; MaxChars of it at most; each message
-// whole with Whole, else cut to its first partMax characters.
+// gives: from message From on when it was asked for, or, with Find, from
+// a few messages before where those words were said; MaxChars of it at
+// most; each message whole with Whole, else cut to its first partMax
+// characters.
 type ReadAsk struct {
-	Find     string
-	From     int
+	Find string
+	From int
+	// FromSet: From was asked for, 0 too, so it wins over Find. A 0
+	// alone can't say it: --from 0 with --find read from the words
+	// (#8103). A From over 0 counts as asked without it.
+	FromSet  bool
 	MaxChars int
 	Whole    bool
 }
@@ -97,7 +105,7 @@ type ReadAsk struct {
 // at: From when asked, else a few before the first that says Find.
 func readAsked(s Session, ask ReadAsk) (Transcript, int, error) {
 	from := max(ask.From, 0)
-	if needle := NeedleOf(ask.Find); needle != "" && from == 0 {
+	if needle := NeedleOf(ask.Find); needle != "" && !ask.FromSet && from == 0 {
 		tr, err := transcriptAt(s, needle, ask.Whole)
 		if err != nil {
 			return tr, 0, err

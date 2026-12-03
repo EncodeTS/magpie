@@ -1205,7 +1205,7 @@ func claudeIn(at place) *Agent {
 			// its group or its provider: Claude Code then runs to the window
 			// it is told (claudeContextEnv), as Codex is (provider.CompactFor,
 			// #1809)
-			if s.CompactAt == 0 && (claudeOwnCompact(path, main) || provider.WindowTyped(main)) {
+			if s.CompactAt == 0 && (claudeOwnCompact(path, main) || provider.WindowTypedFor("claude", main)) {
 				n = 0
 			}
 		}
@@ -1302,31 +1302,23 @@ func claudeIn(at place) *Agent {
 		// each row's label is the model's name as every agent's list calls
 		// it, by the Provider in model names setting (provider.Labels): the
 		// picker took the name alone, so none of the setting's three ways
-		// changed /model (love1sbug on X). A description that would say the
-		// provider the label already says is left "via magpie".
+		// changed /model (love1sbug on X). Its description is what the
+		// label doesn't say (pickerNote).
 		labels := listLabels("claude")
 		rows := []any{}
+		via := viaMagpieShared(at.list("claude"), "")
+		alike := map[string]int{}
+		for _, o := range via {
+			alike[cmp.Or(labels[o.Ref], o.Label, o.Value)]++
+		}
 		// named is the label and description of o's row
 		named := func(o Option) (label, note string) {
-			label, note = cmp.Or(labels[o.Ref], o.Label, o.Value), o.Note
-			// a subscription's note is its account alone, so a label left
-			// without its provider (Off, or a name the user gave) named
-			// neither in /model; the provider goes before the account then,
-			// as an API key's note says it (#1136, cjyrainbow)
-			if by, ok := strings.CutSuffix(note, " · via magpie"); ok {
-				switch {
-				case label != o.Label && strings.HasSuffix(label, " · "+by):
-					note = "via magpie"
-				case o.Group != "" && o.Group != RoutingGroups && by != o.Group && !strings.HasSuffix(label, " · "+o.Group):
-					note = o.Group + " · " + note
-				}
-			}
-			return label, note
+			label = cmp.Or(labels[o.Ref], o.Label, o.Value)
+			return label, pickerNote(o, label, alike[label] > 1)
 		}
 		sameAs := func(v string, o Option) bool {
 			return claudeSameModel(v, o.Value) || claudeSameModel(v, spell(o.Value))
 		}
-		via := viaMagpieShared(at.list("claude"), "")
 		for _, o := range via {
 			if slices.ContainsFunc(onTier, func(v string) bool { return sameAs(v, o) }) {
 				continue
@@ -1337,7 +1329,7 @@ func claudeIn(at place) *Agent {
 		// a tier's row is named as its model's would be, with the tier
 		for _, t := range tierWords {
 			v := env(tierEnv(t))
-			label, note := v, "via magpie"
+			label, note := v, provider.ViaMagpie
 			if i := slices.IndexFunc(via, func(o Option) bool { return sameAs(v, o) }); i >= 0 {
 				label, note = named(via[i])
 			}
@@ -1523,7 +1515,11 @@ func claudeIn(at place) *Agent {
 		// unless Full window. It is the model's own entry, so Desktop's
 		// models have it with Claude Code itself off magpie too, where
 		// Claude's own models compact as they did
-		work := func(ref string, listed1M bool) int {
+		// typed: the window it is told is one the user set, on the model,
+		// its provider or group, or in this agent's own Context window
+		// (Entry.WindowSet; Claude Desktop's set to 1M still compacted at
+		// 272K, Discord 12-03)
+		work := func(ref string, listed1M, typed bool) int {
 			if n := provider.CompactSet(ref); n > 0 {
 				return n
 			}
@@ -1533,7 +1529,7 @@ func claudeIn(at place) *Agent {
 			if s.CompactAt == 0 && userTop {
 				return 0
 			}
-			if s.CompactAt == 0 && provider.WindowTyped(ref) {
+			if s.CompactAt == 0 && typed {
 				return -1
 			}
 			// a model Desktop lists by its 1M id alone, which the user asked
@@ -1554,7 +1550,7 @@ func claudeIn(at place) *Agent {
 				for _, id := range append([]string{gateway.DesktopID(e)}, again[e.ID]...) {
 					if claudeName(id) == "" {
 						long := gateway.DesktopListed1M(e)
-						models = append(models, claudeBudget{id: id, window: e.Context, long: long, compact: work(e.ID, long && e.Context >= claudeLong), behaves: behaves[id] != ""})
+						models = append(models, claudeBudget{id: id, window: e.Context, long: long, compact: work(e.ID, long && e.Context >= claudeLong, e.WindowSet || provider.WindowTyped(e.ID)), behaves: behaves[id] != ""})
 					}
 				}
 			}
@@ -1578,7 +1574,7 @@ func claudeIn(at place) *Agent {
 				if v == "" || claudeModel(bare) || provider.ClaudeGroup(bare) {
 					continue
 				}
-				models = append(models, claudeBudget{id: spell(v), window: window[bare], long: strings.HasSuffix(v, "[1m]"), compact: work(bare, false)})
+				models = append(models, claudeBudget{id: spell(v), window: window[bare], long: strings.HasSuffix(v, "[1m]"), compact: work(bare, false, provider.WindowTypedFor("claude", bare))})
 			}
 			// the one for every model else, as the variable gave it: none
 			// on a Claude main model, which Anthropic runs to its own

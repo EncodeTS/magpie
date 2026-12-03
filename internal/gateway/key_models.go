@@ -72,7 +72,9 @@ func keyAllows(r *http.Request, p provider.Provider) func(model string) bool {
 // spent limit leaves its models listed, as a spent limit of the whole key
 // does, and a request for one is told why it is refused.
 func keyListHolds(r *http.Request) (access.Identity, bool) {
-	who := access.Caller(r.Context())
+	// the accounts its agent was set to use hold which account serves it,
+	// not the models listed to it (#8635)
+	who := access.Caller(r.Context()).BeforeAgent()
 	who.Spent = nil
 	if !who.Restricted() {
 		return who, false
@@ -630,6 +632,14 @@ func allowedCandidates(who access.Identity, cs []candidate, pl planned, members 
 func accountAllowed(who access.Identity, c candidate) bool {
 	if len(who.Accounts) == 0 {
 		return true
+	}
+	// held to some of a Remote magpie's own accounts: it serves only when
+	// it holds the request to them (passOnHold), which one from before
+	// wouldn't
+	if c.p.IsRemoteMagpie() {
+		if _, held := who.RemoteHeld(c.p.ID); held && !provider.RemoteHolds(context.Background(), c.p) {
+			return false
+		}
 	}
 	return who.AllowsAccount(c.p.ID, c.p.AccountID())
 }

@@ -12,7 +12,6 @@ import (
 // Library (SSNQT on X). A new agent fails TestEveryAgentInLibrary until it
 // gets a target or a line here.
 var noLibrary = map[string]string{
-	"claude-science":    "not looked at (#5897)",
 	"openchamber":       "not looked at (#5897)",
 	"mothx":             "not looked at (#5897)",
 	"penguin":           "not looked at (#5897)",
@@ -35,6 +34,7 @@ var noLibrary = map[string]string{
 	"pencil":            "not looked at (#5897)",
 	"openpencil":        "not looked at (#5897)",
 	"newmax":            "not looked at (#5897)",
+	"popagent":          "has its own MCP servers and skills folder settings, not looked at (#5897)",
 	"raycast":           "not looked at (#5897)",
 	"kirocrew":          "not looked at (#5897)",
 	"t3code":            "not looked at (#5897)",

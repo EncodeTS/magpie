@@ -544,17 +544,22 @@ magpie.plugin("sessions", (ctx) => {
 
   function consentCard() {
     const found = data.reads.found || [];
-    const card = el("div", "sm-consent");
+    // a card as wide as the gateway conversations one under it, its agents
+    // a wrapping row of chips, each with its own switch, the buttons beside
+    // them (under them in a narrow window), as laterCard's
+    const card = el("div", "list sm-consent");
     const title = el("b", "sm-consent-title", t("Show your agents' sessions?"));
     title.id = "smConsentTitle";
     card.setAttribute("role", "group");
     card.setAttribute("aria-labelledby", title.id);
-    card.append(title, el("p", "sm-consent-sub", t("magpie reads no agent's session history until you allow it. Pick the agents whose sessions this page may show; what magpie's gateway served is counted either way. You can change this in Settings › Privacy.")));
+    const words = el("div", "sm-consent-words");
+    words.append(title, el("p", "sm-consent-sub", t("magpie reads no agent's session history until you allow it. Pick the agents whose sessions this page may show; what magpie's gateway served is counted either way. You can change this in Settings › Privacy.")));
+    card.append(words);
     if (found.length) {
-      const list = el("div", "list sm-consent-list");
+      const list = el("div", "sm-consent-list");
       for (const x of found) {
         const on = consentPicked.has(x.agent);
-        const row = el("div", "row sm-consent-row");
+        const row = el("div", "sm-consent-row");
         const name = el("span", "sm-consent-name", x.name);
         name.id = "smConsent-" + x.agent;
         const sw = el("button", "lib-switch" + (on ? " on" : ""));
@@ -577,9 +582,9 @@ magpie.plugin("sessions", (ctx) => {
         row.append(icon(x.icon), name, sw);
         list.append(row);
       }
-      card.append(list);
+      words.append(list);
     } else {
-      card.append(el("p", "sm-consent-none", t("No agent's sessions were found on this computer yet.")));
+      words.append(el("p", "sm-consent-none", t("No agent's sessions were found on this computer yet.")));
     }
     const acts = el("div", "sm-consent-acts");
     const save = async (all) => {
@@ -620,19 +625,23 @@ magpie.plugin("sessions", (ctx) => {
   let laterBusy = false;
 
   function laterCard(found) {
-    const card = el("div", "sm-consent sm-later");
+    const card = el("div", "list sm-consent sm-later");
     const title = el("b", "sm-consent-title", t("Show these agents' sessions too?"));
     title.id = "smLaterTitle";
     card.setAttribute("role", "group");
     card.setAttribute("aria-labelledby", title.id);
-    card.append(title);
-    const list = el("div", "list sm-consent-list");
+    // the agents are a row of chips beside the buttons, as wide as the
+    // cards under it (an X user at 1860px: a narrow column in the middle
+    // of the page); in a narrow window the buttons go under them
+    const words = el("div", "sm-consent-words");
+    const list = el("div", "sm-consent-list");
     for (const x of found) {
-      const row = el("div", "row sm-consent-row");
+      const row = el("div", "sm-consent-row");
       row.append(icon(x.icon), el("span", "sm-consent-name", x.name));
       list.append(row);
     }
-    card.append(list);
+    words.append(title, list);
+    card.append(words);
     const acts = el("div", "sm-consent-acts");
     const save = async (on) => {
       laterBusy = true;
@@ -1452,7 +1461,7 @@ magpie.plugin("sessions", (ctx) => {
       const fold = el("button", "fold sm-subs-fold");
       fold.type = "button";
       fold.setAttribute("aria-expanded", String(open));
-      fold.append(svg(CHEV_R, 10, 1.6), el("span", "", words.join(" · ")));
+      fold.append(el("span", "", words.join(" · ")), svg(CHEV_R, 10, 1.6));
       fold.onclick = (e) => {
         e.stopPropagation();
         if (subsOpen.has(k)) subsOpen.delete(k); else subsOpen.add(k);

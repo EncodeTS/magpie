@@ -768,23 +768,18 @@ func CodexOwnLeftOut(keep string) func(slug string) bool {
 // them in an order of their own on the Agents page (#855), by the slug
 // Codex knows it by — a ChatGPT account's own by its bare one, as the
 // backend lists it, and by magpie's id, as magpie lists one the backend's
-// list lacks — and whether they did. A model it doesn't name keeps
-// its place after them.
+// list lacks — and whether they did. A model it doesn't name goes after
+// the last of its provider's it does, as InOrder puts it (orderPlaces);
+// one with none of its provider's named keeps its place after them all.
 func CodexOrder() (map[string]int, bool) {
-	order := ModelOrder("codex")
-	if len(order) == 0 {
+	es := catalogOf("codex")
+	idx, placed, ok := orderPlaces("codex", es)
+	if !ok {
 		return nil, false
 	}
-	at := make(map[string]int, len(order))
-	for i, id := range order {
-		at[id] = i
-	}
 	out := map[string]int{}
-	for _, e := range catalogOf("codex") {
-		i, ok := at[e.ID]
-		if !ok {
-			continue
-		}
+	for i, at := range idx[:placed] {
+		e := es[at]
 		put := func(slug string) {
 			if cur, seen := out[slug]; !seen || i < cur {
 				out[slug] = i
@@ -1152,7 +1147,9 @@ func CodexTiersWith(m *catalog.Model, e Entry, members func(id string) []Member,
 	if e.Group != "" {
 		fast, ultrafast := false, false
 		for _, mb := range members(e.ID) {
-			if a := mb.Provider.Account; a != nil && a.Agent == "codex" && strings.HasPrefix(mb.Model, "gpt-") {
+			// by the vendor's id: a member listed by one the user gave it
+			// (SetModelID) is still Codex's GPT model
+			if a := mb.Provider.Account; a != nil && a.Agent == "codex" && strings.HasPrefix(mb.Provider.OwnModelID(mb.Model), "gpt-") {
 				m.Fast = true
 			}
 			fast = fast || CanFast(mb.Provider, mb.Model)

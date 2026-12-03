@@ -153,8 +153,10 @@ anyone, and file a release whose build failed instead of letting the next
 tag cover it. v0.1.1213 (hdiutil "Resource busy") and v0.1.1218 (notarising
 lost the network) were never published, and nobody noticed the first for
 1.5 hours (#1846). The same holds for a plugin version: `npm view
-<package>@<version> --prefer-online` before a mover's `min` or a reply
-names it. A plugin version published for a moved subscription
+<package>@<version> --prefer-online --registry https://registry.npmjs.org`
+before a mover's `min` or a reply names it. Name the registry: a machine's
+npm may read a mirror (HQ's reads registry.npmmirror.com, which on 12-03
+still had devin 0.1.50 eight hours after 0.1.51 reached npm). A plugin version published for a moved subscription
 raises its mover's `min` to that version the same day, since
 `keepMovedCurrent` installs only `min`: zed 0.1.9 (10-18) and factory
 0.1.38 (10-24, raised 10-28 in 490c0a4ad) reached nobody until a review
@@ -267,3 +269,16 @@ On 11-11 85e6ec540 took out the six commits before it (b52c71114). On
 with their GUI tests (8097860ab). On 11-13 8c7328f3a (remote quotas)
 wrote 21 files back to their state before 35aaaa4b9 and took out the
 Codex client setting, 2fa79aef3 (#6289) and 797a23cad (926b1e7df).
+
+A commit's message is written fresh for that commit, and its subject is
+read back against its diff before the push. Name the message file for
+this change in your own scratch folder and write it with `>|`: under
+zsh's noclobber a `cat >` onto an old file fails, and the commit takes
+the old text. Then `git log -1 --format=%B` must describe what `git show
+--stat HEAD` changed, and a body must not be empty. On 10-15 ce1251cc9
+(the Windows dsh fix) went out under a lessons subject, and on 11-12
+plugins bc9f611e under another session's qoder subject. On 12-02
+72e2e694e, a site change (an email sign-in told whether an address had
+an account), went out under 292f599e9's gateway subject and body; the
+empty commit meant to correct it, 456e96082, lost its own body to a
+failed shell step, and a third commit, 25136e869, carries the record.

@@ -24,7 +24,7 @@ func init() {
 func qoderMover(id string) *mover {
 	return &mover{
 		pkg:    "@magpie-community/opencode-qoder-auth",
-		min:    "0.2.85", // 0.2.85: a QwenWork personal account's balance window says when its next batch of credits ends and how much (runsOutAt, runsOut), for expiring and pace-drain routing (plugins #1784, PanXinglin); the reasons for earlier mins are in this line's git history
+		min:    "0.2.89", // 0.2.89: a free account (personal_standard) shows its plan as Free (plugins #1913, MILTON12321); the reasons for earlier mins are in this line's git history
 		agents: []string{id},
 		out: func() ([]Moving, error) {
 			// nothing else writes the pairs while they are read

@@ -777,10 +777,14 @@ type claudeCLI struct {
 	wsl  *wslrun.Tool
 }
 
+// claudeFind is claudecode.Find, a var so tests can keep their lookup from
+// comparing a machine's Claude Code with their stand-ins.
+var claudeFind = claudecode.Find
+
 // claudeBinary is this machine's Claude Code, or the one magpie downloaded
 // for it (claudecode.Find), else one in WSL.
 func claudeBinary() (claudeCLI, error) {
-	if p := claudecode.Find(); p != "" {
+	if p := claudeFind(); p != "" {
 		return claudeCLI{path: p}, nil
 	}
 	if t, ok := wslrun.Find("claude"); ok {
@@ -5180,13 +5184,22 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 						text += ": " + strings.Join(envelope.Errors, "; ")
 					}
 				}
-				// Anthropic refused the account's sign-in: kept on it, so
-				// it isn't run again on that one (provider/claude_auth.go) —
-				// not when Claude Code's own run went on as another account,
-				// which is read only for such an error
-				if user, own := ownerAccount(r.owned()); user != "" && provider.ClaudeSignInRequired(text) &&
-					!(own && provider.ClaudeCodeMovedOff(user)) {
-					provider.NoteClaudeSignInFailure(user, r.loginVersion, text)
+				// Anthropic refused the account's sign-in, or Claude Code
+				// has none for it (its authentication_failed, as "Not
+				// logged in · Please run /login"): kept on it, so it isn't
+				// run again on that one (provider/claude_auth.go), and the
+				// failure is told as the account's sign-in, which serve
+				// neither asks again after a pause nor rests (failAuth):
+				// as a 502 it was asked six times in a minute, each request
+				// over (gakiclin1 on X) — not when Claude Code's own run
+				// went on as another account, which is read only for such
+				// an error
+				if user, own := ownerAccount(r.owned()); user != "" &&
+					provider.ClaudeCodeSignInLost(errKind, envelope.APIErrorStatus, text) {
+					text = provider.ClaudeSignInLostWords(text)
+					if !(own && provider.ClaudeCodeMovedOff(user)) {
+						provider.NoteClaudeSignInFailure(user, r.loginVersion, text)
+					}
 				}
 				r.emit(Event{Kind: KError, Text: text, Status: envelope.APIErrorStatus, Code: errKind, RequestID: reqID, Resets: refusedTill})
 				r.endSegment()
@@ -5621,6 +5634,84 @@ func (u cliUsage) gateway() Usage {
 func renderClaudePrompt(req *Request) ([]map[string]any, error) {
 	return renderClaudePromptAt(req, historyEnd(req.Messages))
 }
+
+// sendsClaudeCodePrompt is whether a request's instructions are a whole
+// Claude Code system prompt: Claude Code sent it (its User-Agent, or the
+// one another magpie names), and its instructions are Claude Code's own
+// prompt (isClaudeCodePrompt). Such a run is lean whatever the setting
+// says: told the caller's prompt in place of its own, it still sends
+// Claude Code's, and not two of them: 2,185 fewer input tokens a request
+// on Opus 5.5 with Claude Code 2.1.330 on both sides. Nothing of the
+// caller's is left out: its whole prompt, with what its user appended,
+// is the run's. A title ask, an SDK app's own system prompt, or one that
+// only quotes Claude Code's keeps the run's prompt, the caller's after it.
+func sendsClaudeCodePrompt(r *http.Request, system string) bool {
+	return claudeCodeAsks(r) && isClaudeCodePrompt(withoutBillingHeader(system))
+}
+
+// isClaudeCodePrompt is whether system, its billing line taken off, is
+// laid out as Claude Code lays out its own main prompt: one of its
+// identity lines, then its prompt's opening line, then its whole security
+// paragraph, then the sections after it. Each piece is matched whole and
+// in its place, so an app's own prompt that names Claude Code or quotes a
+// line of it, or a prompt cut short, is not taken for one. A Claude Code
+// that changes any of these lines keeps the run's prompt until they are
+// added here, which costs tokens and nothing else.
+func isClaudeCodePrompt(system string) bool {
+	rest, ok := cutOneOf(system, claudeCodeIdentities[:], "\n")
+	if !ok {
+		return false
+	}
+	if rest, ok = cutOneOf(rest, claudeCodeOpenings[:], ""); !ok {
+		return false
+	}
+	rest = strings.TrimPrefix(rest, claudeCodeOpeningTail)
+	if rest, ok = strings.CutPrefix(rest, "\n\n"+claudeCodeSecurityLine+"\n"); !ok {
+		return false
+	}
+	return strings.Contains(rest, "\n# ")
+}
+
+// cutOneOf is s after the first of prefixes it begins with, each followed
+// by end.
+func cutOneOf(s string, prefixes []string, end string) (string, bool) {
+	for _, p := range prefixes {
+		if rest, ok := strings.CutPrefix(s, p+end); ok {
+			return rest, true
+		}
+	}
+	return s, false
+}
+
+// claudeCodeIdentities are the lines Claude Code puts before every system
+// prompt it sends, its own or one it was given: interactive, -p with a
+// prompt appended, and -p or the Agent SDK otherwise (2.1.316, 2.1.334).
+var claudeCodeIdentities = [...]string{
+	"You are Claude Code, Anthropic's official CLI for Claude.",
+	"You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.",
+	"You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+}
+
+// claudeCodeOpenings are the first lines of Claude Code's own main prompt,
+// which comes after its identity line, a newline before it: its default,
+// with an output style, and 2.1.316's rewrite. Its subagents' and title
+// asks' prompts open otherwise.
+var claudeCodeOpenings = [...]string{
+	"You are an agent working with the user toward their goals, using your own judgment along the way.",
+	`You are an interactive agent that helps users according to your "Output Style", which describes how you should respond to user queries.`,
+	"You're an interactive agent with a wide variety of powerful capabilities and tools. Please use these abilities as well as your best judgement to help the user accomplish their goals!",
+}
+
+// claudeCodeOpeningTail ends the opening line in the layout of Claude
+// Code's prompt that has no Harness section.
+const claudeCodeOpeningTail = " Use the instructions below and the tools available to you to assist the user."
+
+// claudeCodeSecurityLine is the paragraph after the opening line in every
+// layout of Claude Code's main prompt (2.1.296 to 2.1.334).
+const claudeCodeSecurityLine = "IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts. " +
+	"Refuse requests for destructive techniques, DoS attacks, mass targeting, supply chain compromise, or detection evasion for malicious purposes. " +
+	"Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context: " +
+	"pentesting engagements, CTF competitions, security research, or defensive use cases."
 
 // renderClaudePromptAt is renderClaudePrompt with the turn to answer
 // beginning at split. split == len(req.Messages) tells every message as
@@ -7656,7 +7747,8 @@ func (s *Server) serveClaudeSubscription(w http.ResponseWriter, r *http.Request,
 		}
 	}
 	start := func(ctx context.Context, req *Request) (*subscriptionRun, <-chan Event, error) {
-		ctx = p.Via(ctx) // the account's own proxy, its CLI run's too
+		// the account's own proxy, its CLI run's too, or the model's own
+		ctx = p.Via(provider.WithModel(ctx, p.ID, model))
 		if run, events := s.subscription.resume(req, owner); run != nil {
 			return run, events, nil
 		}
@@ -7829,8 +7921,11 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 		req.clientCache.report = func() { cacheReportReady(w, req) }
 	}
 	// a client that places its own cache marks keeps Claude Code's prompt:
-	// its system marks are placed in the run's first message (#1717)
-	req.leanPrompt = name == "Claude Code" && req.clientCache == nil && settings.Shared().ClaudeLeanPrompt
+	// its system marks are placed in the run's first message (#1717). A
+	// client Claude Code's instructions are Claude Code's prompt already,
+	// which the run's own would only repeat (sendsClaudeCodePrompt)
+	req.leanPrompt = name == "Claude Code" && req.clientCache == nil &&
+		(settings.Shared().ClaudeLeanPrompt || sendsClaudeCodePrompt(r, req.System))
 	// the tools of a caller on another computer run there, not where
 	// Claude Code runs (envUnknownNote)
 	req.remoteCaller = !local(r)
