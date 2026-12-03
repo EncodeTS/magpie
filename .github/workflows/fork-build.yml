@@ -24,6 +24,11 @@ on:
           - macos-15
           - macos-26
           - macos-latest
+      include_macos:
+        description: 'Build macOS arm64 artifacts (set false to publish Windows x64 only)'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -35,14 +40,20 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       publish: ${{ steps.meta.outputs.publish }}
+      include_macos: ${{ steps.meta.outputs.include_macos }}
     steps:
       - name: Resolve fork version and tag
         id: meta
         env:
           INPUT_VERSION: ${{ github.event.inputs.version }}
           INPUT_PUBLISH: ${{ github.event.inputs.publish_release }}
+          INPUT_INCLUDE_MACOS: ${{ github.event.inputs.include_macos }}
         run: |
           set -euo pipefail
+          INCLUDE_MACOS="true"
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "${INPUT_INCLUDE_MACOS:-true}" == "false" ]]; then
+            INCLUDE_MACOS="false"
+          fi
           if [[ "$GITHUB_REF" == refs/tags/fork-* ]]; then
             TAG="$GITHUB_REF_NAME"
             if [[ "$TAG" =~ ^fork-v([0-9]+\.[0-9]+\.[0-9]+)-([0-9A-Za-z.-]+)$ ]]; then
@@ -64,7 +75,11 @@ jobs:
               short_sha="${GITHUB_SHA:0:7}"
               VERSION="0.1.4761-fork.${short_sha}"
             fi
-            TAG="fork-v${VERSION}"
+            if [[ "$VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-fork\.([0-9A-Za-z.-]+)$ ]]; then
+              TAG="fork-v${BASH_REMATCH[1]}-${BASH_REMATCH[2]}"
+            else
+              TAG="fork-v${VERSION}"
+            fi
             PUBLISH="${INPUT_PUBLISH:-true}"
           fi
 
@@ -76,10 +91,12 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "publish=$PUBLISH" >> "$GITHUB_OUTPUT"
-          echo "Resolved tag=$TAG version=$VERSION publish=$PUBLISH"
+          echo "include_macos=$INCLUDE_MACOS" >> "$GITHUB_OUTPUT"
+          echo "Resolved tag=$TAG version=$VERSION publish=$PUBLISH include_macos=$INCLUDE_MACOS"
 
   darwin-arm64:
     needs: prepare
+    if: needs.prepare.outputs.include_macos == 'true'
     runs-on: ${{ github.event.inputs.macos_runner || 'macos-15' }}
     timeout-minutes: 45
     steps:
@@ -215,6 +232,7 @@ jobs:
 
   publish:
     needs: [prepare, darwin-arm64, windows-amd64, windows-amd64-check]
+    if: ${{ !failure() && !cancelled() && needs.prepare.result == 'success' && needs.windows-amd64.result == 'success' && needs.windows-amd64-check.result == 'success' && (needs.prepare.outputs.include_macos != 'true' || needs.darwin-arm64.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -229,6 +247,7 @@ jobs:
           fetch-tags: true
 
       - name: Download macOS arm64 artifacts
+        if: needs.prepare.outputs.include_macos == 'true'
         uses: actions/download-artifact@v7
         with:
           name: magpie-darwin-arm64
@@ -241,10 +260,16 @@ jobs:
           path: release-assets
 
       - name: Generate SHA256SUMS
+        env:
+          INCLUDE_MACOS: ${{ needs.prepare.outputs.include_macos }}
         run: |
           set -euo pipefail
           cd release-assets
-          sha256sum magpie-darwin-arm64.dmg magpie-darwin-arm64.zip magpie-windows-amd64.exe > SHA256SUMS
+          if [[ "$INCLUDE_MACOS" == "true" ]]; then
+            sha256sum magpie-darwin-arm64.dmg magpie-darwin-arm64.zip magpie-windows-amd64.exe > SHA256SUMS
+          else
+            sha256sum magpie-windows-amd64.exe > SHA256SUMS
+          fi
           cat SHA256SUMS
 
       - name: Sign SHA256SUMS
@@ -270,14 +295,20 @@ jobs:
             fs.writeFileSync("release-assets/SHA256SUMS.sig", sig.toString("base64") + "\n", "utf8");
           '
 
-      - name: Attest release artifacts
+      - name: Attest Windows release artifact
         if: needs.prepare.outputs.publish == 'true'
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: |
+            release-assets/magpie-windows-amd64.exe
+
+      - name: Attest macOS release artifacts
+        if: needs.prepare.outputs.publish == 'true' && needs.prepare.outputs.include_macos == 'true'
         uses: actions/attest-build-provenance@v3
         with:
           subject-path: |
             release-assets/magpie-darwin-arm64.dmg
             release-assets/magpie-darwin-arm64.zip
-            release-assets/magpie-windows-amd64.exe
 
       - name: Upload consolidated workflow artifact
         uses: actions/upload-artifact@v6
@@ -292,6 +323,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
+          INCLUDE_MACOS: ${{ needs.prepare.outputs.include_macos }}
         run: |
           set -euo pipefail
           node -e '
@@ -301,6 +333,7 @@ jobs:
             const tag = process.env.TAG || "";
             const version = process.env.VERSION || "";
             const sha = process.env.GITHUB_SHA || "HEAD";
+            const includeMac = process.env.INCLUDE_MACOS !== "false";
             const zhMarker = "<!-- lang:zh -->";
 
             const git = (args) => {
@@ -314,7 +347,9 @@ jobs:
             const installEn = [
               "## Install",
               "",
-              `Personal fork build \`${version}\` (macOS arm64 & Windows x64 only).`,
+              includeMac
+                ? `Personal fork build \`${version}\` (macOS arm64 & Windows x64 only).`
+                : `Personal fork build \`${version}\` (Windows x64 only in this upload; macOS arm64 will be attached once runners are available).`,
               "",
               "- macOS app bundle is ad-hoc signed (`codesign --sign -`, not notarised). After moving `magpie.app` to `/Applications`, clear quarantine if Gatekeeper prompts:",
               "  `xattr -dr com.apple.quarantine /Applications/magpie.app`",
@@ -324,7 +359,9 @@ jobs:
             const installZh = [
               "## 安装",
               "",
-              `个人 Fork 构建 \`${version}\`（仅含 macOS arm64 与 Windows x64）。`,
+              includeMac
+                ? `个人 Fork 构建 \`${version}\`（仅含 macOS arm64 与 Windows x64）。`
+                : `个人 Fork 构建 \`${version}\`（本次先发布 Windows x64，macOS arm64 待 runner 恢复后补传）。`,
               "",
               "- macOS 应用包使用本地自签名（`codesign --sign -`，未公证）；拖入 `/Applications` 后如 Gatekeeper 提示，可执行：",
               "  `xattr -dr com.apple.quarantine /Applications/magpie.app`",
