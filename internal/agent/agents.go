@@ -38,6 +38,14 @@ func init() {
 		}
 		return out
 	}
+	// a search's agent is any of the names the agent goes by
+	sessions.AgentNames = func() map[string][]string {
+		names := map[string][]string{}
+		for _, a := range All() {
+			names[a.ID] = append(append(names[a.ID], a.SharedName(), a.Name), a.Aliases...)
+		}
+		return names
+	}
 	// the Sessions page reads the sessions of the agents in WSL distros
 	sessions.WSLHomes = wslHomes
 	sessions.WSLRunning = WSLRunning
@@ -97,6 +105,13 @@ func init() {
 	// switch of agy's account the user picked (agy_app.go)
 	if restartOnMac || restartOnWindows {
 		provider.AgyAppQuit = agyAppQuit
+	}
+	// and whether agy has `agy usage`, which magpie reads the account agy
+	// is on with by itself (agy_auto_read.go): its --version, kept per
+	// binary
+	provider.AgyVersion = func() string {
+		home, _ := homes()
+		return agy(home).InstalledVersion()
 	}
 	// and what the Codex app holds is read while Codex takes magpie's
 	// models beside its sign-in, Codex switched off in magpie or not
@@ -169,7 +184,7 @@ func codexAppRoute() (route string, out, known bool) {
 		b.WriteString("magpie.requires_openai_auth=" + t["requires_openai_auth"] + "\n")
 	}
 	if out {
-		b.WriteString("out\n")
+		b.WriteString(provider.CodexRouteOut)
 	}
 	return b.String(), out, true
 }
@@ -375,6 +390,7 @@ func onMachine(home, cfg string) []*Agent { return dropMoved(onMachineAll(home, 
 func onMachineAll(home, cfg string) []*Agent {
 	return append([]*Agent{
 		claude(home),
+		ccHaha(home),
 		claudeDesktop(home),
 		claudeScience(),
 		codex(home),
@@ -407,6 +423,7 @@ func onMachineAll(home, cfg string) []*Agent {
 		air(home, cfg),
 		airIDE(home, cfg),
 		copilot(home, cfg),
+		copilotApp(home),
 		crush(home, cfg),
 		dsh(home),
 		dsbot(home),
@@ -456,6 +473,7 @@ func onMachineAll(home, cfg string) []*Agent {
 		piDesktop(home),
 		liveAgent(home),
 		raycast(home),
+		tinycast(home),
 		kiroCrew(home),
 		t3code(home),
 		orca(home, cfg),
@@ -793,6 +811,12 @@ func magpieProviderJSONOn(shape, catalog, gw, api string) any {
 				e["reasoning"] = true
 			}
 			e["variants"] = openCodeModelVariants(m, api)
+			// each model on its own API: one not on the provider's names
+			// its package, models.dev's per-model provider.npm, which
+			// OpenCode 2 reads as the model's package (migrate.ts)
+			if own := openCodeAPIOf(m, api); api == openCodeEach && own != "" {
+				e["provider"] = map[string]any{"npm": openCodePackages[own]}
+			}
 			// OpenCode counts a session's cost by it, in USD per million
 			// tokens (models.dev's cost; OpenCode 2.0.25 reads input,
 			// output, cache_read, cache_write), and counted 0 without it
@@ -1551,9 +1575,13 @@ func sameGateway(base, v1 string) bool {
 }
 
 func opencode(home, cfg string) *Agent {
-	return openCodeLike(here(home), "opencode", "OpenCode", "opencode", "opencode",
+	a := openCodeLike(here(home), "opencode", "OpenCode", "opencode", "opencode",
 		openCodeDir(cfg), filepath.Join(home, ".local", "share", "opencode", "auth.json"),
 		[]string{"opencode"}, "oc")
+	// one of its desktop apps, which runs its own opencode on this config,
+	// before it has made the folder (opencode_desktop.go)
+	a.sign = func() bool { return (&Agent{ID: "opencode"}).HasApp() }
+	return a
 }
 
 // opencodeIn is OpenCode in a WSL distro (see wsl.go): its config in
@@ -1971,10 +1999,33 @@ func piLikeKeyed(at place, id, name, dir string, key func() string) *Agent {
 			return writeMagpie()
 		}
 		a.Fields = append(a.Fields, piSubagentField(at, id, dir, path, writeSub, options))
+		// a subagent model Pi is no longer given makes pi-subagents refuse
+		// every run: the sync takes it off, and puts it back once Pi has
+		// it again (piSubagentSynced)
+		subGone := at.key(id + ".subagent.gone")
+		catalogSync, rename := a.Sync, a.RenameRefs
+		a.Sync = func() error {
+			if err := catalogSync(); err != nil {
+				return err
+			}
+			offered := magpieOffered(modelsPath)
+			if viaExt() {
+				// pi-magpie's live list, as the gateway gives it Pi
+				ms := sharedModels(id)
+				offered = offeredSet(len(ms), func(i int) string { return ms[i].ID })
+			}
+			return piSubagentSynced(a, offered, options, subGone)
+		}
+		a.RenameRefs = func(from, to string) (bool, error) {
+			piSubagentGoneRename(subGone, from, to)
+			return rename(from, to)
+		}
 		// and the level it runs them at, whatever model they are on
 		a.Fields = append(a.Fields, piSubagentEffortField(at, id, dir, path))
 		// the protocol it asks magpie's models on (pi_protocol.go)
 		a.Fields = append(a.Fields, piProtocolField(at, modelsPath, writeMagpie, viaExt))
+		// prompt cache and session-affinity provider settings (pi_compat.go)
+		a.Fields = append(a.Fields, piCompatFields(at, modelsPath, viaExt)...)
 	}
 	return a
 }
@@ -2022,13 +2073,14 @@ func gooseIn(at place, cfg string) *Agent {
 			return ""
 		},
 		// a goose on PATH may be pressly's database migration tool, a Go
-		// program; Block's goose is Rust, so a Go goose is not the agent
+		// program; Block's goose is Rust, so a Go goose is not the agent,
+		// and Block's may be further down PATH
 		detect: func() bool {
 			if agentDir(filepath.Dir(path)) {
 				return true
 			}
-			bin, err := proc.Look("goose")
-			return err == nil && !goProgram(bin)
+			bin, _ := proc.Look("goose")
+			return binPast(bin, "goose", goProgram) != ""
 		},
 		Fields: []Field{{
 			Key: "model", Label: "model",

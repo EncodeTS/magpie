@@ -272,6 +272,28 @@ Verification: `TestUsageAliasCountsTwoIdsAsOne`,
 `TestUsageFoundGroupNames`, `TestCodexEffortFoundGroupNames`,
 `TestLedgerFoundGroupNames`.
 
+The Usage page names a model as the Providers page does (lcy257 on X:
+Qoder's `jmodel` read as its id while the Providers page said Step-5).
+`provider.ShownNames` maps `provider/model` to the name the provider's list
+gives the model or the one the user gave it (`SetModelName`), for every
+ready provider, switched off ones too; a model called by its id alone isn't
+in it. usageapi reads it when a page is built
+([`model_names.go`](../../internal/usageapi/model_names.go)): a ledger row
+gets `model_name`, and `req_name` when the agent asked for a named model by
+`provider/model` (through `magpie/` or not), or for the row's model by its
+bare id; the split by
+model at a provider (`modelAt`), the speeds by provider and the overview's
+Models say the name, and the split by model alone and the speeds by model
+say it when every provider naming the model gives it one name. The log,
+the request cache (`rowSource`), filters and search keep the ids, so a
+rename shows on earlier calls at once and needs no rebuild; the Requests
+cells and a request's details show the id on hover. A model the user turned
+off isn't in the catalog and is read by its id. Under Model IDs as names
+the Providers page names a model by its id, so `ShownNames` keeps only the
+names the user gave (#8645). The TUI's usage table still lists `provider/model` ids.
+`TestUsageNamesModelsAsProvidersDo`, `TestUsageNamesFollowModelIDsAsNames`,
+`usage-model-names.test.cjs`.
+
 The Usage page can clear its figures (CrazyMouse_TT on X): a model's row's
 "…" has "Clear usage…", and "Clear all usage…" sits under the lists. Each
 asks first, then `POST /api/usage/clear` adds a mark to `usageCleared` in
@@ -293,6 +315,49 @@ of the same model or of everything takes an earlier one's place. Usage ›
 Sessions is not cleared. Verification: `TestClearedUsageLeavesThePages`,
 `TestClearUsageKeepsOneMarkAModel`, `TestUsageClearRoute`,
 `usage-clear.test.cjs`.
+
+A router model's calls are counted in the Models list by the model the
+router picked (shisheng00 on X: Fireworks Nexus's `auto` was one row
+whichever model answered). `usage.Picked` (picked.go) says a call's
+`Served` is the router's pick when its model is a router (bare `auto`,
+`default` or `free`, as catalog's `routerIDs`: Nexus's auto, OpenRouter's
+`openrouter/auto`, Copilot's and Cursor's auto) or another magpie's
+`group/` or `auto/` id, and the reply named a model that isn't the router.
+The overview (`summaryCounts.add`) and a page's own summary (`direct`)
+key such a group `provider/router → picked`, with Model the picked one;
+`Group.Asked` reads the router back from it, and usageapi names the row
+`auto → <model>` with the router in `asked`. A call whose reply named no
+model stays the router's row, and a model asked by its own name and
+answered under another (a swap, a dated name) stays under the one asked.
+The row's Set price… and Clear usage… act on the router, which its calls
+were made and are priced under. `/api/model-speeds` sums the picks back
+into the router's ref, the one an agent's picker offers. Only the summary
+changes: picked.go is in neither `rowSource` nor `logSource`, so no row or
+log cache is made again.
+
+The Requests page's Model speed table ranks the picks apart too:
+`speedRank.add` (speed_rank.go, in neither list) keys a router's call
+`router → picked` (`rankedModel`), and `ModelSpeed` gives the pick as
+Model and the router as `asked`, in the Models view and at each provider.
+usageapi names such a row as the Models list does, `auto → <model>`. Its
+Check… checks the router, the model a check can ask for, and the router's
+check shows on each of its picks. The counts are kept in page-v1.json,
+so the change raised `settledCountVersion` to 12: each user's settled
+page cells are counted once again on the first start, not the row or log
+caches. The chart's Split by (model, model · provider), its filter and
+the agents' models still go by the model asked: their keys are made in
+request_cells.go, ledger.go and request_page.go, which are rows' and log
+blocks' code, so splitting them would rebuild every user's
+requests-v1.bin and log index on upgrade. The Requests page's search
+finds the served name, and a request's detail shows it. Usage › Sessions
+lists a session's models by the model asked. Verification:
+`TestModelsCountARoutersCallsByTheModelItPicked`, `TestPicked`,
+`TestGroupAskedIsTheRouter`, `TestDirectCountsARoutersCallsByTheModelItPicked`,
+`TestModelsNameTheRouterAndTheModelItPicked`,
+`TestModelSpeedsSumARoutersPicks`, `TestModelSpeedRankByTheModelARouterPicked`,
+`TestSpeedsNameTheRouterAndTheModelItPicked`,
+`TestNexusAutoSpeedsByTheModelItPicked`, `TestSettledCountedAsVersioned`,
+`usage-picked-model.test.cjs`, `usage-speed-picked.test.cjs`.
 
 Claude Code's sessions are read from every folder it is run in
 (`appdir.ClaudeHomes`, `sessions.ClaudeDirs`): `$CLAUDE_CONFIG_DIR` or
@@ -1047,12 +1112,25 @@ in them, for the Sessions page's filter. The query is lowered and its spaces
 made one (`sessions.NeedleOf`); under 2 runes it searches nothing. Native
 sessions of an agent whose files are read (`HasTranscript`) are read from their
 own file (`SearchSession`), first through a byte prefilter (`mayHold`: the
-query's longest word, ASCII case folded without a copy, in 1 MiB chunks;
+query's longest word, in pieces between what a URL may escape (`rawWords`:
+`api.example.com/v1` is `api.example.com` and `v1`), ASCII case folded
+without a copy, in 1 MiB chunks;
 skipped for zstd files, for queries JSON may escape, and for a session whose
 path isn't the file its conversation is in, `linesFile`: an OpenCode session's
 info file or database, a Cursor chat's SQLite store, whose newest pages sit in
 its `-wal`; `search_db_test.go`), then decoded only to
-the first match in what the user or the model said. Of a Claude or Codex file
+the first match in what the user or the model said, else in a tool's call or
+answer. A query of several words matches a part holding every one of them,
+anywhere in it; words in double quotes must be side by side as typed
+(`needleTerms`, `matchIn`; `client.js`'s `termsOf` marks the same words).
+Before, the query was one phrase, so "alpha beta" missed "alpha 和 beta"
+(cryingLiu on X). A part with URL escapes is also matched with them undone
+(`matchText`, `urlUnescaped`; `client.js`'s `holds`), so `api.example.com`
+finds `%2Fapi.example.com` (lucgry on Discord); a run of escapes that makes
+no character is left as it is. A word typed with letters that aren't
+ASCII is not found where a URL holds it escaped: the prefilter looks for
+it as typed. The match shown runs from the first word to the last
+when they are within 80 runes, else is the first word. Of a Claude or Codex file
 only the lines holding every word of the query are decoded (`readTranscriptOf`,
 a part being one line's); Pi's tree is read whole. Without that, one 1.3 GB
 Claude session took the whole 8 seconds; with it, all 58 of the owner's (3 GB)
@@ -1081,9 +1159,15 @@ for the line filter), `TestContainsFold`, `TestMayHoldSkipsAFileWithoutTheWords`
 The same search over every agent at once (cryingLiu on X) can't read the
 files each query: this computer's Claude Code history alone is 29 GB in
 7,390 files. `sessions.SearchSaid` asks an index of the words said in them,
-`said-v1.db` beside `sessions.json`: an SQLite FTS5 table with no text kept,
+`said-v3.db` beside `sessions.json`: an SQLite FTS5 table with no text kept,
 only which words are in which session (`content=''`, `detail='none'`; the
-user's and the model's text, about 1% of the bytes). It is made the first
+user's and the model's text, and each tool's call and answer, `indexed`,
+each also with its URL escapes undone). `said-v1.db` held the text alone,
+so a domain or a word only a command or its output had was found by
+nothing (cryingLiu on X); `said-v2.db` held the words as written, so
+`%2Fapi.example.com` was `2fapi` and `api` didn't find it (lucgry on
+Discord). Both are deleted when `said-v3.db` is opened (`saidOld`) and the
+new one is made again. It is made the first
 time a search asks, in the background, the newest sessions first, from the
 sessions `sessions.json` already lists (`saidSessions`), and brought up to
 date by the next search more than 10 s on (`saidStale`): a Claude Code or
@@ -1099,6 +1183,15 @@ the MCP server reads an empty first answer as "no session says it". Words are le
 two characters side by side (`saidWords`, `saidTerms`). The index only says
 which sessions are worth reading: those are read newest first with
 `SearchSession` for the hit and the words round it, to `limit` hits.
+`SaidFound.Cut` says there may be more, and `Slow` that the reads ran out
+of time; `SaidText` then names the most one search gives (`TextHow.Most`)
+and how to narrow it (`TextHow.Narrow`), and never says to ask for a
+higher limit at that most or out of time.
+An agent is asked for by its id or any name it goes by, in any case, its
+spaces and dashes left out (`sessions.AgentOf`, names from
+`agent.All()` through `AgentNames`): `Codex`, `claude code`. One it doesn't
+know is an error naming the agents with sessions here, where an agent
+typed as `Codex` used to find nothing and say nothing said the words.
 An agent magpie may not read (`Reads`, Settings › Sessions and gateway
 mode) is left out of every answer at once and out of the index on its next
 update; turning gateway mode on or off closes the index (`Reset` →
@@ -1116,11 +1209,20 @@ update; turning gateway mode on or off closes the index (`Reset` →
   the browser has it, and the sheet, never the page, scrolled to it once.
 - The `magpie-sessions` MCP server (`SessionsMCPPath`,
   `/mcp/magpie/sessions`, [`sessions_mcp.go`](../../internal/gateway/sessions_mcp.go))
-  gives an agent `search_sessions(query, agent?, limit)` and
+  gives an agent `search_sessions(query, agent?, days?, limit)` (at most
+  50 hits) and
   `read_session(session, find?, from?, max_chars?, full?)`, as text: each hit's
   `agent:id`, title, folder, time and the words round it; a read numbers
   each message, shortens tool calls and answers, leaves thinking out, and
-  says how to go on (`from=`). Like Magpie Memory it answers the agents on
+  says how to go on (`from=`). A read with `find` shows the part holding
+  the words first: whole when it fits, else the words with what fits of
+  the part round them (`hitText`, `hitWindow`), then the messages before
+  it that fit `max_chars`. Before, it read from a few messages before the
+  words and was cut at `max_chars` before reaching them. A `find` no part
+  holds is an error (`ErrNotSaid`) naming `from=0`, where it gave the
+  session's start as if the words were there. `ReadTranscript` (`--json`)
+  holds the found part the same way, cut round the words when it is past
+  `partMax`. Like Magpie Memory it answers the agents on
   this computer alone, never another computer's key or a web page. The
   Library offers it as opt-in, run as `magpie mcp sessions`
   (`browsermcp.RunSessions`).
@@ -1130,7 +1232,10 @@ Implementation: [`internal/sessions/said_index.go`](../../internal/sessions/said
 the `said` route in [`sessions_manage.go`](../../internal/gui/sessions_manage.go).
 Verification: `TestSearchSaid*` (`TestSearchSaidReadsAGrownFileFromWhereItEnded`,
 `TestSearchSaidLeavesOutAgentsNotRead`), `TestSaidWords`, `TestSaidTerms`,
-`TestTranscriptAtStartsBeforeTheHit`, `TestSessionsMCP*`,
+`TestSearchFindsWordsInsideURLEscapes`, `TestSaidIndexTakesTheOldOneAway`,
+`TestTranscriptAtStartsBeforeTheHit`, `TestSessionsMCP*`
+(`TestSessionsMCPFindsWhatCodexSaidAndRan`, a Codex rollout with Windows'
+line ends), `TestReadFind*`, `TestAgentOf`, `TestSaidTextAtTheMost`,
 `TestSessionsServerInDiscover`, `TestGatewayModeListsNoOwnSessions`;
 browser `sessions-said.test.cjs`, `library-sessions-mcp.test.cjs`.
 
@@ -1298,13 +1403,20 @@ model.
 the Usage page's summary and request ledger from the same builders as the
 window's `/api/usage` and `/api/usage/requests`
 ([`internal/usageapi`](../../internal/usageapi/usageapi.go)), read-only and
-without conversation text. They follow `/v1/magpie/quotas`' guard: this
+without conversation text. The summary is the gateway's calls alone
+(`usageapi.State` and `usage.Summarize`). The complete request ledger
+includes the agents' own calls read from their session files, and its
+totals, `through`, `direct` and `by` cover every matching request even
+when `limit=1` limits `rows` to one. They follow `/v1/magpie/quotas`'
+guard: this
 machine, or another with an enabled gateway key, behind the same Host check.
 A key that is held (`heldKey`: a budget, models or accounts) is refused the
 summary and gets the ledger filtered to its own `CallerKey`, with its filter
 lists cut to its own rows (`usageapi.OwnPage`): the ledger's facets are drawn
 from every call in the period, so without the cut they would name other keys.
 `TestUsageOverGateway` covers both, and a red when either cut is removed.
+`TestUsageSummaryIsGatewayOnlyAndRequestsIncludeSessions` fixes the two
+scopes over the real gateway handlers and `lanGuard` (#8311, zane668).
 A page of the ledger, the heatmap and a key's own page take a turn before
 they read anything (`usage.QueryPageContext`, `HeatmapOfContext`,
 [`query_gate.go`](../../internal/usage/query_gate.go)): three are worked
@@ -1536,6 +1648,22 @@ agent's launch command (the gateway's variables and `--model`) with
 Subagents (`parent_conversation_id`) are not read. On Windows, agy's
 conversations in a WSL distro's `~/.gemini/antigravity-cli` are read with
 the distro's other sessions (`wslScan`, `TestWSLAntigravityApp`).
+Cindy runs agy ACP as a plugin with an isolated data folder for each
+Antigravity account. `cindyAgyDirs` lists
+`<Cindy data>/owners/*/plugin-engine-accounts/_root__cindy-antigravity-acp/agy/*/.gemini/antigravity-cli`,
+for both the `Cindy` and `CindyGlobal` builds, under the exact plugin id.
+Their conversations are sessions and call sources as agy's own are, and
+`Dirs`, `Found` and Memory's listed-conversation reader take them from the
+same `agySessionDirs`/`agyDataDirs` path (sevenqcx, #8547,
+`TestCindyIsolatedAgySessions`). Each account's conversation ids have a
+stable `cindy-<path hash>-` prefix, and agy parent links are folded inside
+one data folder alone, so equal ids or a parent id from another account
+stay separate (`TestCindyIsolatedAgyAccountsKeepParentsAndIDsApart`).
+Calls carry the prefixed session and their transcript path, and Memory
+reads each from that transcript. They are read only and offer no resume,
+since plain `agy --conversation` would open agy's own account rather than
+the isolated one Cindy selected. A sibling Cindy plugin's agy-shaped folder
+is not read.
 agy's calls are also read from the profile T3 Code gives each of its
 Antigravity instances (`t3AgyDirs`): T3 Code runs `agy acp --gemini-dir
 <profile> --app-data-dir antigravity-acp` on the instance's own Google
@@ -1628,6 +1756,18 @@ writes rebuilt the whole ledger, and the app grew to 85 GB. Verification:
 `TestConcurrentCallsShareOneRead`, `TestAgentCallsReadsOneAgent`,
 `TestCodexModelEffort*` in `codex_effort_shared_test.go` (the codex-only
 answer equals the whole ledger's), and `sessions-overview-once.test.cjs`.
+
+The same holds for every long read the Usage page makes (`readOnce`):
+the sessions, their stats and the Overview's `/api/usage`. A Sessions
+first read under way is joined, not started again (`loadSessions`), so
+there is one watch of `/api/sessions/progress`. The page's open and the
+window's first refresh each began one, five long calls and two watches
+beside the page's others, and a browser sends six calls at a time to one
+address: the watch's next look could wait behind them (13.6 s in a
+sandbox), and its show stood on its last figures, as yyhhyyyyyy's on X
+did at "8 / 8 files, 99 %". A first read that failed is read
+again by the timer or the reload, which before read only a page already
+drawn. Verification: `sessions-first-read-once.test.cjs`.
 
 The calls a Sessions read rides along for an idle Claude Code session
 (not changed within the hour) it reads from the start go to a pack

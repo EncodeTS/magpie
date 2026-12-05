@@ -73,7 +73,7 @@ func (s *Server) askSearchSignedIn(ctx context.Context, a provider.SearchAPI, v 
 			restSearchKey(a.Vendor, ids[i], d, why, time.Now())
 		}
 		if len(cs) > 1 {
-			err = fmt.Errorf("account %s: %w", q.Account.User, err)
+			err = fmt.Errorf("account %s: %w", q.AccountShown(q.Account.User), err)
 		}
 		errs = append(errs, err)
 		// signed out since it was listed: the next account may still be in
@@ -104,7 +104,7 @@ func searchAccounts(p provider.Provider) []candidate {
 func (s *Server) askPluginSearchAs(ctx context.Context, v provider.SearchVendor, p provider.Provider, query string) ([]foundPage, error) {
 	n := searchCount(ctx)
 	got, err := runPluginSearchAs(ctx, v.Plugin, v.PluginID, query, n, p.PluginAccountKey())
-	notePluginSearch(ctx, v.Plugin, pluginSearchAsked(v, query, n, "", "", p.Account.User), got, err)
+	notePluginSearch(ctx, v.Plugin, pluginSearchAsked(v, query, n, "", "", p.Account.User), map[string]any{"results": got}, err)
 	if err != nil {
 		var r plugin.SearchRefused
 		if errors.As(err, &r) {

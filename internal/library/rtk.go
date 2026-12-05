@@ -62,6 +62,9 @@ type rtkSpec struct {
 	// blocked says why rtk's installer mustn't be run for the agent as it
 	// is where it lives (this machine, or its WSL distro), "" when it can be
 	blocked func(a *agent.Agent) string
+	// settle is what magpie gives the agent beside the hook, once the
+	// installer has added it, for rtk to work there (remove takes it out)
+	settle func(a *agent.Agent) error
 }
 
 func contains(path, s string) bool {
@@ -115,16 +118,18 @@ var rtkSpecs = map[string]rtkSpec{
 		},
 		files: func(a *agent.Agent) []string {
 			d := rtkCodexDir(a)
-			return []string{filepath.Join(d, "hooks.json"), filepath.Join(d, "AGENTS.md"), filepath.Join(d, "RTK.md")}
+			return []string{filepath.Join(d, "hooks.json"), filepath.Join(d, "AGENTS.md"), filepath.Join(d, "RTK.md"), filepath.Join(d, "config.toml")}
 		},
 		remove: func(a *agent.Agent) error {
 			d := rtkCodexDir(a)
 			return errors.Join(
 				dropHook(filepath.Join(d, "hooks.json"), "hooks.PreToolUse", "rtk hook codex"),
 				dropLines(filepath.Join(d, "AGENTS.md"), rtkRef),
-				rm(filepath.Join(d, "RTK.md")))
+				rm(filepath.Join(d, "RTK.md")),
+				takeCodexRTKRoot(a))
 		},
-		dir: func(a *agent.Agent) string { return rtkCodexDir(a) },
+		dir:    func(a *agent.Agent) string { return rtkCodexDir(a) },
+		settle: giveCodexRTKRoot,
 	},
 	"gemini": {
 		// --hook-only: without it the installer writes its own GEMINI.md
@@ -435,9 +440,10 @@ var rtkVersion = func() string {
 var semver = lazyre.New(`(?:^|[^\w.])v?(\d+\.\d+\.\d+\S*)`)
 
 // openCodeVersion is the version the opencode on this machine says it is,
-// "" when there's none or it doesn't say; a test sets it. OpenCode 2's
-// installer puts it in ~/.opencode/bin as opencode, with opencode2 beside
-// it running it.
+// else that of the one an OpenCode desktop app runs, which loads the same
+// plugins folder (agent.OpenCodeDesktopCLIVersion); "" when there's none or
+// it doesn't say; a test sets it. OpenCode 2's installer puts it in
+// ~/.opencode/bin as opencode, with opencode2 beside it running it.
 var openCodeVersion = func() string {
 	name := "opencode"
 	if runtime.GOOS == "windows" {
@@ -447,7 +453,7 @@ var openCodeVersion = func() string {
 	if err != nil {
 		bin = filepath.Join(home(), ".opencode", "bin", name)
 		if !exists(bin) {
-			return ""
+			return agent.OpenCodeDesktopCLIVersion()
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -1028,7 +1034,7 @@ func SetRTK(id string, on bool) (*RTKView, error) {
 		return nil, fmt.Errorf("rtk has no hook for %s", id)
 	case a == nil:
 		return nil, fmt.Errorf("%s isn't installed", id)
-	case a.WSL != "" && !rtkWSLLive(a):
+	case a.WSL != "" && (a.Home == "" || !agent.WSLRunsAsked(a.WSL)):
 		// nothing in it is read or run: that would start it (#3896)
 		return nil, fmt.Errorf("WSL %s isn't running, and magpie doesn't start it to change RTK for %s: start the distro (open its terminal), then switch it again", a.WSL, a.Name)
 	case sp.has(a) == on:
@@ -1116,6 +1122,17 @@ func rtkInstall(bin string, a *agent.Agent) error {
 	}
 	if !sp.has(a) {
 		return fmt.Errorf("rtk's installer didn't add its hook to %s: %s", a.Name, lastLines(out, 3))
+	}
+	return rtkSettle(a, sp)
+}
+
+// rtkSettle runs sp's settle for a, its hook in.
+func rtkSettle(a *agent.Agent, sp rtkSpec) error {
+	if sp.settle == nil {
+		return nil
+	}
+	if err := sp.settle(a); err != nil {
+		return fmt.Errorf("RTK is on for %s, but what it needs beside its hook wasn't set: %w", a.Name, err)
 	}
 	return nil
 }

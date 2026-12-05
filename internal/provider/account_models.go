@@ -29,7 +29,6 @@ package provider
 // nothing the user may have left out is served.
 
 import (
-	"cmp"
 	"fmt"
 	"maps"
 	"slices"
@@ -84,7 +83,12 @@ func (p Provider) listServes(ref, model string) bool {
 		return true
 	}
 	own := p.OwnModelID(model)
-	return own != model && slices.Contains(ms, own)
+	if own != model && slices.Contains(ms, own) {
+		return true
+	}
+	// an id a plugin's model was listed by before (plugin_former.go)
+	now := p.nowListedAs(model)
+	return now != model && slices.Contains(ms, now)
 }
 
 // newToList says whether model is one the vendor added after the list of
@@ -248,7 +252,7 @@ func (p Provider) AccountIDs() []AccountRef {
 	var out []AccountRef
 	if p.Account == nil {
 		for _, k := range p.KeyList() {
-			out = append(out, AccountRef{ID: k.ID, User: cmp.Or(k.Name, k.Masked), Key: true})
+			out = append(out, AccountRef{ID: k.ID, User: k.Shown(), Key: true})
 		}
 		return out
 	}
@@ -448,18 +452,20 @@ func AccountModelsOf(id, ref string) (string, []string, error) {
 }
 
 // SetModels gives the provider id the models the user picked for its
-// agents; none gives them the vendor's list again.
+// agents; none gives them the vendor's list again. Picks that are the
+// ones saved, with a model listed since served beside them
+// (withNewlyListed), leave it out: the user unticked it (SavePicks).
 func SetModels(id string, models []string) error {
 	p, err := Find(id)
 	if err != nil {
 		return err
 	}
 	ms := normalModels(models)
-	if slices.Equal(ms, normalModels(p.Models)) && !p.ServesNone() && !p.BestInFamily && !p.FreeOnly {
+	if slices.Equal(ms, normalModels(p.Picks())) && !p.ServesNone() && !p.BestInFamily && !p.FreeOnly {
 		return nil
 	}
 	p.Models, p.NoModels, p.BestInFamily, p.FreeOnly = ms, false, false, false
-	return Save(*p)
+	return SavePicks(*p)
 }
 
 // normalModels is a list of model ids as it is kept: trimmed, each once,

@@ -48,7 +48,7 @@ func InProviderOrder(qs []SubscriptionQuota) []SubscriptionQuota {
 // wait waits on; no key's balance is asked for.
 func Allotted(ctx context.Context) []SubscriptionQuota {
 	plans, subs := seatCards(PlanQuotas(ctx), SubscriptionUsage(ctx))
-	return append(withAccountNames(subs), plans...)
+	return append(withAccountNames(subs), withKeyNames(plans)...)
 }
 
 func quotas(ctx context.Context) (subs, plans, balances []SubscriptionQuota) {
@@ -59,7 +59,8 @@ func quotas(ctx context.Context) (subs, plans, balances []SubscriptionQuota) {
 	go func() { p <- PlanQuotas(ctx) }()
 	go func() { r <- RemoteCards(ctx) }()
 	plans, subs = seatCards(<-p, SubscriptionUsage(ctx))
-	subs, balances = WithImageLane(withAccountNames(subs), time.Now()), <-b
+	subs, balances = WithImageLane(withAccountNames(subs), time.Now()), withKeyNames(<-b)
+	plans = withKeyNames(plans)
 	// a remote magpie's cards, each after this computer's of its kind
 	for _, q := range <-r {
 		switch q.Kind {
@@ -139,7 +140,12 @@ type QuotaSpan struct {
 	Used      float64    `json:"used"`
 	Remaining float64    `json:"remaining"`
 	ResetsAt  *time.Time `json:"resetsAt,omitempty"`
-	Display   string     `json:"display,omitempty"` // the vendor's own count, "1.2k / 3k"
+	// NotReadSince: the window has started again at this reset since the
+	// reading kept for it was made, and nothing has read it since
+	// (QuotaWindow.NotReadSince). Used is then 0 and Remaining 100 as
+	// routing goes by, not a reading.
+	NotReadSince *time.Time `json:"notReadSince,omitempty"`
+	Display      string     `json:"display,omitempty"` // the vendor's own count, "1.2k / 3k"
 	// Text: the window is its Display alone, Used and Remaining no
 	// reading (QuotaWindow.Text)
 	Text bool `json:"text,omitempty"`
@@ -176,6 +182,11 @@ type QuotaSpan struct {
 	// (QuotaWindow.Aside): WorkBuddy's plan and extra credits beside its
 	// Total credits, which does
 	Aside bool `json:"aside,omitempty"`
+	// Credits: the account goes on past the window once it is used up, on
+	// credits it holds (QuotaWindow.Credits): a ChatGPT account's bought
+	// credits, a Kiro account's bonus credits. Used at 100 then doesn't
+	// mean the account has stopped.
+	Credits bool `json:"credits,omitempty"`
 	// Group: a quota group the user named on a custom provider
 	// (QuotaWindow.Group); its name is theirs, not a window's to translate
 	Group bool `json:"group,omitempty"`
@@ -208,6 +219,7 @@ func KeptQuotaReport(now time.Time) []Quota {
 			subs = append(subs, q)
 		}
 	}
+	subs, plans, balances = withKeyNames(subs), withKeyNames(plans), withKeyNames(balances)
 	return withServed(quotaReport(subs, plans, balances, now), LastServed())
 }
 
@@ -229,9 +241,9 @@ func quotaReport(subs, plans, balances []SubscriptionQuota, now time.Time) []Quo
 			// a pool's own windows stand in for the models' drawing on it,
 			// as the usage page shows them
 			for _, w := range PooledWindows(q.Windows) {
-				s := QuotaSpan{Unlimited: w.Unlimited, Name: w.Name, Used: w.Used, Remaining: max(0, 100-w.Used), ResetsAt: w.ResetsAt, Display: w.Display, Text: w.Text, Lane: w.Lane,
+				s := QuotaSpan{Unlimited: w.Unlimited, Name: w.Name, Used: w.Used, Remaining: max(0, 100-w.Used), ResetsAt: w.ResetsAt, NotReadSince: w.NotReadSince, Display: w.Display, Text: w.Text, Lane: w.Lane,
 					Amount: w.Amount, Limit: w.Limit, Unit: w.Unit, Pool: w.Pool, RunsOutAt: w.RunsOutAt, RunsOut: w.RunsOut, Outlasts: w.Outlasts, Balance: w.Balance,
-					Spent: w.Spent, SpentSince: w.SpentSince, Holds: w.Holds, HoldsWhy: w.HoldsWhy, Aside: w.Aside, Group: w.Group}
+					Spent: w.Spent, SpentSince: w.SpentSince, Holds: w.Holds, HoldsWhy: w.HoldsWhy, Aside: w.Aside, Credits: w.Credits, Group: w.Group}
 				if s.ResetsAt == nil && w.ResetSecs > 0 {
 					t := now.Add(time.Duration(w.ResetSecs) * time.Second)
 					s.ResetsAt = &t

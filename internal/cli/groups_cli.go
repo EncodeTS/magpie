@@ -35,7 +35,9 @@ const groupUsage = `usage:
                                           a model without the one asked is sent its nearest),
                                           family (a tag: magpie visible shows agents families, not each group),
                                           id (what agents pick it as: id=gpt-6-astra drops auto-; the groups
-                                          it is in follow; an agent set to the old id needs setting again),
+                                          it is in follow; agents magpie set on it move to the new id;
+                                          hand-written or model-list selections may need setting again,
+                                          and a running client may need a restart),
                                           effort=auto (the classifier picks each turn's reasoning; needs classifier=),
                                           effort=agent (the agent's again), classifier=<provider/model>|group/<id>
                                           (or several, a,b: b asked when a can't answer),
@@ -777,6 +779,9 @@ func groupCmd(args []string) error {
 		if len(rest) == 0 || strings.Contains(rest[0], "=") {
 			return fmt.Errorf("magpie group add <name> models=<m1>[,m2…] [routing=…] [stays=…]\n\n%s", groupUsage)
 		}
+		if err := notFlag(rest[0], "a name"); err != nil {
+			return err
+		}
 		verb := "added"
 		if slices.ContainsFunc(provider.Groups(), func(o provider.Group) bool {
 			return !o.Hidden && strings.EqualFold(o.Name, strings.TrimSpace(rest[0])) && !slices.ContainsFunc(rest[1:], func(kv string) bool { return strings.HasPrefix(kv, "id=") })
@@ -832,6 +837,11 @@ func groupCmd(args []string) error {
 	case "copy", "duplicate", "dup", "clone":
 		if len(rest) < 1 {
 			return fmt.Errorf("magpie group copy <id> [name]")
+		}
+		for _, w := range rest[1:] {
+			if err := notFlag(w, "a name"); err != nil {
+				return err
+			}
 		}
 		src, err := findGroup(rest[0])
 		if err != nil {
@@ -1298,7 +1308,8 @@ func groups() error {
 			model, _ := provider.MemberEffort(id)
 			_, served := servedEntry(names, model)
 			picked := g.Routing == provider.Manual && id == g.Picked()
-			if served && (picked || g.Routing != provider.Manual) {
+			// one switched off in the group is asked no more (#8881)
+			if served && (picked || g.Routing != provider.Manual && !g.IsOff(id)) {
 				ready = true
 			}
 			shown := typedMember(g, id)

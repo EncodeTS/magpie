@@ -408,7 +408,7 @@ func DrawersOf(p provider.Provider, avail func() []catalog.Model) []catalog.Mode
 		// Google AI Studio plugin).
 		var out []catalog.Model
 		for _, m := range avail() {
-			if p.ModelKind(m.ID) == provider.KindVideo {
+			if k := p.ModelKind(m.ID); k != "" && k != provider.KindImage {
 				continue
 			}
 			// or one the plugin says gives images alone, whatever its name
@@ -470,14 +470,17 @@ func drawersOf(p provider.Provider) []catalog.Model {
 		}
 	}
 	// those the user said draw, whatever their list or name says, and
-	// none they said makes videos (#1399)
+	// none they said makes videos or speech (#1399)
 	for _, id := range p.KindModels(provider.KindImage) {
 		if !have[id] {
 			have[id] = true
 			out = append(out, kindModel(p, id))
 		}
 	}
-	return slices.DeleteFunc(out, func(m catalog.Model) bool { return p.ModelKind(m.ID) == provider.KindVideo })
+	return slices.DeleteFunc(out, func(m catalog.Model) bool {
+		k := p.ModelKind(m.ID)
+		return k != "" && k != provider.KindImage
+	})
 }
 
 // OfferedDrawers are Drawers less those the user unticked in p's editor
@@ -545,6 +548,11 @@ func AutoDrawer() string {
 		}
 		// one unticked in its editor isn't Automatic's choice
 		for _, m := range OfferedDrawers(p) {
+			if m.PickedOnly {
+				// another magpie's WorkBuddy, as its own Automatic
+				// never picks one (hxy920830 on X)
+				continue
+			}
 			if drawsCodex(p) && m.ID != codexDrawer {
 				// Codex CLI draws with gpt-image-2 only; a plan may be
 				// refused the others (chatgpt.com: 403, #545)
@@ -773,6 +781,12 @@ func (s *Server) images(edit bool) http.HandlerFunc {
 		}
 		keyWho, keyHeld := keyHolds(r)
 		if named && (isGroup && !groupGiven(r, keyWho, keyHeld, g, ms) || keyHeld && !isGroup && !modelAllowed(keyWho, p, model)) {
+			// a group's limit spent is its image (video) members', which a
+			// chat's FindGroup leaves out (provider.MakesOnly)
+			if isGroup && !groupBarred(keyWho, g) {
+				fail(keyGroupRefusal(w, keyWho, d.Model, ms))
+				return
+			}
 			fail(keyModelRefusal(w, keyWho, d.Model))
 			return
 		}
@@ -785,7 +799,7 @@ func (s *Server) images(edit bool) http.HandlerFunc {
 		tries := []provider.Member{{Provider: p, Model: model}}
 		if isGroup {
 			var paused []provider.Paused
-			if ms, paused = provider.PausedOut(g.Live(), ms, agentOf(r), "", ruleClock()); len(ms) == 0 && len(paused) > 0 {
+			if ms, paused = provider.PausedOut(g.Live(), ms, ruleAgentOf(r), "", ruleClock()); len(ms) == 0 && len(paused) > 0 {
 				fail(503, pausedError(d.Model, paused))
 				return
 			}
@@ -1360,8 +1374,7 @@ func (s *Server) drawOnAccounts(ctx context.Context, r *http.Request, p provider
 // it is back for a cap (else zero), and what the caller is told (asked is
 // the model as the caller named it).
 func (s *Server) drawingAccounts(r *http.Request, p provider.Provider, model, asked string) ([]candidate, int, time.Time, string) {
-	q := p
-	q.Fallback = nil
+	q := p.Alone()
 	cs := s.candidates(q, model, provider.Chat)
 	// an account whose list lacks the image model is put aside for text
 	// when another's list is unknown; for drawing it is asked last

@@ -50,8 +50,8 @@ type QuotaGroup struct {
 	Alert int `json:"alert,omitempty"`
 }
 
-// quotaGroupsMax is how many groups a provider keeps.
-const quotaGroupsMax = 12
+// QuotaGroupsMax is how many groups a provider keeps.
+const QuotaGroupsMax = 12
 
 // quotaGroupPeriods are the periods a group runs for.
 var quotaGroupPeriods = map[string]time.Duration{
@@ -98,7 +98,7 @@ func normalQuotaGroups(gs []QuotaGroup) []QuotaGroup {
 		g.Models = models
 		g.Alert = min(max(g.Alert, 0), 100)
 		out = append(out, g)
-		if len(out) == quotaGroupsMax {
+		if len(out) == QuotaGroupsMax {
 			break
 		}
 	}
@@ -292,18 +292,4 @@ func periodEnd(period string, now time.Time) time.Time {
 		return time.Date(now.Year(), now.Month()+1, 1, 0, 0, 0, 0, time.Local)
 	}
 	return day.AddDate(0, 0, 1)
-}
-
-// groupCards are the cards among qs with quota groups, each with its
-// groups' windows alone: what quota history keeps of a balance card.
-func groupCards(qs []SubscriptionQuota) []SubscriptionQuota {
-	var out []SubscriptionQuota
-	for _, q := range qs {
-		if !slices.ContainsFunc(q.Windows, func(w QuotaWindow) bool { return w.Group }) {
-			continue
-		}
-		q.Windows = slices.DeleteFunc(slices.Clone(q.Windows), func(w QuotaWindow) bool { return !w.Group })
-		out = append(out, q)
-	}
-	return out
 }

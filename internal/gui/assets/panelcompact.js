@@ -11,12 +11,13 @@ window.panelCompact = kept("panelCompact", false);
 window.panelCard = (q, first) => (panelCompact ? compactCard(q, first) : panelQuotaCard(q, first));
 
 // compactToggle is the foot's pill that turns it on and off, kept for the
-// next time the panel opens
+// next time the panel opens. Like the rings' Used/Left, it names the way
+// the cards are drawn now and its tip says what a click does (zyh6036 on
+// X: grey or black text alone didn't say whether it was on)
 window.compactToggle = () => {
-  const b = el("button", "pq-more pq-compact", t("Minimal"));
+  const b = el("button", "pq-more pq-compact", t(panelCompact ? "Minimal" : "Detailed"));
   b.type = "button";
-  b.title = t("Show each window on one line");
-  b.setAttribute("aria-pressed", String(panelCompact));
+  b.title = t(panelCompact ? "Show the details of each window" : "Show each window on one line");
   b.onclick = () => {
     panelCompact = !panelCompact;
     keep("panelCompact", panelCompact);
@@ -104,7 +105,7 @@ function compactCard(q, first) {
   card.dataset.card = trayCardID(q);
   if (q.balanceCard) card.dataset.balCard = q.balanceCard;
   if (first) card.classList.add("first");
-  card.title = [q.name, q.named && q.alias, planName(q.plan), q.until ? planTerm(q) : ""].filter(Boolean).join(" · ");
+  card.title = [q.name, quotaShown(q).own && quotaShown(q).text, planName(q.plan), q.until ? planTerm(q) : ""].filter(Boolean).join(" · ");
   // the account's name, its refresh right after it (open while the card
   // is hovered or the refresh has the keyboard's focus, always on a
   // touch screen), and its eye while Hide accounts is on

@@ -428,6 +428,11 @@ const (
 	// fmtScience is Claude Science's local-mcp.json: a list of servers,
 	// each by its name, a command alone (science.go)
 	fmtScience
+	// fmtFreehand is FreeHand's ~/.freehand/config.json, the file magpie
+	// sets its model in: mcp_servers of command/args/env or url/headers,
+	// no type or transport, and a url is streamable HTTP alone
+	// (freehand/mcp.py; the file is read with json.loads, session.py)
+	fmtFreehand
 )
 
 // mcpFile is the file an agent keeps its user-wide MCP servers in.
@@ -440,8 +445,9 @@ type mcpFile struct {
 	Key string
 	// Also are files given the same servers, read from Path: dsh's other
 	// profiles, pi-mcp-extension's mcp.json beside pi-mcp-adapter's file,
-	// Claude Desktop's Claude-3p file (each with the user's own fields in
-	// its entry kept).
+	// Claude Desktop's Claude-3p file, the .claude.json of each Claude
+	// Code account Orca manages (each with the user's own fields in its
+	// entry kept).
 	Also []string
 	// Extra are files servers are found in too, for bringing into the
 	// library, but not written: Pi's mcp.json that pi-mcp-adapter no longer
@@ -464,6 +470,9 @@ type mcpFile struct {
 	// Call is the agent's own tool timeout key, where it isn't its
 	// format's (OmO's, AtomCode's)
 	Call *callKey
+	// locked: Claude Code saves the file under its lock, as it does
+	// claudeJSON (an Orca account's, Also of that)
+	locked bool
 	// Managed are Claude Desktop's profiles of magpie's, where a remote
 	// server goes (desktop_managed.go): none while it is off magpie's
 	// gateway, which then reaches no remote server
@@ -493,7 +502,7 @@ func (f *mcpFile) key() string {
 	switch f.Format {
 	case fmtOi:
 		return "servers"
-	case fmtCodex, fmtHermes, fmtGrok:
+	case fmtCodex, fmtHermes, fmtGrok, fmtFreehand:
 		return "mcp_servers"
 	case fmtOpenCode, fmtCrush:
 		return "mcp"
@@ -519,7 +528,7 @@ func (f *mcpFile) supports(s *Server) error {
 			return errDesktopURL
 		}
 	}
-	if s.Transport == "sse" && (f.Format == fmtCodex || f.Format == fmtGoose || f.Format == fmtDsh || f.Format == fmtPiNative || f.Format == fmtGrok || f.Format == fmtCommandCode || f.Format == fmtZed || f.Format == fmtKiro || f.Format == fmtTrae || f.Format == fmtLiveAgent || f.Format == fmtPIDesktop || f.Format == fmtOi) {
+	if s.Transport == "sse" && (f.Format == fmtCodex || f.Format == fmtGoose || f.Format == fmtDsh || f.Format == fmtPiNative || f.Format == fmtGrok || f.Format == fmtCommandCode || f.Format == fmtZed || f.Format == fmtKiro || f.Format == fmtTrae || f.Format == fmtLiveAgent || f.Format == fmtPIDesktop || f.Format == fmtOi || f.Format == fmtFreehand) {
 		return errNoSSE
 	}
 	if f.Format == fmtOi {
@@ -581,7 +590,8 @@ var errNoRemote = errors.New("no-remote")
 // type = "sse" is taken, but it speaks streamable HTTP to it all the same,
 // Command Code, whose own add refuses sse, Zed, whose only remote transport
 // POSTs to the url: crates/context_server/src/transport/http.rs, Kiro CLI,
-// whose docs name no SSE at all).
+// whose docs name no SSE at all, FreeHand, whose client speaks streamable
+// HTTP alone: freehand/mcp.py).
 var errNoSSE = errors.New("no-sse")
 
 // ordered is a JSON object that keeps its keys in the order given, so an
@@ -1246,10 +1256,11 @@ func (f *mcpFile) encode(s *Server) ordered {
 				add("env", oiRefs(s.Env))
 			}
 		}
-	case fmtKiro, fmtTrae:
+	case fmtKiro, fmtTrae, fmtFreehand:
 		// as the docs show them: command/args/env, or url/headers — no
 		// type, the entry's shape saying which (kiro.dev/docs/mcp/
-		// configuration); an SSE server never comes this far
+		// configuration); an SSE server never comes this far. FreeHand's
+		// own example writes the same keys (freehand/mcp.py)
 		if s.Remote() {
 			add("url", s.URL)
 			optional("headers", s.Headers)
@@ -1607,10 +1618,11 @@ func (f *mcpFile) decode(name string, m map[string]any) (*Server, bool) {
 		} else {
 			local(str(m, "command"), m["args"], env)
 		}
-	case fmtKiro, fmtTrae:
+	case fmtKiro, fmtTrae, fmtFreehand:
 		// a url is streamable HTTP: the docs give no way to name SSE
 		// (kiro.dev/docs/mcp/configuration), so no transport in the entry
-		// is read as one
+		// is read as one; FreeHand speaks streamable HTTP to a url too
+		// (freehand/mcp.py)
 		if u := str(m, "url"); u != "" {
 			remote("http", u, m["headers"])
 		} else {
@@ -1862,9 +1874,9 @@ func (f *mcpFile) read() (map[string]*Server, error) {
 			out[name] = s
 		}
 	}
-	if (f.Format == fmtPi || f.Format == fmtPiNative || f.Format == fmtDesktop) && err == nil {
-		// Pi's (or Desktop's) other files, the one magpie writes first
-		// winning a name
+	if (f.Format == fmtPi || f.Format == fmtPiNative || f.Format == fmtDesktop || f.Format == fmtClaude) && err == nil {
+		// Pi's (or Desktop's, or Orca's Claude Code accounts') other files,
+		// the one magpie writes first winning a name
 		for _, p := range append(slices.Clone(f.Also), f.Extra...) {
 			more, _ := (&mcpFile{Path: p, Format: f.Format}).read()
 			for name, s := range more {
@@ -1879,12 +1891,14 @@ func (f *mcpFile) read() (map[string]*Server, error) {
 
 // also is the file of each of Also, for formats written file by file.
 func (f *mcpFile) also() []*mcpFile {
-	if f.Format != fmtPi && f.Format != fmtDesktop {
+	if f.Format != fmtPi && f.Format != fmtDesktop && f.Format != fmtClaude {
 		return nil
 	}
 	var out []*mcpFile
 	for _, p := range f.Also {
-		out = append(out, &mcpFile{Path: p, Format: f.Format})
+		// a Claude Code account's .claude.json (Orca's), saved under its
+		// own lock like the user's
+		out = append(out, &mcpFile{Path: p, Format: f.Format, locked: f.Format == fmtClaude})
 	}
 	return out
 }
@@ -1958,6 +1972,9 @@ var owned = map[mcpFormat][]string{
 	// cwd, oauth, disabled and fromGalleryId are the user's (TRAE CN's
 	// own entries); a transport names nothing TRAE CN reads
 	fmtTrae: {"transport", "url", "headers", "command", "args", "env"},
+	// FreeHand reads neither a type nor a transport: the entry's shape
+	// says which, and a url is streamable HTTP (freehand/mcp.py)
+	fmtFreehand: {"url", "headers", "command", "args", "env"},
 	// description and oauth are the user's; a type or transport names
 	// only SSE to oi, which it refuses
 	fmtOi: {"type", "transport", "url", "headers", "command", "args", "env"},
@@ -2230,11 +2247,12 @@ func (f *mcpFile) del(name string) error {
 // claudeLock takes the lock Claude Code saves its .claude.json under,
 // when the file f writes is that one (claudeJSON): held while it is read
 // and written back, or a save of its own between the two is lost
-// (#4747). No other file of the library's has a lock of Claude Code's to
-// take, and a distro's copy isn't this machine's file: the Claude Code
-// there saves under a lock in the distro's own files.
+// (#4747); the same for an Orca account's (locked). No other file of the
+// library's has a lock of Claude Code's to take, and a distro's copy
+// isn't this machine's file: the Claude Code there saves under a lock in
+// the distro's own files.
 func (f *mcpFile) claudeLock() (func(), error) {
-	if f.Format != fmtClaude || filepath.Clean(f.Path) != filepath.Clean(claudeJSON()) {
+	if f.Format != fmtClaude || !f.locked && filepath.Clean(f.Path) != filepath.Clean(claudeJSON()) {
 		return func() {}, nil
 	}
 	return claudelock.Config(f.Path)

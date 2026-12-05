@@ -169,6 +169,10 @@ type pluginEntryJSON struct {
 	Agent        *pluginAgentJSON `json:"agent,omitempty"`
 	IsAgent      bool             `json:"isAgent,omitempty"`
 	InMagpieOnly bool             `json:"inMagpieOnly,omitempty"`
+	// IsPage is whether it is a page plugin as Discover reads one
+	// (plugin.SaysPage): a page whose module of its own, if any, is its
+	// page's service, so its row is a page's and not a provider's
+	IsPage bool `json:"isPage,omitempty"`
 	// Page is the page it adds to the window (magpie.page), said of one
 	// switched off too: what the row shows before it is turned on, with
 	// what the page may read of magpie's
@@ -414,6 +418,7 @@ func pluginsState(ctx context.Context, w Windows) pluginsJSON {
 				j.Actions = append(j.Actions, pluginActionInfoJSON{Menu: a.Menu, Title: a.Title})
 			}
 			j.InMagpieOnly = plugin.InMagpieOnly(plugin.Target(e.Spec))
+			j.IsPage = w.Page != nil && plugin.SaysPage(plugin.Target(e.Spec))
 		}
 		for _, c := range clashes[e.Spec] {
 			n := idName[c.ID]
@@ -500,8 +505,11 @@ func npmNames(es []plugin.Entry) []string {
 // pluginListings are the plugins magpie suggests, each with what npm said
 // of it last (asking npm again is /api/plugins/npm's), so Discover is drawn
 // without waiting on npm.
-func pluginListings(ctx context.Context) []pluginListingJSON {
+func pluginListings(ctx context.Context, wait bool) []pluginListingJSON {
 	ls := plugin.Market(ctx)
+	if wait {
+		ls = plugin.MarketWait(ctx)
+	}
 	names := make([]string, 0, len(ls))
 	for _, l := range ls {
 		names = append(names, l.Package)
@@ -649,8 +657,18 @@ func pluginRoutes(mux *http.ServeMux, w Windows) {
 	})
 	// the market in parts, as the page draws it (#488): the plugins
 	// suggested, at once, then what npm says of the packages named
+	// A list older than its ten minutes is given at once while a newer one
+	// is read: stale says so, and the page asks again with wait, and
+	// redraws with what the read brought (a plugin just added to the
+	// community's registry.json)
 	mux.HandleFunc("GET /api/plugins/listings", func(rw http.ResponseWriter, r *http.Request) {
-		writeJSON(rw, map[string]any{"listings": pluginListings(r.Context())})
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		out := map[string]any{"listings": pluginListings(ctx, r.URL.Query().Get("wait") != "")}
+		if plugin.MarketReading() {
+			out["stale"] = true
+		}
+		writeJSON(rw, out)
 	})
 	// the agents a suggested plugin adds that aren't installed here: the
 	// Agents page's Install another agent says Plugins has them
@@ -731,7 +749,10 @@ func pluginRoutes(mux *http.ServeMux, w Windows) {
 				names = append(names, n)
 			}
 		}
-		info := plugin.Info(r.Context(), names)
+		// what npm said last of a package asked again now is given at
+		// once, marked stale: the page asks again with wait for npm's
+		// newer answer (a version published since)
+		info, asking := plugin.InfoPage(r.Context(), names, r.URL.Query().Get("wait") != "")
 		keys := make([]string, 0, len(info))
 		ns := make([]*plugin.NPM, 0, len(info))
 		for k, n := range info {
@@ -741,7 +762,11 @@ func pluginRoutes(mux *http.ServeMux, w Windows) {
 		for i, k := range keys {
 			info[k] = *ns[i]
 		}
-		writeJSON(rw, map[string]any{"npm": info})
+		out := map[string]any{"npm": info}
+		if asking {
+			out["stale"] = true
+		}
+		writeJSON(rw, out)
 	})
 	// what each version of the named packages changed, from the plugins
 	// repo's changes.json (plugins#1736); one it doesn't name, or every

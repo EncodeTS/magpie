@@ -323,7 +323,8 @@ func (l *Library) routedFor(t *Target, sharers []string, cp bool, inShared func(
 // skills routed, and its entry in the folder; with none routed, the entry
 // magpie made there goes, and its folder. An entry of magpie's by another
 // name (the router's before the user renamed it) goes either way.
-func (l *Library) placeRouter(t *Target, routed, slash map[string]bool, a *Applied, res *Result) {
+// sharers are the agents reading t's folder too (skillsSharers).
+func (l *Library) placeRouter(t *Target, sharers []string, routed, slash map[string]bool, a *Applied, res *Result) {
 	id := t.Agent.ID
 	name := l.routerName()
 	p := filepath.Join(t.Skills, name)
@@ -348,19 +349,31 @@ func (l *Library) placeRouter(t *Target, routed, slash map[string]bool, a *Appli
 		l.routerCommands(t, nil, a, res)
 		return
 	}
+	// the agent's folder first: a dsh, Codex or Pi given its first skill
+	// has no ~/.dsh/skills yet, and every stub's link failed there, leaving
+	// the router alone until the next sync (xiall on X, "/neat-freak" not
+	// in dsh's picker on 0.1.5626). The router's folder is named by the
+	// real one's path, which a folder not there yet can't give (a ~/.dsh
+	// that is a link), so it is made before that name is
+	if err := os.MkdirAll(t.Skills, 0o755); err != nil {
+		res.fail(id, "skill:"+name, err)
+		return
+	}
+	dir = routerDir(t.Skills)
 	changed, at, unnamed, err := writeRouter(dir, t.Skills, name, routed)
 	if err != nil {
 		res.fail(id, "skill:"+name, err)
 		return
 	}
 	a.RouterUnnamed = unnamed
-	placeStubs(t, slash, at, res)
+	placeStubs(t, slash, at, res, func(n string) string {
+		if as := l.nameIn(t, sharers, n); as != "" {
+			return as
+		}
+		return n
+	})
 	if !routerEntry(p) || realDir(p) != realDir(dir) {
 		unlink(p) // magpie's, to an old folder: routerWhy left a user's alone
-		if err := os.MkdirAll(t.Skills, 0o755); err != nil {
-			res.fail(id, "skill:"+name, err)
-			return
-		}
 		if err := dirLink(dir, p); err != nil {
 			res.fail(id, "skill:"+name, err)
 			return
@@ -758,35 +771,67 @@ func routerDesc(names []string, desc func(int) string) (string, int) {
 // others: Gemini CLI (0.35) and Alma read neither, so a stub's
 // description would be in their prompt again, as with the router off.
 func slashAgent(t *Target) bool {
-	if t == nil || t.Agent == nil || t.Agent.Plugin != "" {
-		return false
-	}
-	id, _, _ := strings.Cut(t.Agent.ID, "@")
-	id, _, _ = strings.Cut(id, "#")
-	switch id {
+	switch baseID(t) {
 	case "codex", "pi", "droid", "dsh":
 		return true
 	}
 	return false
 }
 
+// baseID is t's agent's id without the distro or profile it is of; "" for
+// a plugin's agent, or none.
+func baseID(t *Target) string {
+	if t == nil || t.Agent == nil || t.Agent.Plugin != "" {
+		return ""
+	}
+	id, _, _ := strings.Cut(t.Agent.ID, "@")
+	id, _, _ = strings.Cut(id, "#")
+	return id
+}
+
+// keepsFlag is whether the agent t leaves a stub, which says
+// disable-model-invocation, out of its model's prompt: every slashAgent,
+// and Claude Code, whose own skill by that name it is ("Control who
+// invokes a skill" in its skills docs), and which takes a skill over a
+// command of the same name ("Resolve skills that share a name"), so the
+// /name it has from routerCommands stays the one.
+func keepsFlag(t *Target) bool { return slashAgent(t) || baseID(t) == "claude" }
+
 // slashFor are the skills routed in t's folder that get a stub there to
-// type them by: none when t, or another agent that reads this folder (the
-// very same one, or as its SkillsAlso: Alma reads Codex's), would put a
-// stub's description in its prompt, and none for a skill only the model
-// calls (user-invocable: false).
+// type them by: none for a skill only the model calls (user-invocable:
+// false), and none at all unless an agent whose own folder it is (t, or
+// another agent sharing the very same folder) types skills by stubs, and
+// every agent that reads the folder keeps a stub out of its prompt: those
+// whose own folder it is, and those that read one of theirs as their
+// SkillsAlso (Alma reads Codex's; Crush, DevEco Code and OpenCode Claude
+// Code's). A dsh whose ~/.dsh/skills is Claude Code's folder (xiall on X)
+// gets its stubs there, Claude Code being the only other reader; each of
+// the two agents' syncs asks the same, so neither takes out the other's
+// stubs (routerDir, and so stubsDir, is the real folder's).
 func slashFor(t *Target, all []*Target, sharers []string, routed map[string]bool) map[string]bool {
-	if len(routed) == 0 || !slashAgent(t) {
+	if len(routed) == 0 || !keepsFlag(t) {
 		return nil
 	}
+	owners := append([]string{t.Agent.ID}, sharers...)
+	typed := slashAgent(t)
 	for _, o := range all {
 		if o == t || o.Skills == "" {
 			continue
 		}
-		reads := slices.Contains(sharers, o.Agent.ID) || slices.Contains(o.SkillsAlso, t.Agent.ID)
-		if reads && !slashAgent(o) {
+		own := slices.Contains(sharers, o.Agent.ID)
+		reads := own || slices.ContainsFunc(o.SkillsAlso, func(id string) bool { return slices.Contains(owners, id) })
+		if !reads {
+			continue
+		}
+		if !keepsFlag(o) {
 			return nil
 		}
+		if own && slashAgent(o) {
+			typed = true
+		}
+	}
+	if !typed {
+		return nil
 	}
 	out := map[string]bool{}
 	for n := range routed {
@@ -878,9 +923,11 @@ func writeIfNot(p, s string) (bool, error) {
 
 // placeStubs writes the stub of each skill in slash and links it into t's
 // folder by the skill's name; at is where each one's SKILL.md is read
-// (writeRouter). An entry there that isn't magpie's is left as it is:
-// routedFor routes no skill with one.
-func placeStubs(t *Target, slash map[string]bool, at map[string]string, res *Result) {
+// (writeRouter). The stub's SKILL.md names it as named gives: the skill's
+// name, or one an agent that drops that name takes (skill_specname.go). An
+// entry there that isn't magpie's is left as it is: routedFor routes no
+// skill with one.
+func placeStubs(t *Target, slash map[string]bool, at map[string]string, res *Result, named func(string) string) {
 	id := t.Agent.ID
 	sd := stubsDir(t.Skills)
 	for _, n := range slices.Sorted(maps.Keys(slash)) {
@@ -889,7 +936,7 @@ func placeStubs(t *Target, slash map[string]bool, at map[string]string, res *Res
 		}
 		m, _ := readMeta(skillDir(n))
 		d := filepath.Join(sd, n)
-		w1, err := writeIfNot(filepath.Join(d, "SKILL.md"), stubText(n, m, at[n]))
+		w1, err := writeIfNot(filepath.Join(d, "SKILL.md"), stubText(named(n), m, at[n]))
 		if err != nil {
 			res.fail(id, "skill:"+n, err)
 			continue

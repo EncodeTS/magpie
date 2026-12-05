@@ -545,15 +545,16 @@ func codexIn(at place) *Agent {
 			return nil
 		}
 		// relisted: a named file now lists other models (a provider added
-		// or removed in magpie, a model the backend lists now), which
+		// or removed in magpie, a model the backend lists now), or its
+		// models in another order (a provider or a model dragged), which
 		// the app's app-server, reading the file only as it starts, would
-		// show only at the app's next launch (ashh on Discord)
+		// show only at the app's next launch (ashh on Discord, twice)
 		relisted := false
 		if cur, err := edit.Read(deskPath); err != nil || string(cur) != string(b) {
 			if err := edit.WriteAtomic(deskPath, b); err != nil {
 				return err
 			}
-			relisted = named && deskSlugs(cur) != deskSlugs(b)
+			relisted = named && deskNames(cur) != deskNames(b)
 		}
 		if named && relisted {
 			stash(map[string]string{at.key("codex.desk_at"): strconv.FormatInt(time.Now().UnixNano(), 10)})
@@ -2189,7 +2190,7 @@ func codexIn(at place) *Agent {
 			if err != nil {
 				return ""
 			}
-			return deskSlugs(b)
+			return deskNames(b)
 		},
 		HoldMatters: func() bool {
 			return stashShared()[at.key("codex.login")] == "" && chatGPT() &&
@@ -2604,7 +2605,7 @@ func codexIn(at place) *Agent {
 						}
 						note := e.Provider.Name + " · via magpie"
 						if a := e.Provider.Account; a != nil && a.User != "" {
-							note = a.User + " · via magpie"
+							note = e.Provider.AccountShown(a.User) + " · via magpie"
 						}
 						out = append(out, Option{Value: e.ID, Label: e.Name, Note: note, Icon: e.Provider.Icon,
 							Group: e.Provider.Name, Ref: e.ID, Context: e.Context})
@@ -2632,7 +2633,7 @@ func codexIn(at place) *Agent {
 						}
 						note := e.Provider.Name + " · via magpie"
 						if a := e.Provider.Account; a != nil && a.User != "" {
-							note = a.User + " · via magpie"
+							note = e.Provider.AccountShown(a.User) + " · via magpie"
 						}
 						out = append(out, Option{Value: e.ID, Label: e.Name, Note: note, Icon: e.Provider.Icon,
 							Group: e.Provider.Name, Ref: e.ID, Context: e.Context})
@@ -2733,7 +2734,7 @@ func codexIn(at place) *Agent {
 						{Value: "", Label: "ChatGPT", Note: "magpie's models join Codex's own; Codex stays signed in to ChatGPT, and while the Codex app blocks its account (out of allowance, no credits left) magpie is Codex's provider, so the app still sends"},
 						{Value: "chatgpt", Label: "Always ChatGPT", Note: "as ChatGPT, and kept so while the Codex app blocks its account: magpie never becomes Codex's provider. The Codex app may then send nothing till the account has room; Codex CLI goes on through magpie"},
 						{Value: "api", Label: "magpie API", Note: "magpie is Codex's provider, with magpie's models only; the Codex app keeps its ChatGPT account (its chats, projects and Chrome control) while the account has room"},
-						{Value: codexGatewayLogin, Label: "magpie gateway", Note: "magpie is Codex's provider, with magpie's models only, and the Codex app signs in through magpie's gateway too: ChatGPT accounts added in magpie only serve magpie's models. The app has none of its ChatGPT chats, projects or Chrome control"},
+						{Value: codexGatewayLogin, Label: "Always magpie", Note: "magpie is Codex's provider for good, with magpie's models only: nothing switches at the limit or the reset. The Codex app signs in through magpie's gateway too, and ChatGPT accounts added in magpie serve it through magpie's models and routing groups. The app has none of its ChatGPT chats, projects or Chrome control"},
 					}
 				},
 			},
@@ -2766,12 +2767,14 @@ func codexIn(at place) *Agent {
 	return a
 }
 
-// codexGatewayLogin is Codex's sign-in field set to magpie gateway: magpie
-// API with the Codex app on magpie's gateway rather than a ChatGPT account.
+// codexGatewayLogin is Codex's sign-in field set to Always magpie (labelled
+// "magpie gateway" before #6140): magpie API with the Codex app on magpie's
+// gateway rather than a ChatGPT account, so nothing switches at the limit
+// or the reset.
 const codexGatewayLogin = "gateway"
 
 // codexAPILogin is whether the sign-in field v has magpie as Codex's
-// provider whatever its sign-in: magpie API or magpie gateway.
+// provider whatever its sign-in: magpie API or Always magpie.
 func codexAPILogin(v string) bool { return v == "api" || v == codexGatewayLogin }
 
 // ccSwitchOfficial is the provider id CC Switch 3.17 to 3.20 gave the
@@ -3379,24 +3382,44 @@ func TakeCodexLeftovers() (bool, error) {
 	return codex(home).TakeLeftovers()
 }
 
-// deskSlugs is the models a list for the Codex app names, sorted; "" for
-// one that can't be read. Their order, efforts, names and text changing
-// is no new list for a running app-server: its next launch reads them.
-func deskSlugs(b []byte) string {
+// deskNames is what the picker of an app-server reading the list b for
+// the Codex app shows: the models it lists, in its order (priority, then
+// place in the file), then the hidden ones, sorted; "" for one that can't
+// be read. A model added, removed, shown, hidden or moved is another
+// list; its efforts, names and text changing are not, and wait for the
+// app-server's next launch.
+func deskNames(b []byte) string {
+	type entry struct {
+		Slug       string `json:"slug"`
+		Visibility string `json:"visibility"`
+		Priority   int    `json:"priority"`
+	}
 	var l struct {
-		Models []struct {
-			Slug string `json:"slug"`
-		} `json:"models"`
+		Models []entry `json:"models"`
 	}
 	if json.Unmarshal(b, &l) != nil {
 		return ""
 	}
-	slugs := make([]string, 0, len(l.Models))
+	var listed []entry
+	var hidden []string
 	for _, m := range l.Models {
-		slugs = append(slugs, m.Slug)
+		if m.Visibility == "hide" {
+			hidden = append(hidden, m.Slug)
+		} else {
+			listed = append(listed, m)
+		}
 	}
-	slices.Sort(slugs)
-	return strings.Join(slugs, "\n")
+	slices.SortStableFunc(listed, func(a, b entry) int { return cmp.Compare(a.Priority, b.Priority) })
+	slices.Sort(hidden)
+	names := make([]string, 0, len(l.Models)+1)
+	for _, m := range listed {
+		names = append(names, m.Slug)
+	}
+	// the hidden ones after a line of their own: one shown or hidden is
+	// another list too
+	names = append(names, "")
+	names = append(names, hidden...)
+	return strings.Join(names, "\n")
 }
 
 // CodexDesktopList is the list a Codex beside its ChatGPT sign-in is

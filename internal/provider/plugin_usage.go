@@ -90,14 +90,15 @@ func pluginAskableLogins(pp plugin.Provider) []Login {
 // usageWithheld are the plugin providers whose allowance magpie doesn't
 // ask for: those that act only when asked (askedOnly), Antigravity's.
 // Reading it is agy's /usage per account, about a dozen calls to Google,
-// asked again every few minutes, and in agy-cli's case through
-// `agy -p`, the one way of running agy that Google can tell apart from its
-// own TUI; developers said it puts the account at risk (xuanwo on X). T3
-// Code, which runs agy as agy-cli does (agy acp), asks Google nothing of
-// its own either. No card, account row, routing or warm-up reads it on its
-// own. "Switch agy's account automatically", which the user turns on, reads
-// the account agy is on (agySwitchReading), and a refresh of agy-cli's
-// card or account row reads it once (agy_asked.go).
+// asked again every few minutes, and in agy-cli's case before agy 1.5.22
+// through `agy -p`, the one way of running agy that Google can tell apart
+// from its own TUI; developers said it puts the account at risk (xuanwo on
+// X). No account row, routing or warm-up reads it on its own. "Switch
+// agy's account automatically", which the user turns on, reads the account
+// agy is on (agySwitchReading), a refresh of agy-cli's card or account row
+// reads it once (agy_asked.go), and where agy has its own read-only
+// `agy usage` (1.5.22), agy-cli's card reads the account agy is on every
+// ten minutes (agy_auto_read.go).
 var usageWithheld = askedOnly
 
 // UsageWithheld says magpie asks plugin provider id for no account's
@@ -130,9 +131,15 @@ func UsageUnread(agent string) string {
 			return ""
 		}
 		why := "usage not read: asking Google for it every few minutes puts the account at risk"
-		if pp.ID == agyCLIID {
-			// read when the user asks, the account agy is on (agy_asked.go)
-			why = "usage read only when you ask, for the account agy is on: magpie quota refresh agy-cli"
+		switch pp.ID {
+		case agyCLIID:
+			// the account agy is on by itself where agy has `agy usage`
+			// (agy_auto_read.go); each account when the user asks
+			// (agy_asked.go)
+			why = "usage read when you ask (magpie quota refresh agy-cli [<account>]), and for the account agy is on every 10 minutes with agy " + agyUsageCmdMin + " or later"
+		case agyTUIID:
+			// read when the user asks, each account (agyTUICardFetches)
+			why = "usage read only when you ask: magpie quota refresh agy-tui <account>"
 		}
 		if pp.ID == agyCLIID && agyAutoSwitching() {
 			why += "; Switch by itself reads the account agy is on, and app.log says why it didn't switch"
@@ -176,7 +183,7 @@ func pluginLoginQuota(ctx context.Context, l Login) SubscriptionQuota {
 		q.Error = "no such plugin provider"
 		return q
 	}
-	asked := pp.ID == agyCLIID && isAgyAsked(ctx)
+	asked := readWhenAsked(pp.ID) && isAgyAsked(ctx)
 	if usageWithheld[pp.ID] && !isAgySwitchReading(ctx) && !asked {
 		q.Error = errUsageWithheld
 		return q
@@ -191,9 +198,11 @@ func pluginLoginQuota(ctx context.Context, l Login) SubscriptionQuota {
 		q.Error = "not signed in"
 		return q
 	}
-	// a read of agy's usage, the user's or Switch automatically's, runs
-	// `agy -p /usage` alone (agy_asked.go), never agy acp or agy's TUI;
-	// an agy-cli too old to be asked so isn't asked
+	// a read of agy's usage, the user's or magpie's own (Switch
+	// automatically's, agy_auto_read.go's), runs agy's own /usage alone
+	// (`agy usage` on agy 1.5.22 and later, `agy -p /usage` before;
+	// agy_asked.go), never agy acp or agy's TUI; an agy-cli too old to be
+	// asked so isn't asked
 	printOnly := pp.ID == agyCLIID && (asked || isAgySwitchReading(ctx))
 	if printOnly && agyPluginOld(pp) {
 		q.Error = errAgyPluginOld
@@ -206,7 +215,8 @@ func pluginLoginQuota(ctx context.Context, l Login) SubscriptionQuota {
 	switch {
 	case asked:
 		// the user's refresh: agy-cli may let agy renew an ended sign-in,
-		// which Switch automatically's reading never does (plugins#1923)
+		// which Switch automatically's reading never does (plugins#1923);
+		// agy-tui reads with `agy usage` in the account's home either way
 		read = plugin.AccountUsageAsked
 	case printOnly:
 		read = plugin.AccountUsagePrintOnly

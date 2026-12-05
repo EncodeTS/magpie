@@ -51,7 +51,8 @@ var claudeDesktopApp = desktopApp{id: "com.anthropic.claudefordesktop", names: [
 
 // restartApps are the agents whose desktop app the Agents row restarts.
 // macOS: Claude.app, WorkBuddy.app and WorkBuddy AI.app (both run an
-// executable named Electron), OpenMausBot.app and PI-Desktop.app. Windows:
+// executable named Electron), OpenMausBot.app, PI-Desktop.app,
+// Tinycast.app and GitHub Copilot.app. Windows:
 // Claude Desktop is claude.exe, from Squirrel's %LOCALAPPDATA%\AnthropicClaude
 // (a claude.exe stub beside app-<version>\claude.exe) or its MSIX
 // (desktopdir's Claude_… and AnthropicPBC.Claude_…), never Claude
@@ -80,6 +81,16 @@ var restartApps = map[string]restartable{
 	// or a portable exe run from a temporary folder) wasn't to hand, so it
 	// has no Restart there
 	"pi-desktop": {mac: piDesktopApp},
+	// Tinycast reads its AI connections at start, and again only when its
+	// own Settings window changes one (tinycast.go); it is macOS only
+	"tinycast": {mac: tinycastApp},
+	// GitHub Copilot's open window may hold the models it listed
+	// (copilot_app.go); on Windows it is github.exe in a folder GitHub
+	// Copilot, the per-user installer's under %LOCALAPPDATA%\Programs or
+	// the MSI's under Program Files
+	"copilot-app": {mac: copilotAppMac, winExe: "github.exe", win: func(image string) bool {
+		return winBase(image, "github.exe") && winHas(image, `\GitHub Copilot\`)
+	}},
 	// the Antigravity app (2.x) reads agy's sign-in from the keyring at
 	// start, so a switch of agy's account (provider.AgySwitchedAt, #1908)
 	// reaches it once it starts again; on Windows it is electron-builder's
@@ -359,6 +370,9 @@ func (a *Agent) AppBehind() *AppRun {
 // OpenMausBot: magpie's engine in its config.json (ombPart).
 // PI-Desktop: magpie's row in pi.sqlite, which magpie writes through
 // its WAL (piDesktopPart).
+// Tinycast: magpie's connection in its defaults domain (tinycastPart).
+// GitHub Copilot: magpie's row and its models in data.db, which magpie
+// writes through its WAL (copilotAppPart).
 // ZCode has none: it reads provider_config.json again while it runs
 // (zcode.go).
 func (a *Agent) appReads() (files []string, reads func() string) {
@@ -409,6 +423,10 @@ func (a *Agent) appReads() (files []string, reads func() string) {
 		return []string{a.Path}, func() string { return ombPart(a.Path) }
 	case "pi-desktop":
 		return []string{a.Path, a.Path + "-wal"}, func() string { return piDesktopPart(a.Dir) }
+	case "tinycast":
+		return []string{a.Path}, func() string { return tinycastPart(a.Path) }
+	case "copilot-app":
+		return []string{a.Path, a.Path + "-wal"}, func() string { return copilotAppPart(a.Path) }
 	}
 	return nil, nil
 }

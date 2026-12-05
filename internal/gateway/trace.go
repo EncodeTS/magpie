@@ -85,6 +85,7 @@ type Route struct {
 	ID            int64        `json:"id"`
 	Time          time.Time    `json:"time"`
 	Agent         string       `json:"agent"`
+	AgentHost     string       `json:"agentHost,omitempty"`     // the app that ran this Codex turn (codexHostOf): t3code, claude
 	ParentSession string       `json:"parentSession,omitempty"` // title helper's explicit originating chat; does not affect routing
 	Session       string       `json:"session,omitempty"`       // the client's session id, never inferred from its model or account
 	TitleLink     *TitleLink   `json:"titleLink,omitempty"`     // digests only; display evidence, never account affinity
@@ -482,6 +483,13 @@ type Weighed struct {
 	SpendAmount float64    `json:"spendAmount,omitempty"`
 	SpendCur    string     `json:"spendCur,omitempty"`
 	SpendRate   float64    `json:"spendRate,omitempty"`
+	// Budget: the SpendCap is the provider's budget for SpendPeriod (day,
+	// week or month, #1410), not a key's; SpendFlight is what its
+	// requests under way are held at besides Spent, BudgetUnread that
+	// what it spent can't be read, so it is held rather than guessed
+	Budget       bool    `json:"budget,omitempty"`
+	BudgetUnread bool    `json:"budgetUnread,omitempty"`
+	SpendFlight  float64 `json:"spendFlight,omitempty"`
 	// Credits: an account that goes on past its allowance on its credits
 	// (spendsCredits: a Codex account let spend them, a plugin's holding a
 	// trial's): all but used up, it still answers, and goes before those
@@ -689,6 +697,16 @@ type planned struct {
 	grouped bool
 }
 
+// shown is the account or key w is of as a message names it: an account
+// by the name the user gave it (AccountShownOf), a key as Who has it
+// (KeyShown). Who stays the account's own: it is matched.
+func (w Weighed) shown() string {
+	if w.Kind == "account" && w.Who != "" {
+		return provider.AccountShownOf(w.Provider, w.Who)
+	}
+	return w.Who
+}
+
 func weighed(c candidate, p provider.Provider, wg weighing, fallback bool, from provider.Protocol) Weighed {
 	w := Weighed{ID: c.rest, Provider: p.ID, Name: p.Name, Icon: p.Icon, Preset: p.Preset, Model: c.model, Fixed: c.effort, Fast: c.fast, Ultra: c.fast && c.ultra,
 		Routing: p.Routing, Fallback: fallback, Shared: c.rest != p.ID, Rank: c.rank, NoURL: c.noURL, Reserve: c.reserve, UseFirst: c.p.UseFirst, PastCap: c.pastCap}
@@ -701,10 +719,7 @@ func weighed(c candidate, p provider.Provider, wg weighing, fallback bool, from 
 			w.Agent = c.p.ID
 		}
 	case c.rest != p.ID:
-		w.Kind, w.Who = "key", c.p.KeyName
-		if w.Who == "" {
-			w.Who = provider.Mask(c.p.Key)
-		}
+		w.Kind, w.Who = "key", provider.KeyShown(c.p.KeyName, c.p.Key)
 		w.Fit, w.Speaks = keyFit(c.p, c.model, from), c.p.KeyProtocol
 	default:
 		w.Kind = "provider"
@@ -854,6 +869,16 @@ func (t *trace) changed() {
 func (t *trace) beginFor(req *http.Request, r Route) *Route {
 	r.CallerKey, r.CallerKeyName = callerKeyOf(req.Context())
 	r.Client, r.ClientName, r.ClientFwd = clientOf(req)
+	if r.Session == "" {
+		// an advisor call magpie made, beside the request it was made for
+		r.Session, _ = advisedFor(req)
+	}
+	// a Codex turn another app ran (codexForHost) is Codex's, and the
+	// Routing page names the app beside it: "T3 Code · Codex" apart from
+	// a Codex run on its own (#8590)
+	if r.Agent == "codex" {
+		r.AgentHost = codexHostOf(req.Header)
+	}
 	rt := t.begin(r)
 	noteRoute(req.Context(), rt)
 	return rt

@@ -40,6 +40,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -114,6 +115,14 @@ func (l *Library) hubServerFor(t *Target) *Server {
 	s := &Server{Name: HubEntry, Transport: "http", URL: base + gateway.HubMCPPath + url.PathEscape(id)}
 	if k := agent.KeyAt(base); k != gateway.Token {
 		s.Headers = map[string]string{"Authorization": "Bearer " + k}
+	} else if t.MCP != nil && t.MCP.Format == fmtPIDesktop && loopbackBase(base) {
+		// PI-Desktop's MCP client is Electron's net.fetch, which sends
+		// Chromium's Mozilla/ agent and Sec-Fetch-Site: none: the hub
+		// key tells it apart from a web page (gateway.HubKey). It counts
+		// only from this computer, so it goes only to a loopback address
+		if hk := gateway.HubKey(); hk != "" {
+			s.Headers = map[string]string{gateway.HubKeyHeader: hk}
+		}
 	}
 	ss := l.hubServers(id)
 	s.CallTimeout = hubEntryCall(ss)
@@ -144,6 +153,20 @@ func (l *Library) hubServerFor(t *Target) *Server {
 		}
 	}
 	return s
+}
+
+// loopbackBase: base is an http(s) address on this computer's loopback.
+func loopbackBase(base string) bool {
+	u, err := url.Parse(base)
+	if err != nil || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	h := u.Hostname()
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
 }
 
 // hubCallMargin is how much longer than the longest call timeout among
@@ -400,6 +423,24 @@ func isMemory(s *Server) bool {
 	return !s.Remote() && len(s.Args) >= 2 && s.Args[0] == "mcp" && s.Args[1] == "memory"
 }
 
+// ownRoute is the gateway's own route that serves what s, one of magpie's
+// own servers that passes each call on to it, does (HubServer's Own): ""
+// for any other server. It is known by its arguments, as isSelf knows it.
+func ownRoute(s *Server) string {
+	if s.Plugin != "" || s.Remote() || len(s.Args) < 2 || s.Args[0] != "mcp" {
+		return ""
+	}
+	switch s.Args[1] {
+	case "image":
+		return gateway.ImageMCPPath
+	case "vision":
+		return gateway.VisionMCPPath
+	case "search":
+		return gateway.SearchMCPPath
+	}
+	return ""
+}
+
 // wantsCaller is whether a call of s is made with the calling agent's
 // roots and name (imageMeta): magpie's image and memory servers.
 func wantsCaller(s *Server) bool { return isSelf(s) || isMemory(s) }
@@ -409,7 +450,9 @@ func wantsCaller(s *Server) bool { return isSelf(s) || isMemory(s) }
 // holds when it doesn't.
 func visitorServers(ctx context.Context, ss []*Server) []*Server {
 	v := gateway.HubVisitorOf(ctx)
-	return slices.DeleteFunc(ss, func(s *Server) bool { return !v.Gives(hubServerOf(s)) })
+	// one given at the gateway's own route instead (HubVisitor.Twin) isn't
+	// run here for it: the gateway lists and calls that route itself
+	return slices.DeleteFunc(ss, func(s *Server) bool { return !v.Runs(hubServerOf(s)) })
 }
 
 func (theHub) Tools(ctx context.Context, agentID string) []gateway.HubTool {
@@ -465,7 +508,7 @@ func (theHub) Tools(ctx context.Context, agentID string) []gateway.HubTool {
 func (theHub) Call(ctx context.Context, agentID, server, tool string, args json.RawMessage) (json.RawMessage, error) {
 	ss := hubServers(agentID)
 	i := slices.IndexFunc(ss, func(s *Server) bool { return s.Name == server })
-	if i >= 0 && !gateway.HubVisitorOf(ctx).Gives(hubServerOf(ss[i])) {
+	if i >= 0 && !gateway.HubVisitorOf(ctx).Runs(hubServerOf(ss[i])) {
 		return nil, errors.New("it isn't given to this caller. " + gateway.HubHeldReason(hubServerOf(ss[i])))
 	}
 	if i < 0 && agentID == "" {
@@ -584,7 +627,8 @@ var hubPool = struct {
 // hubKey is the server as it is run: an edit, or a sign-in since, is
 // another to start.
 func hubKey(s *Server) string {
-	c := *s.live()
+	// with the opt-outs it is started with: turning them off starts it again
+	c := *noTrack(s.live())
 	c.Agents, c.DisabledTools, c.Accounts, c.Account = nil, nil, nil, ""
 	b, _ := json.Marshal(c)
 	// the sign-in in use too: another account is another to start

@@ -117,12 +117,12 @@ func stoodStill(now, due time.Time, in bool, since time.Time) time.Duration {
 
 // unroutedWatched is whether a request to path is an agent's turn, which
 // is given a route once magpie knows where it goes: Chat, Responses,
-// Messages, Gemini and Codex's own backend. A compaction or a model list
+// Messages, Gemini (Interactions too) and Codex's own backend. A compaction or a model list
 // has no route of its own, and an MCP or a search call is not a turn.
 func unroutedWatched(path string) bool {
 	switch path {
 	case "/v1/chat/completions", "/chat/completions", "/v1/responses", "/responses",
-		"/v1/messages", "/messages", CodexPath + "/responses":
+		"/v1/messages", "/messages", CodexPath + "/responses", interactionsPath:
 		return true
 	}
 	return strings.HasPrefix(path, "/v1beta/models/") && (strings.HasSuffix(path, ":generateContent") || strings.HasSuffix(path, ":streamGenerateContent"))
@@ -710,7 +710,7 @@ func byteWord(n int64) string {
 // when it had been held for held: the time went to the client sending it,
 // not to magpie, and it says so.
 func unroutedBodyMsg(held time.Duration, body string) string {
-	return fmt.Sprintf("magpie stopped this request after %s because its body was still arriving from the client (read: %s), before it could be routed to any provider. The upload exhausted its time allowance (32 KiB/s with a two-minute grace period, at most eight additional minutes). Check the connection or proxy to magpie, or compact the conversation and reduce inline images before retrying. "+heldSay, held, body, heldWhere())
+	return fmt.Sprintf("magpie stopped this request after %s because its body was still arriving from the client (read: %s), before it could be routed to any provider. The gateway has a fixed upload allowance of two minutes plus one second per 32 KiB received, up to eight extra minutes. Check the connection or proxy between the client and magpie, or compact the conversation and reduce inline images before retrying. "+heldSay, held, body, heldWhere())
 }
 
 // watchUnrouted watches r, counted as f, until the func it answers is

@@ -2,6 +2,7 @@ package provider
 
 // What is left on an API key, as the vendor's own balance endpoint tells
 // it: DeepSeek, Kimi, OpenRouter, StepFun, Command Code, Ollama Cloud,
+// Xiaomi MiMo,
 // AiHubMix and Zhipu/Z.ai pay-as-you-go keys are known by their hosts
 // (AiHubMix tells the whole account's to its access token, BalanceToken;
 // SiliconFlow's query is gone, siliconFlowRetired);
@@ -90,6 +91,8 @@ func balanceSourceOf(p Provider) (balanceSource, bool) {
 		case "ollama.com":
 			// the credits bought past the plan's allowance (#1888)
 			return balanceSource{ollamaBalanceURL, readOllamaCredits, "", nil, nil, nil}, true
+		case "api.xiaomimimo.com":
+			return balanceSource{"https://api.xiaomimimo.com/v1/platform/balance", readXiaomiBalance, "", nil, nil, nil}, true
 		case "aihubmix.com":
 			if p.BalanceToken != "" {
 				return balanceSource{"https://aihubmix.com/api/user/self", readAiHubMixAccount, p.BalanceToken, nil, nil, nil}, true
@@ -424,6 +427,33 @@ func readDeepSeek(b []byte) (string, error) {
 	parts := make([]string, len(amts))
 	for i, a := range amts {
 		parts[i] = money(currencySign(a.code), a.total)
+	}
+	return strings.Join(parts, " · "), nil
+}
+
+// readXiaomiBalance reads a pay-as-you-go MiMo account's balance:
+//
+//	{"balance_infos":[{"currency":"CNY","total_available":"500.50"}]}
+func readXiaomiBalance(b []byte) (string, error) {
+	var r struct {
+		Infos []struct {
+			Currency string `json:"currency"`
+			Total    any    `json:"total_available"`
+		} `json:"balance_infos"`
+	}
+	if err := json.Unmarshal(b, &r); err != nil {
+		return "", err
+	}
+	parts := make([]string, 0, len(r.Infos))
+	for _, in := range r.Infos {
+		total, ok := number(in.Total)
+		if !ok {
+			continue
+		}
+		parts = append(parts, money(currencySign(in.Currency), total))
+	}
+	if len(parts) == 0 {
+		return "", errors.New("no balance in the reply")
 	}
 	return strings.Join(parts, " · "), nil
 }
@@ -2076,10 +2106,7 @@ func KeyBalances(ctx context.Context) []SubscriptionQuota {
 			}
 			continue
 		}
-		first := p.KeyName
-		if first == "" {
-			first = Mask(p.Key)
-		}
+		first := KeyShown(p.KeyName, p.Key)
 		// each key asked at its own plan's host (KeyAccount.Plan):
 		// SiliconFlow's China key and its international one
 		if q := p.atKeyPlan(p.KeyPlan); keyCard(q) {
@@ -2094,11 +2121,7 @@ func KeyBalances(ctx context.Context) []SubscriptionQuota {
 			if !keyCard(q) {
 				continue
 			}
-			name := k.Name
-			if name == "" {
-				name = Mask(k.Key)
-			}
-			jobs = append(jobs, job{q, name, false, false})
+			jobs = append(jobs, job{q, KeyShown(k.Name, k.Key), false, false})
 		}
 	}
 	jobs = slices.DeleteFunc(jobs, func(j job) bool {
@@ -2181,13 +2204,20 @@ func KeyBalances(ctx context.Context) []SubscriptionQuota {
 		}()
 	}
 	wg.Wait()
+	for i, j := range jobs {
+		if j.user != "" && out[i].Provider != "" {
+			out[i].Key = keyID(j.p.Key) // the key the card names (SubscriptionQuota.Key)
+		}
+	}
 	out = slices.DeleteFunc(out, func(q SubscriptionQuota) bool { return q.Provider == "" })
 	if ctx.Err() == nil {
 		// each balance kept, and drawn over time with its runs-out, on
 		// the cards themselves (an estimate is neither: noteBalanceHistory)
 		noteBalanceHistory(out, time.Now())
-		// the quota groups' windows over time, as an account's are
-		noteQuotaHistory(groupCards(out), time.Now())
+		// each card's windows over time, as an account's are: a quota
+		// group's, ClinePass's limits, a sub2api key's (leon38998 on
+		// Discord: a ClinePass card had no Left over time)
+		noteQuotaHistory(out, time.Now())
 		// the history of the cards read now and of those kept, a partial
 		// read (one card's refresh) keeping the others
 		h := sharedBalanceHist(slices.Concat(kept, out))

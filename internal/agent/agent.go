@@ -4,9 +4,11 @@ package agent
 
 import (
 	"bytes"
+	"context"
 	"debug/buildinfo"
 	"fmt"
 	"io"
+	"iter"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -20,6 +22,7 @@ import (
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/settings"
 )
 
 // Option is one value the picker offers for a field.
@@ -120,12 +123,21 @@ type Field struct {
 	// ("model" for Claude Code's tiers and subagents): a profile's details
 	// say so, and Drift reads the field as on that one's model (#1050).
 	Follows string
+	// CLI fields are set with `magpie <agent> <key> <value>` and carried by
+	// a profile sync, but no picker on the Agents page draws them (Pi's
+	// compat knobs, pi_compat.go).
+	CLI bool
 	// Own fields are the user's own settings of the agent's, never
 	// magpie's wiring (Claude Code's permission mode): magpie writes one
 	// only when the user picks it, so Disconnect, Reapply and a restore
 	// leave it as it is, and a profile neither keeps nor writes it. A
 	// value the user then sets in the agent itself stays theirs.
 	Own bool
+	// OwnValue says a value of a field that is otherwise magpie's wiring
+	// is the user's own (one of their own models for Pi's subagents,
+	// #8551): Apply doesn't record it as magpie's, and Disconnect and
+	// Reapply leave it as it is
+	OwnValue func(string) bool
 	// Setting is what a plugin's agent says of an Own field of its own
 	// (agentplug.Setting): its row's words, kind and default, which the
 	// GUI draws in the agent's Settings box; nil for any other field
@@ -135,6 +147,16 @@ type Field struct {
 	// to" moves a connected Codex from one wiring to the other, where Set
 	// alone only says which one the next connect takes.
 	Rewire func(string) error
+	// Gone, when set, is a value of the user's a sync took off the field,
+	// its model no longer given to the agent, to be put back when it is
+	// (Pi's subagents, piSubagentSynced): the row shows it, "" for none
+	Gone func() string
+}
+
+// owns says v is the user's own in f: f is Own, or v is a value OwnValue
+// takes for theirs.
+func (f Field) owns(v string) bool {
+	return f.Own || f.OwnValue != nil && f.OwnValue(v)
 }
 
 // Agent is one supported coding agent.
@@ -277,6 +299,12 @@ type Agent struct {
 	// on X: Codex and Orca switched each other with nothing said why).
 	Runs     func() []*Agent
 	OffTakes func() []*Agent
+	// MenuIn, for an app that runs other agents and puts magpie's models
+	// in the model menu of one of them alone (Paseo: Claude Code's, not
+	// Codex's), names that agent, and off says the app has it turned off,
+	// as the app's own config says; false where that can't be read. The
+	// Agents page says where the models went (BoYanZh, #9088).
+	MenuIn func() (name string, off bool)
 	// EndFailover takes out what account failover wrote, for magpie
 	// quitting: left there, the agent would be pointed at a gateway that
 	// no longer answers, and retry till magpie is open again (Leon920717
@@ -474,11 +502,15 @@ type Agent struct {
 	binNot func(bin string) bool
 }
 
-// binsOwn says whether bin, as binAt or proc.FindTool found it, is the
-// agent's own command: binNot, when set, turns away what another program
-// puts there under the same name.
-func (a *Agent) binsOwn(bin string) bool {
-	return bin != "" && (a.binNot == nil || !a.binNot(bin))
+// ownBin is where the agent's own command is: the first of Bin's
+// programs, as binAt ranks them, that binNot doesn't turn away as another
+// program's (binPast). "" for an agent with no Bin, and when every one
+// found is another program's.
+func (a *Agent) ownBin() string {
+	if a.Bin == "" {
+		return ""
+	}
+	return binPast(binAt(a.Bin), a.Bin, a.binNot)
 }
 
 // Running reports whether a process whose command line matches any pattern
@@ -496,7 +528,7 @@ var Running = func(patterns ...string) bool {
 		return len(patterns) > 0
 	}
 	for _, pat := range patterns {
-		if err := proc.Command("pgrep", "-f", pat).Run(); err == nil {
+		if _, err := proc.Ask(context.Background(), "pgrep", "-f", pat); err == nil {
 			return true
 		}
 	}
@@ -552,7 +584,7 @@ func (a *Agent) Detected() bool {
 	if a.sign != nil && a.sign() {
 		return true
 	}
-	if a.Bin != "" && a.findBin() != "" {
+	if a.ownBin() != "" {
 		return true
 	}
 	// one with no Bin, as its command's name is other tools' too, that
@@ -606,17 +638,42 @@ func binAt(name string) string {
 	return proc.FindTool(name)
 }
 
-func (a *Agent) findBin() string {
-	if a.Bin == "" {
-		return ""
-	}
-	if p, err := proc.LookPathWhere(a.Bin, a.binsOwn); err == nil {
-		return p
-	}
-	if p := proc.FindToolWhere(a.Bin, a.binsOwn); a.binsOwn(p) {
-		return p
+// binPast is first, the program a lookup found for the command name, when
+// not (nil: nothing) doesn't turn it away as some other program's, else
+// the next of name's programs this machine has that not doesn't: each
+// further folder of PATH, with every PATHEXT on Windows, then the folders
+// a user's tools are installed in and the registry's PATH (proc.FindTools).
+// A command name an editor or another tool also puts on PATH is not the
+// end of the search: VS Code's bin\copilot-shim before the GitHub Copilot
+// CLI's own folder on PATH had magpie say the CLI wasn't installed, though
+// copilot.exe was there further down (ailinician on Discord, #3269); a
+// terminal running `copilot` would get the editor's launcher, but magpie
+// runs the CLI by its path. "" when first is "" (nothing found), and when
+// every one is turned away. When first is not turned away it is the
+// answer, and nothing else is looked for.
+func binPast(first, name string, not func(string) bool) string {
+	for bin := range binsFrom(first, name) {
+		if not == nil || !not(bin) {
+			return bin
+		}
 	}
 	return ""
+}
+
+// binsFrom is first, then every other program this machine has for name,
+// in the order proc.FindTools ranks them; the others are looked for only
+// once first is passed over. Nothing when first is "".
+func binsFrom(first, name string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		if first == "" || !yield(first) {
+			return
+		}
+		for _, bin := range proc.FindTools(name) {
+			if bin != first && !yield(bin) {
+				return
+			}
+		}
+	}
 }
 
 // agentDir reports whether p is a folder an agent itself made. Skill
@@ -768,12 +825,42 @@ func (a *Agent) Values() map[string]string {
 // a field that picks among magpie's catalog leaves out the models the agent
 // reaches on its own (DeepSeek Harness's DeepSeek ones), but for its
 // default and the one it is set to.
+//
+// Each of magpie's models is labelled as magpie's own window names it
+// (provider.ShownName): by its provider/model id with Model IDs as names
+// on, as the agents' lists name it (#8645).
 func (a *Agent) Picks(f Field, cur map[string]string) []Option {
-	opts := f.Options(cur)
-	if !provider.OwnModelsHidden(a.ListsFor()) || !slices.ContainsFunc(opts, func(o Option) bool { return o.Ref != "" }) {
+	opts := shownLabels(f.Options(cur))
+	if !provider.OwnModelsLeftOut(a.ListsFor()) || !slices.ContainsFunc(opts, func(o Option) bool { return o.Ref != "" }) {
 		return opts
 	}
 	return slices.DeleteFunc(slices.Clone(opts), func(o Option) bool { return Own(o) && o.Value != cur[f.Key] })
+}
+
+// shownLabels is opts with each of magpie's models (Ref) labelled by
+// provider.ShownName; opts itself, which a field may share, when that
+// changes nothing.
+func shownLabels(opts []Option) []Option {
+	s := settings.Shared()
+	if !s.IDNames {
+		return opts
+	}
+	var out []Option
+	for i, o := range opts {
+		if o.Ref == "" {
+			continue
+		}
+		if l := provider.ShownName(s, o.Ref, o.Label); l != o.Label {
+			if out == nil {
+				out = slices.Clone(opts)
+			}
+			out[i].Label = l
+		}
+	}
+	if out == nil {
+		return opts
+	}
+	return out
 }
 
 // Own reports whether o is a model the agent reaches on its own, not one of

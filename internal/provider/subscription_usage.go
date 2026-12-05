@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"net/http"
@@ -32,7 +33,17 @@ type QuotaWindow struct {
 	Used      float64    `json:"used"`
 	ResetsAt  *time.Time `json:"resetsAt,omitempty"`
 	ResetSecs int64      `json:"resetSecs,omitempty"`
-	Display   string     `json:"display,omitempty"`
+	// NotReadSince is set on a window of a reading kept from before (one
+	// standing in for a read that failed or was held, keepLast's, or a
+	// Claude account's kept windows) whose reset has passed since it was
+	// read: that reset. The window has started again, so its Used is 0
+	// and its ResetsAt nil, as routing goes by (resetPassed), but nothing
+	// has read it since, so what it holds now is unknown: the GUI, the
+	// menu bar, the TUI and `magpie quota` say that, never "100% left"
+	// (shrekcg, plugins#1923: agy's held reads showed a 5 hours at 56%
+	// used as 100% left for an hour and a half).
+	NotReadSince *time.Time `json:"notReadSince,omitempty"`
+	Display      string     `json:"display,omitempty"`
 	// Text is set on a window that is its Display alone, with no share
 	// to tell: a plugin's row of what an account holds or has done
 	// (AutoClaw's 积分余额 and 每日签到, Cursor's on-demand spend, ZCode's
@@ -182,6 +193,10 @@ type QuotaWindow struct {
 	// set not to serve (Axel Burks on Discord): Usage › Overview and the
 	// menu bar leave it out, the provider's editor shows it.
 	ModelsOff bool `json:"modelsOff,omitempty"`
+	// ForModels is, for the GUI only (WithModelScope), on a window that
+	// counts some models only, those of its card's Models it counts: a
+	// Routing seat shows it only for one of them.
+	ForModels []string `json:"forModels,omitempty"`
 	// matches further scopes pools whose membership isn't one model word.
 	matches func(string) bool
 	// models and notModels are the lists a plugin's window named matches
@@ -210,7 +225,10 @@ type SubscriptionQuota struct {
 	AccessSKU string        `json:"accessSku,omitempty"`
 	User      string        `json:"user,omitempty"` // the account, so two of one vendor tell apart
 	Windows   []QuotaWindow `json:"windows"`
-	Balance   string        `json:"balance,omitempty"` // what is left on an API key, instead of windows
+	// Models is, for the GUI only (WithModelScope), what a window's
+	// ForModels are out of: the models the account is listed with.
+	Models  []string `json:"models,omitempty"`
+	Balance string   `json:"balance,omitempty"` // what is left on an API key, instead of windows
 	// BalanceParts are the Balance's amounts each apart, when the balance
 	// field the user wrote has several or a percent (cardParts)
 	BalanceParts []BalancePart `json:"balanceParts,omitempty"`
@@ -334,6 +352,12 @@ type SubscriptionQuota struct {
 	// Seat: the GUI's Hide accounts keeps the user's own name in sight
 	// and hides the others as accounts (#3656).
 	Named bool `json:"named,omitempty"`
+	// Key is, on the card of one of a provider's several keys, that key's
+	// fingerprint (KeyID): User is the key's name or mask as the card was
+	// read, and keeps it apart from the others, while the page names it
+	// by the key's name now (KeyShownOf), a rename before the next read
+	// too (quentin_hsu on X). "" on any other card.
+	Key string `json:"key,omitempty"`
 	// GatewayKey is set on the card of a gateway key a remote magpie gave
 	// this computer (#1547, remote_key_limits.go): the limit that magpie
 	// holds the key to, beside the windows that show it.
@@ -456,13 +480,66 @@ func SubscriptionUsage(ctx context.Context) []SubscriptionQuota {
 		select {
 		case <-pending:
 		case <-ctx.Done():
-			return nil
+			// the caller stopped waiting before the first read since
+			// magpie started landed: a new `magpie quota` process, whose
+			// 15 seconds ran out while an account was still being read.
+			// Nothing said meant every account's card was gone, and the
+			// CLI then called the provider a key with no balance endpoint
+			// (#9061). What was kept stands, saying it wasn't read now.
+			out := visibleQuotas(stillReading(keptCards()))
+			return withDailyCredits(withHeardClaudeCards(out), time.Now())
 		}
 	}
 	c.Lock()
 	out := visibleQuotas(c.data)
 	c.Unlock()
 	return withDailyCredits(withHeardClaudeCards(out), time.Now())
+}
+
+// errStillReading is a card's ReadError when its reading kept stands in
+// for one still under way when the caller stopped waiting.
+const errStillReading = "still being read: this is the reading kept from before"
+
+// keptCards are the accounts' cards as last read, asking no one: each
+// account's reading kept (withAccountReadings), and agy-cli's and
+// agy-tui's as their cards keep them (keptAgyUsage, keptAgyTUIUsage),
+// which LoginUsage's accounts leave out (usageWithheld). An account with
+// nothing kept has no card.
+func keptCards() []SubscriptionQuota {
+	out := withAccountReadings(nil)
+	if settings.AccountDiscoveryOff() {
+		return out
+	}
+	add := func(pp plugin.Provider, kept map[string]SubscriptionQuota) {
+		face := pluginCardFace(pp)
+		for _, user := range slices.Sorted(maps.Keys(kept)) {
+			q := kept[user]
+			if q.AsOf == nil {
+				continue // nothing read yet: no figure to stand
+			}
+			q.Provider, q.Name, q.Icon, q.User = PluginID(pp.ID), face.name, face.icon, user
+			out = append(out, q)
+		}
+	}
+	if pp, ok := agyCLIPlugin(); ok {
+		add(pp, keptAgyUsage(pp, pluginAskableLogins(pp)))
+	}
+	if pp, ok := cachedPluginProvider(agyTUIID); ok {
+		add(pp, keptAgyTUIUsage(pluginAskableLogins(pp)))
+	}
+	return out
+}
+
+// stillReading marks each of cards, a reading kept, as standing in for
+// one still under way (errStillReading), but one that says already why
+// the reading kept stands.
+func stillReading(cards []SubscriptionQuota) []SubscriptionQuota {
+	for i, q := range cards {
+		if q.AsOf != nil && q.Error == "" && q.ReadError == "" {
+			cards[i].ReadError = errStillReading
+		}
+	}
+	return cards
 }
 
 // SubscriptionUsageReading says a read of the accounts' usage is under way:
@@ -667,7 +744,7 @@ func fetchSubscriptionUsage(ctx context.Context) []SubscriptionQuota {
 	moved("grok")
 	if home, err := os.UserHomeDir(); err == nil {
 		if p, ok := codexAccount(home); ok && !hidden["codex"] {
-			if ls := accountsOf("codex"); len(ls) > 1 {
+			if ls := accountsOf("codex"); len(ls) > 1 || p.Account.standIn {
 				fetches = append(fetches, perLogin(via("codex"), ls, accountCard("codex"))...)
 			} else {
 				dir := appdir.CodexHomeIn(home)
@@ -714,6 +791,7 @@ func fetchSubscriptionUsage(ctx context.Context) []SubscriptionQuota {
 	fetches = append(fetches, pluginUsageFetches(via, hidden, placed)...)
 	// agy's usage, read only when the user refreshes it (agy_asked.go)
 	fetches = append(fetches, agyCardFetches(ctx, via, hidden)...)
+	fetches = append(fetches, agyTUICardFetches(ctx, via, hidden)...)
 	// each fetch keeps what it read (keepLast) itself: an account's
 	// reading, shared with LoginUsage, is kept once
 	out := make([]SubscriptionQuota, len(fetches))
@@ -868,7 +946,7 @@ type claudeUsageEntry struct {
 
 // windows is what e keeps as of now, partial where /usage never read it.
 func (e claudeUsageEntry) windows(now time.Time) []QuotaWindow {
-	ws := elapsed(e.ws, now)
+	ws := elapsed(e.ws, e.at, now)
 	for i := range ws {
 		ws[i].partial = !e.whole
 	}
@@ -1175,7 +1253,7 @@ func claudeWindows(ctx context.Context, user string, active bool) ([]QuotaWindow
 	// as of now, as a kept reading is: /usage gives a reset to the minute
 	// and can lag it, so a window it still counts full may have started
 	// again already
-	return elapsed(ws, time.Now()), nil
+	return elapsed(ws, now, time.Now()), nil
 }
 
 var (
@@ -1212,12 +1290,21 @@ func spareRead(ctx context.Context) bool {
 	return b
 }
 
-// elapsed is ws as of now: a window that has reset since it was read
-// starts again from nothing.
-func elapsed(ws []QuotaWindow, now time.Time) []QuotaWindow {
+// elapsed is ws, read at read, as of now: a window whose reset has passed
+// starts again from nothing (Used 0, no reset), as routing goes by. One
+// whose reset came after read is marked NotReadSince that reset: it has
+// started again since the reading, and what it holds now is unknown, not
+// full. One whose reset had passed by read is a late reading's (Claude
+// Code's /usage gives a reset to the minute and can lag it) and is left
+// unmarked. A zero read marks every window whose reset has passed.
+func elapsed(ws []QuotaWindow, read, now time.Time) []QuotaWindow {
 	out := make([]QuotaWindow, len(ws))
 	for i, w := range ws {
 		if w.ResetsAt != nil && !now.Before(*w.ResetsAt) {
+			if read.IsZero() || w.ResetsAt.After(read) {
+				at := *w.ResetsAt
+				w.NotReadSince = &at
+			}
 			w.Used, w.ResetsAt = 0, nil
 		}
 		out[i] = w

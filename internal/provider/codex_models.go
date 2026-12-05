@@ -91,7 +91,9 @@ func codexModelsAt(ctx context.Context, sign func(context.Context, *http.Request
 func CodexLiveList(ctx context.Context) ([]byte, error) {
 	home, _ := os.UserHomeDir()
 	p, ok := codexAccount(home)
-	if !ok || p.Account == nil || p.Account.sign == nil {
+	// a saved account served in Codex's place (codexStandIn) isn't one
+	// Codex is signed in to
+	if !ok || p.Account == nil || p.Account.sign == nil || p.Account.standIn {
 		return nil, errors.New("Codex is not signed in to ChatGPT")
 	}
 	ctx = ViaSignedIn(ctx, "codex")
@@ -539,7 +541,7 @@ func codexPoolModels(ms []catalog.Model) []catalog.Model { return poolModels("co
 func poolModels(agent string, ms []catalog.Model) []catalog.Model {
 	var lists [][]catalog.Model
 	for _, l := range Logins(agent) {
-		if l.Active || !l.On {
+		if l.Active || l.first || !l.On {
 			continue
 		}
 		if live, _, ok := catalog.Live(accountModels(agent, l.User)); ok {
@@ -633,7 +635,7 @@ func codexFetchSaved(ctx context.Context) {
 	ls := Logins("codex")
 	codexSavedAsked.Lock()
 	for _, l := range ls {
-		if l.Active || !l.On {
+		if l.Active || l.first || !l.On {
 			continue
 		}
 		key := accountModels("codex", l.User)
@@ -884,7 +886,8 @@ func buildCodexListTag(kind string) string {
 // A provider switched off picks nothing, as it serves no agent anything
 // (Provider.Off): its picks are kept for when it is switched on again and
 // are not a narrowing now. Usage only narrows the visible native list to
-// none, as it does the general catalog; codexModels keeps hidden jobs. Best
+// none, as it does the general catalog, till the user switches Codex's own
+// models on (OwnModelsLeftOut); codexModels keeps hidden jobs. Best
 // in family narrows it to the newest of each family the account lists, Free
 // only to the models it lists free.
 func CodexNativePicked() (map[string]bool, bool) {
@@ -893,7 +896,9 @@ func CodexNativePicked() (map[string]bool, bool) {
 		return nil, false
 	}
 	if p.ServesNone() {
-		return nil, true
+		// unless the user switched Codex's own models on since
+		// (codexOwnUsageOnly): the list left whole
+		return nil, codexOwnUsageOnly()
 	}
 	if len(p.Models) == 0 && p.BestInFamily {
 		// Best in family: the newest of each family the account lists
@@ -928,32 +933,42 @@ func CodexNativePicked() (map[string]bool, bool) {
 
 // CodexNativeWindow is the context window Codex is handed for one of the
 // ChatGPT account's own models, by the backend's slug, and the most it may
-// be raised to (0: as the entry says): the window the user set on the codex
-// provider (Provider.ContextOf), as /v1/models says it (#674). ok is false
-// for a model the user set none for, whose entry keeps the backend's window
+// be raised to (0: as the entry says): the window the user set for it on
+// the Agents page's Codex (AgentContexts, agentWindow's keys, a "*" only
+// shortening the window the entry has, #8518), else the one set on the
+// codex provider (Provider.ContextOf), as /v1/models says it (#674). ok is
+// false for a model the user set none for, whose entry keeps the backend's
+// window
 // — unless restore, for an entry not fresh from the backend: Codex's
 // models_cache.json keeps what magpie last handed it, a window since taken
 // away among it, so such an entry takes the account's own list's again.
-func CodexNativeWindow(restore bool) func(slug string) (n, most int, ok bool) {
+func CodexNativeWindow(restore bool) func(slug string, backendWindow int) (n, most int, ok bool) {
 	p, _ := find(All(), "codex")
 	live, _, _ := catalog.Live("codex")
 	capped := settings.Shared()
-	return func(slug string) (int, int, bool) {
-		if n := p.ContextOf(slug); n > 0 {
-			return capped.CappedOwn(n), 0, true
-		}
-		if !restore {
-			return 0, 0, false
-		}
-		for _, m := range live {
-			if m.ID == slug && m.Context > 0 {
-				// a list without the max (saved before magpie kept
-				// it) leaves the cache's own; Window still raises it to
-				// the window when it's below
-				return capped.Capped(m.Context), capped.Capped(m.MaxContext), true
+	return func(slug string, backendWindow int) (int, int, bool) {
+		n, most, ok := 0, 0, false
+		if own := p.ContextOf(slug); own > 0 {
+			n, ok = capped.CappedOwn(own), true
+		} else if restore {
+			for _, m := range live {
+				if m.ID == slug && m.Context > 0 {
+					// a list without the max (saved before magpie kept
+					// it) leaves the cache's own; Window still raises it
+					// to the window when it's below
+					n, most, ok = capped.Capped(m.Context), capped.Capped(m.MaxContext), true
+					break
+				}
 			}
 		}
-		return 0, 0, false
+		if ok {
+			backendWindow = n
+		}
+		e := Entry{Provider: &p, ID: "codex/" + slug, Model: slug, Context: backendWindow}
+		if override, set := agentWindow(capped.AgentContexts["codex"], e); set {
+			return capped.CappedOwn(override), 0, true
+		}
+		return n, most, ok
 	}
 }
 
@@ -1007,6 +1022,10 @@ func codexWindowsTag() []catalog.Model {
 	}
 	for _, k := range slices.Sorted(maps.Keys(p.Contexts)) {
 		out = append(out, catalog.Model{ID: "=" + k, Context: p.Contexts[k]})
+	}
+	agent := settings.Shared().AgentContexts["codex"]
+	for _, k := range slices.Sorted(maps.Keys(agent)) {
+		out = append(out, catalog.Model{ID: "~agent-window:" + k, Context: agent[k]})
 	}
 	return out
 }

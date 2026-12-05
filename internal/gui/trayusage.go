@@ -224,12 +224,38 @@ func sameTrayWindow(a, b provider.QuotaWindow) bool {
 // none was chosen or none chosen is among cs now, so a card is never left
 // empty.
 func trayShownKinds(cs []trayChoice, kinds []string) []string {
+	kinds = trayKindsNow(cs, kinds)
 	for _, c := range cs {
 		if slices.Contains(kinds, c.kind) {
 			return kinds
 		}
 	}
 	return nil
+}
+
+// trayKindsNow is kinds with a pick saved by a window's name alone, when
+// its span wasn't told ("name:month"), as the kind that window has now
+// that it is (OpenCode Go's month, #8594), so the user's pick still holds.
+func trayKindsNow(cs []trayChoice, kinds []string) []string {
+	var out []string
+	for i, k := range kinds {
+		n, ok := strings.CutPrefix(k, "name:")
+		if !ok || slices.ContainsFunc(cs, func(c trayChoice) bool { return c.kind == k }) {
+			continue
+		}
+		j := slices.IndexFunc(cs, func(c trayChoice) bool { return strings.ToLower(strings.TrimSpace(c.w.Name)) == n })
+		if j < 0 {
+			continue
+		}
+		if out == nil {
+			out = slices.Clone(kinds)
+		}
+		out[i] = cs[j].kind
+	}
+	if out == nil {
+		return kinds
+	}
+	return out
 }
 
 // withTrayKinds is qs with each window the menu bar can show named by its
@@ -303,6 +329,16 @@ func trayCardText(lang string, q provider.SubscriptionQuota, now time.Time, left
 		w, picked := c.w, kinds != nil && slices.Contains(kinds, c.kind)
 		if c.extra && !picked {
 			continue // shown nowhere unless picked
+		}
+		if w.NotReadSince != nil {
+			// started again since the reading kept for it: what it holds
+			// now is unknown, so no figure, not "100% left" (plugins#1923)
+			if kinds == nil || picked {
+				short = append(short, "—")
+			}
+			at := w.NotReadSince.In(settings.Location()).Format(trayText(lang, "Jan 2 15:04"))
+			long = append(long, trayWindowName(lang, w.Name)+" "+trayText(lang, "reset at %s, not read since", at))
+			continue
 		}
 		used := math.Max(0, math.Min(100, w.Used))
 		n := int(math.Round(used))
@@ -454,7 +490,7 @@ func trayNotAsked(lang string, cards []provider.SubscriptionQuota) []provider.Su
 }
 
 // trayAskedOnly is the tooltip's line for a card whose usage magpie reads
-// only when the user refreshes it (agy-cli's, provider.UsageReadWhenAsked)
+// only when the user refreshes it (agy-cli's and agy-tui's, provider.UsageReadWhenAsked)
 // and hasn't read yet.
 const trayAskedOnly = "magpie reads its usage only when you refresh it"
 

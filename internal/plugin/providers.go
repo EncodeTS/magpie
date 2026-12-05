@@ -154,6 +154,13 @@ type Model struct {
 	// A client's request on one of them is relayed there as it was sent,
 	// not translated to the model's own API (gaubeebangeel on X).
 	Also []string `json:"also,omitempty"`
+	// Former are the ids the plugin listed this model by before (m.former):
+	// a model it lists once with its efforts as variants where it listed
+	// one model for each effort (agy-tui's claude-opus-5-5 for its -low and
+	// -high, baranwang on X). A pick, a routing group's member, an agent's
+	// setting or a key's list naming one is this model's, and a request
+	// for one still reaches the plugin's fetch under that id.
+	Former []string `json:"former,omitempty"`
 }
 
 // Provider is a provider a plugin signs in to.
@@ -210,11 +217,24 @@ type Provider struct {
 	// tool_addition blocks. Its config hook set deferredTools on it. A
 	// plugin that doesn't say so is sent them declared (#7350): a plugin
 	// that writes the tools into its vendor's prompt reads none of them.
-	DeferredTools bool    `json:"deferredTools,omitempty"`
-	SignedIn      bool    `json:"signedIn"`
-	AuthType      string  `json:"authType"`
-	AccountID     string  `json:"accountId"`
-	Models        []Model `json:"models"`
+	DeferredTools bool `json:"deferredTools,omitempty"`
+	// Passthrough says the provider's upstream wants the agent's request
+	// as the agent sent it: its config hook set passthrough on it. A
+	// request relayed in the agent's own API reaches the plugin's fetch
+	// with the agent's bytes (the model alone named as the plugin knows
+	// it), its path's query and its headers, none of magpie's changes;
+	// the reply goes back as it came (gateway/plugin_as_sent.go).
+	Passthrough bool    `json:"passthrough,omitempty"`
+	SignedIn    bool    `json:"signedIn"`
+	AuthType    string  `json:"authType"`
+	AccountID   string  `json:"accountId"`
+	Models      []Model `json:"models"`
+	// ListKept says Models are the last good list, kept because this
+	// answer fell back (keepListed). The relist loop asks soon once, then
+	// leaves a plugin that keeps falling back on its normal interval.
+	// Never written: an answer kept so lists the same as the one before,
+	// with no change to tell (sameList).
+	ListKept bool `json:"-"`
 	// FellBack says the plugin's models hook couldn't fetch its vendor's
 	// list and gave the default one back.
 	FellBack bool `json:"fellBack,omitempty"`
@@ -377,6 +397,7 @@ type Account struct {
 	// Models are the ids of the provider's models this account has, when
 	// the provider has more than one account; none, it has them all.
 	Models    []string `json:"models,omitempty"`
+	ListKept  bool     `json:"-"` // the last good list, kept as Provider.ListKept says
 	FellBack  bool     `json:"fellBack,omitempty"`
 	ListError string   `json:"listError,omitempty"`
 }
@@ -943,6 +964,7 @@ func keepListed(ps, last []Provider) []Provider {
 		}
 		if p.FellBack && !l.FellBack && len(l.Models) > 0 {
 			ps[i].Models, ps[i].FellBack, ps[i].ListError = l.Models, false, ""
+			ps[i].ListKept = true
 			// the first account's list is the provider's: it is kept with it
 			if len(ps[i].Accounts) > 0 && ps[i].Accounts[0].Models == nil {
 				ps[i].Accounts[0].FellBack, ps[i].Accounts[0].ListError = false, ""
@@ -955,6 +977,7 @@ func keepListed(ps, last []Provider) []Provider {
 			for _, b := range l.Accounts {
 				if b.Key == a.Key && !b.FellBack && len(b.Models) > 0 {
 					ps[i].Accounts[j].Models, ps[i].Accounts[j].FellBack, ps[i].Accounts[j].ListError = b.Models, false, ""
+					ps[i].Accounts[j].ListKept = true
 				}
 			}
 		}

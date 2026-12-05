@@ -71,7 +71,9 @@ func projectOfScope(s string) string {
 func globalSuggestions(f *file) []Suggestion {
 	var pool []*Memory
 	for _, m := range f.Memories {
-		if m.Status == Active && projectOfScope(m.Scope) != "" {
+		// what only a program said stays in its project: a heartbeat run
+		// in three repositories isn't the user's rule everywhere (#9006)
+		if m.Status == Active && projectOfScope(m.Scope) != "" && !Driven(m) {
 			pool = append(pool, m)
 		}
 	}
@@ -380,10 +382,7 @@ func Promote(ids []string) (*Memory, error) {
 				}
 			}
 			k.Sources = keepSources(append(k.Sources, o.Sources...))
-			k.Uses += o.Uses
-			if o.Used.After(k.Used) {
-				k.Used = o.Used
-			}
+			passOn(k, o)
 			k.Pinned = k.Pinned || o.Pinned
 			o.Status, o.SupersededBy, o.Updated, o.Edited = Superseded, k.ID, t, t
 		}

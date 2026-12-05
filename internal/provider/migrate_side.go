@@ -17,7 +17,7 @@ import (
 func init() {
 	movers["devin"] = &mover{
 		pkg:    "@magpie-community/opencode-devin-auth",
-		min:    "0.1.49", // 0.1.49: a Gemini step's thought signature goes to the client on its first call's extra_content.google.thought_signature and comes back from the client's history first, so a restart mid tool loop or a step another provider answered no longer leaves Devin's Gemini models answering empty (plugins#1769, Darkatse); the reasons for earlier mins are in this line's git history
+		min:    "0.1.52", // 0.1.52: an image-only tool result from OpenCode goes to Devin on its tool message, not as "(no output)" with the image in a user turn of its own (plugins#1979); the reasons for earlier mins are in this line's git history
 		agents: []string{"devin"},
 		out: func() ([]Moving, error) {
 			var out []Moving
@@ -210,7 +210,7 @@ func init() {
 	// the plugin reads cursor-agent's token as the built-in does.
 	movers["cursor"] = &mover{
 		pkg:    "@magpie-community/opencode-cursor-auth",
-		min:    "0.2.63", // 0.2.63: asked with own, the plugin lists its own conversations' calls marked own, which magpie keeps as served by its gateway and shares with the computers reading the same account, so they don't count them again (plugins#1835, fivvvvvv); the reasons for earlier mins are in this line's git history
+		min:    "0.2.71", // 0.2.71: a Claude Code turn whose user message is only <system-reminder> blocks after tool results stays on the same Cursor Run, the reminder folded into the last tool result, instead of starting a new Run that lost the prompt cache; and a Run left waiting on results lets go of its reservation once a later Run of the conversation has finished, so the next turn resumes from that Run's checkpoint (plugins#2062); the reasons for earlier mins are in this line's git history
 		agents: []string{"cursor"},
 		out: func() ([]Moving, error) {
 			if CursorExecutable() == "" || cursorSignedOut() {

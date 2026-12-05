@@ -517,8 +517,9 @@ var gitSpec = lazyre.New(`^(?:(?:github|gitlab|bitbucket):|git\+[a-z]+://|git://
 func IsGit(spec string) bool { return !IsPath(spec) && gitSpec.MatchString(spec) }
 
 // gitName is the package bun installed from the git spec: the dependency
-// of plugins/package.json bun added it as (it keeps spec as given), ""
-// when there is none.
+// of plugins/package.json bun added it as. A different ref or equivalent
+// GitHub address can name it too, when only one dependency names that repo.
+// An exact spec takes precedence. An unidentified dependency gives "".
 func gitName(spec string) string {
 	var pj struct {
 		Dependencies map[string]string `json:"dependencies"`
@@ -532,7 +533,21 @@ func gitName(spec string) string {
 			return name
 		}
 	}
-	return ""
+	gh, remote, _ := gitSource(spec)
+	found := ""
+	for name, s := range pj.Dependencies {
+		if !IsGit(s) {
+			continue
+		}
+		otherGH, otherRemote, _ := gitSource(WithoutUser(s))
+		if gh != "" && strings.EqualFold(gh, otherGH) || remote != "" && remote == otherRemote {
+			if found != "" {
+				return ""
+			}
+			found = name
+		}
+	}
+	return found
 }
 
 // Name is the package spec names, without its version: "@scope/x" of
@@ -642,6 +657,8 @@ func add(ctx context.Context, spec, version string) (Entry, error) {
 			if err := installAt(ctx, Name(spec), version); err != nil {
 				return Entry{}, err
 			}
+		} else if err := refuseLatestTooNew(spec); err != nil {
+			return Entry{}, err
 		} else if err := install(ctx, spec); err != nil {
 			return Entry{}, err
 		}
@@ -787,6 +804,10 @@ func Update(ctx context.Context) error {
 			}
 			var err error
 			switch {
+			case v != "" && tooNew(Name(e.Spec), v) != "":
+				// npm's newest needs a newer magpie: the one installed
+				// stays, as the hourly update leaves it
+				log.Printf("the plugin %s stays at %s: %v", Name(e.Spec), Installed(e.Spec), refuseTooNew(Name(e.Spec), v))
 			case v != "" && Pinned(e.Spec):
 				if update.Newer(v, Installed(e.Spec)) {
 					_, err = add(ctx, Name(e.Spec), v)
@@ -1038,6 +1059,13 @@ func install(ctx context.Context, spec string) error {
 	mendDist(ctx, bun)
 	before := depsNow()
 	err = bunAdd(ctx, bun, spec)
+	// npm's newest is asked of npm's own registry beside npmmirror
+	// (fetchLatest), which may not have copied it yet: bun, installing
+	// from the mirror with 「国内镜像」, then finds no such version, and the
+	// add is made from npm's own
+	if err != nil && mirrorBehind(err) {
+		err = bunAdd(npmOwn(ctx), bun, spec)
+	}
 	// a @magpie-community package or version npm doesn't have (a new
 	// one waits for an owner to publish it there) comes from the
 	// community repo's dist branch; one Bun's minimumReleaseAge holds
@@ -1099,6 +1127,17 @@ func bunAdd(ctx context.Context, bun, spec string, keep ...string) error {
 	return err
 }
 
+// mirrorBehind is whether err is bun, installing from the 「国内镜像」
+// switch's npmmirror, finding no version of a package that matches what
+// was asked: one npm has published and the mirror hasn't copied yet. Bun
+// 1.4.5 says `No version matching "2.1.4" found for specifier "<name>"
+// (but package exists)` and writes nothing.
+func mirrorBehind(err error) bool {
+	var re *bunRunError
+	return errors.As(err, &re) && strings.Contains(ansi.ReplaceAllString(re.out, ""), "No version matching") &&
+		Registry().From == FromChina
+}
+
 func bunAddOnce(ctx context.Context, bun, spec string) error {
 	out, err := bunCommand(ctx, bun, Dir(), "add", "--ignore-scripts", spec).CombinedOutput()
 	if err != nil {
@@ -1123,6 +1162,9 @@ func bunAddOnce(ctx context.Context, bun, spec string) error {
 // through restarts and the hourly updates). Asked for the version, bun
 // says why it can't install it.
 func installAt(ctx context.Context, pkg, version string) error {
+	if err := refuseTooNew(pkg, version); err != nil {
+		return err
+	}
 	if err := install(ctx, pkg+"@"+version); err != nil {
 		// what bun said comes first: the page's status line shows the
 		// start of a long message
@@ -1183,7 +1225,7 @@ var newestOf = func(ctx context.Context, name string) string {
 	cancel()
 	if err == nil || errors.Is(err, errNotFound) {
 		npmMu.Lock()
-		npmCached()[name] = npmEntry{info, time.Now()}
+		npmCached()[name] = npmEntry{Info: info, At: time.Now(), WeeklyAt: time.Now()}
 		saveNPM()
 		npmMu.Unlock()
 	}

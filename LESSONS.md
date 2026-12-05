@@ -120,6 +120,16 @@ made up.**
   Truncated and empty bodies go in the tests.
 - Seen 1× (2026-10-05).
 
+**A fixture copied from someone else's repo brings its license with it.**
+- 138e68834e (12-04) copied 15 files of GoogleChrome/modern-web-guidance
+  (Apache-2.0) into internal/skillscan/testdata/webguide, and its body
+  named the license, but no copy of it went in. Apache-2.0 asks for one
+  with every redistribution; b8859ea43f added the upstream LICENSE.
+- Copy the upstream LICENSE (and NOTICE, if there is one) into the
+  fixture's folder in the same commit, and run the tests again: a
+  scanner that walks the folder reads it too.
+- Seen 1× (2026-12-04).
+
 **When the vendor refuses magpie but serves its own client on the same
 account, diff every header of the failing request against the official
 client's. Do that before adding retries or fallbacks.**
@@ -277,7 +287,13 @@ switch. No shell is not the same as safe.**
   and renames it over the old one.
 - Write through temp-and-rename, and keep the last good read when a parse
   fails.
-- Seen 1× (2026-10-14).
+- 12-05: a748f5c8af's followSavedAddr woke on os.WriteFile's truncate,
+  read settings.json empty, took settings.json.bak (an older port) in its
+  place and moved the gateway there; ubuntu CI saw it stuck on
+  127.0.0.1:3425 (#9094, 7a88508ef1). A last good generation is right for
+  a crash, not for a file being written now: a reader that acts on the
+  file (moves, deletes, sends) waits for it whole.
+- Seen 2× (2026-10-14, 2026-12-05).
 
 **A pinned hash or a new download source is checked against the vendor,
 and trusted only as far as who can write it.**
@@ -348,6 +364,19 @@ write.**
   a sandbox HOME.
 - Seen 1× (2026-10-11).
 
+**A workaround pasted into a second test goes into a helper instead.**
+- WebKit's "… due to access control checks." page error is filtered
+  in each GUI test on its own: by 12-05, 50 files had their own copy of
+  the one-line filter. 54bb3bce63 and bd149d5ea7 (12-05) added two
+  more, one with a regex of its own. Each of the 1980 other files that
+  collect page errors goes red the first time its page has such a read
+  under load. Five tests have an open issue each (#8841, #9036, #9020,
+  #8739, #2572), and none of them is about the cause (#9046).
+- Before pasting a filter, a wait or a retry into a test, grep for how
+  many tests already have it. From the second copy on, put it where
+  every test passes through, or fix what makes it necessary.
+- Seen 1× (2026-12-05).
+
 **A sibling the body names and leaves alone gets an issue in the same
 commit.**
 - d4a1b9baa (#2634) ended a think block at the first `</think>` no
@@ -410,6 +439,22 @@ could match the same key.**
   email share it, so removing one deleted auth.json for both (c13f3bfb). The
   sign-out rule was then rewritten again (4c35c1b8).
 - Seen 1× (2026-10-05).
+
+**A change to what a saved hash or cache key is made of moves it for
+every user on upgrade.** Before changing a hash's input, or a file a key
+is made from, find what was saved under the old key and say what the
+next start does with it.
+- e8e3a3eb2 (11-27, v0.1.4970) touched usage.go, one of the files
+  requests-v1.bin's key hashes (rowSource), for a small speed-up. Every
+  upgrader rebuilt every session's call shards. 3b7a657e7 put usage.go
+  back byte for byte.
+- a95847ccb (12-04, ManTouMT) made hashes() treat an empty Env as none.
+  Collect has written Env as [] since 11-12, so every library hash a
+  sync saved holds it. On upgrade each library without variables would
+  have counted as changed on both sides, and "the newer stays" can drop
+  the other computer's real change. a64e4164c took it back and pinned
+  the hash to what Collect writes (TestLibraryEnvNotUnset).
+- Seen 2× (2026-11-27, 2026-12-04).
 
 **When you hand users a writable copy, test "user edits it, then sync".**
 - 3c7ceb68's "Give skills as Copies" undid the user's own edits on the next
@@ -797,14 +842,6 @@ browser API is tried in the real Linux app too.
   (f5dd4d604, a reporter on X).
 - Seen 1× (2026-10-12).
 
-**A path that differs by OS is tested with each OS's value.**
-- ee7a9b24a (10-11) read Grok App's folder from $XDG_DATA_HOME on Linux.
-  The test sandbox set HOME, XDG_CONFIG_HOME and XDG_CACHE_HOME but not
-  XDG_DATA_HOME, so the drift test was red on ubuntu CI (f38f65030). Force
-  the OS switch in a test, and give the sandbox every variable the code
-  reads.
-- Seen 1× (2026-10-11).
-
 **Two paths are compared with links followed on both sides.**
 - 3bb9575dc followed the rtk path's links and compared it with a winget
   record read as written. macOS's /var is a link to /private/var, so
@@ -864,6 +901,35 @@ had when it was taken, not when it is looked at.**
   hook placed inside the lock it is testing hides the gap: the first
   cut's test was green with the fix taken out.
 - Seen 1× (2026-11-17).
+
+**A goroutine that outlives its request takes the swappable values it
+reads when it starts.**
+- #8873 (12-03): ubuntu's -race job went red twice in a row on
+  TestFactoryStandardOutLeavesCore. Its swap of `awaitAllowance` raced
+  a narrowWhenRead goroutine that an earlier Codex test had begun and
+  never waited for. Every test that swaps the var waits on `narrowing`
+  for its own goroutines; none waits for another test's. The issue was
+  filed "not taking it" with the subtest named as the reader, so the
+  first fix to reach for (wait in that subtest) would have missed it.
+- A `var x = pkg.Func, swapped in tests` read off the request is a race
+  with whichever test swaps it next. Hand the goroutine the value when it
+  is started, and test it with a swap that doesn't wait.
+- Seen 1× (2026-12-03).
+
+**A test that passes alone and fails in the full run is reading state an
+earlier test left, and a user's long-running magpie holds that state
+too.**
+- #8824: TestClaudeCodeTemporaryAuthErrorIsAskedAgain was red in every
+  full gateway run on 12-03 and green alone, and got four "seen again"
+  comments, two calling it load. The cause (b57b58f47e): earlier tests
+  left a kept 5h window for the account, every Claude reply then carried
+  its `-reset` header, and retryAfterSaid read that as "try again in
+  hours". So any real Claude account with a kept window never retried a
+  passing 5xx. The flake was the only sign of a user bug.
+- Reproduce it with the order that fails (the files before it, by
+  -run), find the state, then ask what a user's process holds after the
+  same calls. Clearing the state in the test alone hides the bug.
+- Seen 1× (2026-12-04).
 
 **A fake or child process a test starts ends when the test does**, and
 **a timing test leaves room on both sides**, are in the code standards
@@ -1061,7 +1127,66 @@ every route and field, not only its own tests.**
   or field; `grep -n` the parity map for the route before pushing.
 - Seen 2× (2026-11-11, 2026-11-12).
 
+**A test that bounds a process-wide counter takes the least of several
+rounds.** runtime.MemStats' TotalAlloc and Mallocs count every
+goroutine, another test's still at work included.
+- #8886 (12-02): kept model counts went red on ubuntu CI at 238800
+  bytes from os.Environ() sized by earlier tests' Setenv.
+- #7032 (12-04): one poll's 4.16 MB against a 3.55 MB bound on macOS
+  CI, red on main. 8c00b130f5 grows the session before each of five
+  polls and bounds the least; broken by hand, the least is 7.66 MB.
+- Seen 2× (2026-12-02, 2026-12-04).
+
+**What saves a file writes where it read it, not where a path names
+it at the end.**
+- #8960 (12-04): library.save() named library.json again at the write.
+  A sync or read that outlived a hub-on test saved that library over
+  the next test's, and TestWSLOwnFolderTargets found the hub on in its
+  own library on ubuntu CI. dc8b5fdcac keeps the file it was read
+  from; its test moves XDG_CONFIG_HOME between the load and the save.
+- When a red shows state the test never set, look for a load, slow
+  work, then a save that names its file again.
+- Seen 1× (2026-12-04).
+
+**A test that plays two processes runs the second as another process.**
+A `t.Setenv` meant for "another shell" is read by every goroutine of
+the one it runs in, a gateway it serves included.
+- #8967 (12-04): TestServingWritesDownWhereItListens served with
+  MAGPIE_ADDR pinned, then cleared it to ask what another shell is
+  told. The gateway's follow loop read the cleared variable, moved to
+  settings' 3425 and the note with it; red on ubuntu race CI, and on a
+  machine with 3425 free it took the real gateway's port. 3ac8a88781
+  starts the test binary again for the other shell; forcing the loop's
+  look after the old Setenv reproduces CI's failure.
+- Seen 1× (2026-12-04).
+
+**A new lookup of what this computer has installed is stubbed in every
+test that reaches it, not only the new feature's own.**
+- #8984 (12-04): 01e418f1ba and ddc68ac2ea had Air say "OpenCode isn't
+  installed here" from a PATH and IDE-folder lookup. Air's own tests
+  stubbed it; the every-agent drift and port tests didn't, so they
+  passed on the machine the change was run on, which has OpenCode, and
+  were red on mote's full run and on ubuntu CI. 733a49553b gives them a
+  sandboxed OpenCode.
+- Grep the tests that walk All() when an agent gains a lookup, and run
+  them where the binary isn't (mote has no opencode).
+- Seen 1× (2026-12-04).
+
 ## Red tests and releases
+
+**An injection that turns the old test red shows the cause could happen,
+not that it did. Check it against CI's own numbers first.**
+- e63902a75b (12-04) blamed another goroutine's burst for
+  TestModelCountKeptWhileNothingChanged on ubuntu CI. An injected 5MB
+  burst turned the old test red, so it shipped. CI then failed twice more
+  with the same 238800 bytes a call, which a burst would not repeat to the
+  byte. The cause was os.Environ() in the stamp, sized to every variable
+  the test process ever set (4824111c37).
+- A number that repeats across runs is deterministic: measure each part
+  of the path on the failing side (here env, stamp, kept) before choosing
+  a story. The first commit's body and the issue both said the wrong thing
+  and had to be corrected.
+- Seen 1× (2026-12-04).
 
 **Flaky tests: find the cause.** "A test that fails on main is a bug to fix
 now" is in the code standards. What the reviews found about finding the
@@ -1179,6 +1304,16 @@ cause:
     fork for three days, until ubuntu CI went red at e2837854e. It
     landed unchanged in 3ff812e63, red 3 of 3 on the old test with a
     60ms late request.
+  - 12-04: a fifth time. yinwu01 posted three commits for #8062
+    (TestGatewayFollowsSharingChangedElsewhere: a child process held a
+    copy of the closed `[::]:P` listener between fork and exec, so the
+    move back to 127.0.0.1:P was refused on Linux) on 11-30, with a
+    forced-window reproduction red on the old tests. They sat four days
+    while ubuntu race CI went red on it again at 903ead17ac, and landed
+    unchanged in f1e95b4d77. The rule has been in the code standards
+    since 10-28; it is broken by a scan that never looks. On 12-04, 108
+    open issues had a patch or a fix branch in a comment. The tick that
+    checks main's reds searches their issues for one first.
   - One test's subtests were filed three times: #2169, #2711 and #2737
     are all TestTranslatedStreamKeepsClientAlive. Search the test's name
     before filing, and file per test.
@@ -1187,6 +1322,13 @@ cause:
     subtest of the same test. 27 issues titled "under load" were opened
     on 10-16 and 10-17. Fix the class (wait on state, room on both sides) instead
     of filing one a test.
+  - 12-05: #8781 was filed on 12-03 as a red under load that "passed 3
+    of 3 alone" and went red on macOS CI two days later. It was a real
+    race: moejs's memory limit and the helper's heap watcher guard one
+    cap, and the watcher ended the process while the script's own
+    "memory" reply was still being written, so the agent was told "its
+    runner quit" (5c94454417). When two guards share one limit, the one
+    that loses the race still has to say why.
   - 10-28: the same on a third day. JoeyWu-tech posted a patch for
     #3568 (TestHandedOverGatewayFinishesItsStream, a real handover drop)
     on 10-25, with a reproduction and red-on-old tests. Nobody ported it
@@ -1326,6 +1468,13 @@ names every file and owns none.
   tick it off there.
 - Seen 1× (2026-12-01).
 
+**A run left for after the push is a run nobody reads** is part of "A
+record is written once its run has ended" in the code standards since
+12-05: seen 12-02, 12-04 and 12-05, under a rule already moved on 11-18.
+Before pushing a layout change, run the GUI files that draw what it
+moves at every width they test, not the files named for the feature. See
+[Moved to the code standards](#moved-to-the-code-standards).
+
 ## Merging and closing
 
 **A patch on any issue is a pull request in all but name, and is
@@ -1357,16 +1506,8 @@ for a red's issue (in the code standards) covers bugs too.
 - Seen 1× (2026-10-16).
 
 **Never merge a PR whose own new test fails, or with known problems a
-review listed.** (Merging only the reviewed head, and writing what was run
-before the merge, are in the code standards.)
-- #885 and #826 merged with their own new test failing. #846 merged with
-  four known-wrong translations. Fix or file the problems first.
-- plugins#1183 (11-15): the harm scan asked for a test of the tool-loop
-  case, where a dropped signed thought could be refused. The PR merged
-  38 minutes later. The merge comment argued the case away and added no
-  such test. A case a review asks to test gets a test, or an issue that
-  says it is untested.
-- Seen 2× (2026-10-05, 2026-11-15).
+review listed** is in the code standards since 12-04. See
+[Moved to the code standards](#moved-to-the-code-standards).
 
 **An issue that names two problems is closed when both are fixed.**
 - #2449's title named a lost tail and plugin hosts outliving their
@@ -1469,7 +1610,14 @@ files fail at base" passes any change while main carries that many.
   of the open ones, or fixes the file it touched. Measure a change by
   the reds it adds, test by test. A matching file count at base is not
   that measure.
-- Seen 1× (2026-11-16).
+- 12-04: f67b6f6e7b (local HTTPS trust) changed Settings' Network
+  part and named 18 GUI files red "the same way at origin/main", two
+  of them Settings files (settings-groups #8861, settings-search
+  #7605), and took none of them. It fixed the one red it added
+  (panel-shortcut), and said so. That day 591 "gui tests" issues were
+  open, none assigned: 85 opened since 12-01, 33 closed. The pile grows
+  by about 17 a day.
+- Seen 2× (2026-11-16, 2026-12-04).
 
 **Keep the issue open until the reporter's case works. Reopen when they say
 it doesn't.**
@@ -1573,6 +1721,21 @@ standards since 10-18, widened to a worktree and its logs. See
 
 ## Moved to the code standards
 
+- **A path or rule that differs by OS is tested on each OS** (10-11,
+  12-04, 12-05). On 12-05 32a6edd7ae's TestCindyOffReadsNoneOfItsAgyOrCodex
+  placed Cindy's files under CindyDirs() and then set XDG_CONFIG_HOME.
+  On Linux os.UserConfigDir() follows it, so the files were left in a
+  folder no longer Cindy's and the test was red on ubuntu CI (#9038,
+  d1a35a8f89). Its body said xiaomi-gpu was unreachable "so no
+  wsl-run", and was pushed without a Linux run: an honest record of a
+  check that should have waited or gone to CI first.
+- **Nothing a review found is merged as is** (10-05, 11-15, 12-04).
+  #885 and #826 merged with their own new test failing, #846 with four
+  known-wrong translations. On 11-15 plugins#1183 merged 38 minutes after
+  a harm scan asked for a tool-loop test, without one. On 12-04
+  plugins#1949 (06ecc9ae) merged with "Left as is" for a header comment
+  that said the fetch rewrites fields the code sends as given; fixed in
+  plugins 39cb7b7b (subq 0.1.1).
 - **Work on a path every request or poll takes is costed at that rate
   and its largest input** (10-14, 10-18, 12-02). On 12-02 ggbdpq's #8491
   patch read and parsed every synced day of every other computer since a
@@ -1588,6 +1751,10 @@ standards since 10-18, widened to a worktree and its logs. See
   later with internal/dirent (#7031) and an internal/gui test (#7032)
   red, both "pass alone": the tag shipped past two reds no one had
   looked at.
+  On 12-05 7a7a01a0c4 recorded its full suite as "queued on mote …
+  not finished at push", the third day (12-02, 12-04) a run left for
+  after the push wrote no result anywhere. A new lesson is first
+  checked against this list: the 12-02 entry restated this rule.
 - **One full suite runs on a machine at a time** (10-16, 10-17, 11-16).
   On 11-16 64c426158 ran the GUI suite on mica beside another session's
   full suite, was pushed with it still running, and named its 90 reds by
@@ -1625,6 +1792,9 @@ standards since 10-18, widened to a worktree and its logs. See
 - **A red's issue is read to its last comment, and a patch on it is
   taken first** (10-12, 10-17, 10-27, 10-28). On 10-28 JoeyWu-tech's
   #3568 patch sat three days until CI went red on it again (11c427eaa).
+  On 12-05 #7605 (settings-search, both engines) got "Seen again …, not
+  taking it" at c7e0c7fa84, after 12-04's f67b6f6e7b had named it red
+  and taken none; nobody owns it.
 - **A mover's min is npm's version when the change lands** (10-16,
   10-18, 10-24). On 10-16 19e9fc47f raised Cursor's min a version behind
   npm, and 53009f81a left Factory one behind (#2557). On 10-18 zed 0.1.9
@@ -1663,6 +1833,12 @@ each one.
 - **A test that fails on main is a bug to fix now** (10-05, 10-06, 10-07).
   On 10-07 dcbae2ef, 76d82528, b2345078, 07e246e5 and e95852e3 each shipped
   past "fails the same on origin/main".
+  On 12-05 #7605, red since 11-24 and passed by as "the same on main"
+  for 11 days, was two real bugs: e5c2eb9415's /api/page count went
+  through the write path and dropped every held list on each Plugins
+  opening (a602dee47f), and the search's "near" fallback found "up"
+  and "on" inside other words (dadd8531a4). The test was right both
+  times; each took under an hour once someone owned it.
 - **Merge only the reviewed head, and write what was run before the merge**
   (10-05, 10-06, 10-07). On 10-07 #1037 merged with no record.
 - **Real use before building on it, or telling users it works** (10-05,
@@ -1672,6 +1848,13 @@ each one.
 - **GUI tests in both engines, at narrow widths, in every language**
   (10-05, 10-06, 10-08). Acceptance criterion 4. On 10-08 aff4f9f2's zh-TW
   missed later strings, and usage-ledger was red ~7h after 586f2bce.
+  On 12-05 01189746be put the risk mark inside the Claude editor's row
+  name and ran ~60 GUI files "that touch the Claude editor", but not
+  settings-groups, which reads those names: red in en and zh on both
+  engines for 12 hours, unfiled, until #9107 (20ac676105). Its body
+  left the whole GUI suite to a run "after this push", whose result is
+  nowhere. Grep the tests for the selector a change writes into, not
+  only for the page's name.
 - **Whatever a test starts ends when the test does** (10-06, 10-08,
   10-11). On 10-11 a CLI-identity ask outliving its test wrote into the
   next test's folder (#1524). 4ee3a76b fixed it in the gateway's TestMain
@@ -1679,6 +1862,13 @@ each one.
   the gateway isolates itself without testenv and never set the marker, so
   #1524 came back on CI (a349de82). A guard test now fails if the gateway's
   TestMain doesn't set it.
+  On 12-05 three hooks in internal/library started `go Sync()` with
+  nothing waiting, and TestHubFollowsAgentsMovedInWSL went red on macOS
+  CI when one still wrote while its folder was removed (#9117). Steps
+  that ran after the test ended ran under TestMain's HOME, and their
+  read of runOn raced the restore. bd9c3a06d3 sends all three through
+  one counted resync that the sandbox waits out. A goroutine a hook
+  starts is counted where it starts, so a test can wait it out.
 - **A timing test leaves room on both sides** (10-08, 10-09, 10-11). On
   10-10 8424a004 assumed two concurrent handlers let go in order
   (3a1ade97). On 10-11 TestMaxRPM and the queued-stream tests (above).

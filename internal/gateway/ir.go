@@ -220,8 +220,9 @@ type Request struct {
 	// another machine than the one the tools run on (envElsewhereNote).
 	envElsewhere bool
 	// envInTurns: that working directory is named in a message (Claude
-	// Code's environment as a {role: "system"} message), not in the
-	// caller's instructions (envTurnsNote).
+	// Code's environment as a {role: "system"} message, or as a
+	// <system-reminder> in the user's turn), not in the caller's
+	// instructions (envTurnsNote).
 	envInTurns bool
 	// envDir: that working directory, as the caller names it.
 	envDir string
@@ -305,6 +306,12 @@ type Request struct {
 	// false included, as OpenCode's own do: Zen's free tier
 	// (zenFreeTools).
 	strictSaid bool
+
+	// openCodeOut, when not 0, has a Chat request's body go as OpenCode
+	// 2.4.4 sends it (openCodeChatBody), with this max_completion_tokens
+	// when the client named none: Zen's free tier and Go's free models
+	// (zenPrompt).
+	openCodeOut int
 
 	// subagent: the request is from a subagent the agent started, as
 	// Claude Code (x-claude-code-agent-id) and Codex (collab_spawn) tell

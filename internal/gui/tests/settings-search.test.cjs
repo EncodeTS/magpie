@@ -18,7 +18,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
-const { openPart, provPrefsProviders } = require("./reader.cjs");
+const { openPart, provPrefsProviders, recordNavigationErrors } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 
@@ -37,8 +37,9 @@ function server(lang, posts, web, { provs = ["codex", "claude"], off = [], built
     const req = route.request(), url = new URL(req.url());
     const json = (data) => route.fulfill({ json: data });
     // the window's in-use signal (any key or click, 10c4dc109) writes no setting (#6133),
-    // nor does the way-out lookup Claude's editor makes as it opens (1be8e1512, #8072)
-    if (req.method() !== "GET" && url.pathname !== "/api/update/using" && url.pathname !== "/api/page-away" && url.pathname !== "/api/egress/check") posts.push(url.pathname);
+    // nor does the way-out lookup Claude's editor makes as it opens (1be8e1512, #8072),
+    // nor the Plugins page's opening counted (e5c2eb9415, #7605)
+    if (req.method() !== "GET" && !["/api/update/using", "/api/page-away", "/api/egress/check", "/api/page"].includes(url.pathname)) posts.push(url.pathname);
     if (url.pathname === "/boot.js") return route.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = {lang:"${lang}",theme:"light",web:${web},textSize:100,featuresOff:${JSON.stringify(off)}};` });
     if (url.pathname === "/wails/runtime.js") return route.fulfill({ contentType: "text/javascript", body: "export const Window = {};" });
     if (url.pathname === "/api/state") return json({ agents: [], profiles: [], settings: { lang, theme: "light", textSize: 100 }, fx: cur.fx });
@@ -93,7 +94,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       page.setDefaultTimeout(5000);
       page.setDefaultNavigationTimeout(60000);
       page.errors = [];
-      page.on("pageerror", (e) => { if (engine === "webkit" && /due to access control checks/.test(e.message)) return; page.errors.push(e.message); }); // a goto in WebKit can cut off a fetch (#1350)
+      recordNavigationErrors(page, engine, page.errors); // a goto in WebKit can cut off a fetch (#1350)
       await page.route("**/*", server(lang, posts, web, set));
       await page.goto("http://magpie.test/?view=settings&tab=general");
       await page.locator("#themeSegs .opt").first().waitFor();

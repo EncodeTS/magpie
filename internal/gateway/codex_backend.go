@@ -891,8 +891,9 @@ func compactHeldError(who access.Identity, model string) string {
 // sealedCompactHeldError is compactHeldError for a compact sealed by
 // writer, another of Codex's accounts, which only it can read (#2727).
 func sealedCompactHeldError(who access.Identity, model string, writer *provider.Provider) string {
+	shown := writer.AccountShown(writer.Account.User) // as the user named it
 	return fmt.Sprintf("This conversation's native compaction for %s was sealed by %s, and only that account can read it; the gateway key %q may not use it; it may use %s. Add %s to the key in magpie's Gateway page, or start a new conversation.",
-		model, writer.Account.User, who.KeyName, keyAccountNames(who), writer.Account.User)
+		model, shown, who.KeyName, keyAccountNames(who), shown)
 }
 
 // compactOn is the account a native compaction of one of Codex's own
@@ -1496,7 +1497,7 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 				// what Codex said it takes back stays as it said it
 				accept := req.Header.Values("Accept")
 				if err := on.Sign(ctx, req, provider.Responses, body); err != nil {
-					msg := "OpenAI (" + on.Account.User + "): " + err.Error()
+					msg := codexWho("", on) + ": " + err.Error()
 					writeError(w, provider.Responses, 502, msg)
 					end(502, msg, 0, 0)
 					return
@@ -2395,7 +2396,7 @@ func codexFailedEmpty(model, status string) string {
 func codexWho(base string, on *provider.Provider) string {
 	switch {
 	case on != nil && on.Account != nil && on.Account.User != "":
-		return "OpenAI (" + on.Account.User + ")"
+		return "OpenAI (" + on.AccountShown(on.Account.User) + ")"
 	case base == codexAPIBase:
 		return "OpenAI's API"
 	}
@@ -2550,7 +2551,8 @@ func codexHeader(k string) bool {
 // makes on a hidden thread of its own goes without x-openai-subagent: its
 // x-codex-turn-metadata names the thread's source instead — "thread_title"
 // for the title of a new chat (#314), "guardian_review". A web search
-// magpie runs for a model that can't search is "web_search". DSH marks its
+// magpie runs for a model that can't search is "web_search", and an advisor
+// call magpie runs for Claude Code's advisor tool "advisor". DSH marks its
 // compaction with x-deepseek-harness-compact: "compact" too.
 func callKind(h http.Header) string {
 	v := strings.TrimSpace(h.Get("x-openai-subagent"))
@@ -2571,6 +2573,9 @@ func callKind(h http.Header) string {
 	}
 	if v == "" && h.Get("User-Agent") == RouterAgent {
 		v = "routing" // a group's classifier, asked before the turn (#1839)
+	}
+	if v == "" && h.Get("User-Agent") == AdvisorAgent {
+		v = usage.KindAdvisor // Claude Code's advisor, run by magpie (advise)
 	}
 	if v == "" && h.Get("x-openai-codex-luna-reserve") != "" {
 		v = "luna_reserve"
@@ -2879,7 +2884,8 @@ func codexMerged(own []any, cached bool) []any {
 	for _, m := range own {
 		if o, ok := m.(map[string]any); ok {
 			slug, _ := o["slug"].(string)
-			if n, most, ok := window(slug); ok {
+			base, _ := o["context_window"].(float64) // decoded backend or cache JSON
+			if n, most, ok := window(slug, int(base)); ok {
 				codexcat.Window(o, n, most)
 			} else {
 				// none the user set: the longest context for every model
@@ -4788,9 +4794,11 @@ func itemUserWords(it map[string]any, text string) string {
 }
 
 type compactOutput struct {
-	Type    string `json:"type"`
-	Name    string `json:"name"` // a call's tool
-	Content []struct {
+	Type      string `json:"type"`
+	Name      string `json:"name"`      // a call's tool
+	CallID    string `json:"call_id"`   // a function_call's, the id its answer names (#4942)
+	Arguments string `json:"arguments"` // a function_call's, as the model wrote them
+	Content   []struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
 	} `json:"content"`

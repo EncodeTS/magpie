@@ -62,8 +62,9 @@ type Account struct {
 	// logins_on.go): the access token to run the agent's binary with.
 	token func(ctx context.Context) (string, error)
 
-	// standIn is a saved Claude account served in the place of Claude
-	// Code's own while Claude Code is signed out (claude_dirs.go).
+	// standIn is a saved account served in the place of the agent's own
+	// while the agent is signed out: Claude's (claude_dirs.go), or a
+	// Codex one kept access token only (codex_access_only.go).
 	standIn bool
 
 	// off is an account the user turned off, made only for a test sent
@@ -790,6 +791,11 @@ func readClaudeKeychainItem(account string) claudeKeychainItem {
 	}
 }
 
+// ClaudeKeychainService is the keychain item this computer's Claude Code
+// keeps its sign-ins in, its MCP servers' (mcpOAuth) among them: the
+// Library reads those on a click (mcp_agent_signin.go).
+func ClaudeKeychainService() string { return claudeHomeService() }
+
 // claudeHomeService is the keychain item Claude Code keeps the sign-in
 // magpie reads as its own in: "Claude Code-credentials", or with
 // CLAUDE_CONFIG_DIR set, that directory's own (claudeDirService), as
@@ -1270,7 +1276,7 @@ func codexAccount(home string) (Provider, bool) {
 	b, _, err := readCodexLogin(dir, false)
 	var a codexAuth
 	if err != nil || json.Unmarshal(b, &a) != nil || a.Tokens.AccessToken == "" || a.AuthMode == "apikey" {
-		return Provider{}, false
+		return codexStandInAccount()
 	}
 	id := jwtClaims(a.Tokens.IDToken)
 	acct := &Account{Agent: "codex", Stream: true,
@@ -1286,6 +1292,12 @@ func codexAccount(home string) (Provider, bool) {
 	acct.renew = func(ctx context.Context, stale string) (string, string, error) {
 		return codexTokenRenewing(ctx, dir, stale)
 	}
+	return codexProvider(acct), true
+}
+
+// codexProvider is the Codex provider of acct: Codex's own sign-in, or
+// the saved account in its place (codexStandInAccount).
+func codexProvider(acct *Account) Provider {
 	acct.body = codexBody
 	acct.models = catalog.Codex
 	acct.listedOnly = true
@@ -1299,7 +1311,7 @@ func codexAccount(home string) (Provider, bool) {
 		ms = codexPoolModels(ms)
 		return ms, catalog.SaveLive("codex", CodexBase, ms)
 	}
-	return Provider{ID: "codex", Name: "ChatGPT", Icon: "codex-color", Responses: CodexBase, Website: "https://chatgpt.com/codex", Account: acct}, true
+	return Provider{ID: "codex", Name: "ChatGPT", Icon: "codex-color", Responses: CodexBase, Website: "https://chatgpt.com/codex", Account: acct}
 }
 
 // codexToken returns a usable access token for the Codex home dir,

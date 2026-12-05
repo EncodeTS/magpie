@@ -83,6 +83,11 @@ type Library struct {
 	// a magpie in Docker has none of its own. This computer's own:
 	// Collect doesn't carry it
 	RemoteAgents []string `json:"remoteAgents,omitempty"`
+	// RemoteSeen is when each of RemoteAgents last connected, RFC 3339
+	// (remote_agents.go): one not seen for remoteFor is no longer
+	// listed. A string, so a stamp that can't be read is one value
+	// unknown, not a library that can't be. This computer's own
+	RemoteSeen map[string]string `json:"remoteSeen,omitempty"`
 	// SkillRouter gives each agent that can take it magpie's one skill,
 	// magpie-skills, listing the library's skills ticked for it, in place
 	// of a link of each (skill_router.go). This computer's own: Collect
@@ -130,6 +135,9 @@ type Library struct {
 	// hashes are the library's skills' hashes as this change read them
 	// (libHash); one taken from an agent's edit is read again
 	hashes map[string]string
+	// specNames are the names skills are given under in an agent that
+	// takes only the spec's (agentNames), read once for a change
+	specNames map[string]string
 	// untouched are the agents' copies takeEdits found unchanged since
 	// magpie made them, for the sync not to look through them again
 	untouched map[string]bool
@@ -142,6 +150,12 @@ type Library struct {
 	// olds are the old copies of skills found in each folder this
 	// change looked in, by skill (skills_old.go)
 	olds map[string]map[string][]string
+	// from is the file it was read from, and save writes there: a sync or
+	// a read holds what it read through slow work (an agent's files in
+	// WSL, a remote magpie that doesn't answer), and with the file named
+	// again at the save, one begun before the folder of magpie's files
+	// changed wrote its library over the new folder's (#8960)
+	from string
 }
 
 // Instructions are the shared texts, and for each agent whether it gets
@@ -180,6 +194,12 @@ type InstrSet struct {
 	// skills are).
 	On     bool     `json:"on,omitempty"`
 	Agents []string `json:"agents,omitempty"`
+	// Picked says Agents are the agents it was given to, none or every one
+	// switched on among them: an agent switched on later gets it only when
+	// given it (CyberCaius on Discord: a set switched on beside another
+	// went to every agent, and an agent switched on to every set for
+	// every one).
+	Picked bool `json:"picked,omitempty"`
 }
 
 // Applied is what magpie last wrote into one agent.
@@ -278,17 +298,25 @@ func Dir() string { return filepath.Join(settings.Dir(), "library") }
 
 func path() string { return filepath.Join(settings.Dir(), "library.json") }
 
+// file is the file l was read from, or path() for one made in memory.
+func (l *Library) file() string {
+	if l.from != "" {
+		return l.from
+	}
+	return path()
+}
+
 func readSaved() (*Library, error) {
-	l := &Library{}
+	l := &Library{from: path()}
 	savedMu.RLock()
-	b, err := edit.Read(path())
+	b, err := edit.Read(l.from)
 	savedMu.RUnlock()
 	if err != nil {
 		return nil, err
 	}
 	if len(b) > 0 {
 		if err := json.Unmarshal(b, l); err != nil {
-			return nil, fmt.Errorf("%s: %w", path(), err)
+			return nil, fmt.Errorf("%s: %w", l.from, err)
 		}
 	}
 	return l, nil
@@ -310,7 +338,11 @@ func load() (*Library, error) {
 	l.strayPiBack()    // a project's Pi sources v0.1.4702 read as "package" and "extension" (project_shapes.go)
 	l.leaveUsersOut()  // a token typed as an address's user name (skill_from.go, #8178)
 	l.liftModels()     // a subagent's model its front matter named (subagent_import.go)
-	noteRouterName(l)  // the router's skill's name, for the Sessions page (skill_router.go)
+	l.stampRemote()    // a remote agent recorded before RemoteSeen, seen now (remote_agents.go)
+	for _, p := range l.Projects {
+		l.pruneSkillsOff(p) // a project's off of a skill no longer on for that agent (project_scope.go, #8592)
+	}
+	noteRouterName(l) // the router's skill's name, for the Sessions page (skill_router.go)
 	return l, nil
 }
 
@@ -372,12 +404,13 @@ func (l *Library) save() error {
 	if err != nil {
 		return err
 	}
+	to := l.file()
 	if err := l.reshapedCopy(); err != nil {
-		return fmt.Errorf("keeping %s before writing it in magpie's shape: %w", path(), err)
+		return fmt.Errorf("keeping %s before writing it in magpie's shape: %w", to, err)
 	}
 	savedMu.Lock()
 	defer savedMu.Unlock()
-	if err := edit.WriteAtomic(path(), append(b, '\n')); err != nil {
+	if err := edit.WriteAtomic(to, append(b, '\n')); err != nil {
 		return err
 	}
 	noteRouterName(l)
@@ -526,6 +559,7 @@ func (l *Library) beyondMCP() []byte {
 	c := *l
 	c.MCP, c.Away, c.Projects, c.Applied, c.Icons = nil, nil, nil, nil, nil
 	c.MCPHub, c.BridgesOn, c.BridgesOffered, c.PluginsOffered = false, nil, nil, nil
+	c.RemoteAgents, c.RemoteSeen = nil, nil // magpie writes nothing for them (remote_agents.go)
 	c.ArtifactsOffered, c.ArtifactsWithdrawn = false, false
 	b, err := json.Marshal(&c)
 	if err != nil {

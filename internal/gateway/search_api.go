@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -307,7 +308,8 @@ func (s *Server) logSearchAPI(ctx context.Context, a provider.SearchAPI, query s
 // ask is a request of the Routing page's and Recent calls', its exchange
 // kept by the request archive when it is on (keepSearch).
 func (s *Server) logSearch(ctx context.Context, rec usage.Record, query string, start time.Time, found int, err error) {
-	rec.Time, rec.Agent, rec.Kind, rec.Source = start, "magpie", "web_search", usage.SourceSearch
+	// a read of a page (kindWebFetch) says so; every other row is a search
+	rec.Time, rec.Agent, rec.Kind, rec.Source = start, "magpie", cmp.Or(rec.Kind, "web_search"), usage.SourceSearch
 	rec.Millis = time.Since(start).Milliseconds()
 	if f := searchFor(ctx); f != nil && f.Agent != "" {
 		rec.Agent = f.Agent
@@ -414,6 +416,10 @@ func (s *Server) askSearchAPI(ctx context.Context, a provider.SearchAPI, query s
 		// (api-docs.deepseek.com/guides/search); its page text is its
 		// summary, so need_content is left false
 		post("/v1/tools/search", map[string]any{"query": firstRunes(query, deepseekQueryMax), "count": n})
+	case "ollama":
+		// Ollama's web search (docs.ollama.com/capabilities/web-search)
+		// gives at most 10 results a call; the reply is cut to n below
+		post("/api/web_search", map[string]any{"query": query, "max_results": min(n, 10)})
 	case "volcengine":
 		// Doubao Search Custom (volcengine.com/docs/87772/2272953): a
 		// query of 1 to 100 characters, web pages only, and only those
@@ -570,7 +576,7 @@ var runPluginSearch = plugin.RunSearch
 func (s *Server) askPluginSearch(ctx context.Context, a provider.SearchAPI, v provider.SearchVendor, query string) ([]foundPage, error) {
 	n := searchCount(ctx)
 	got, err := runPluginSearch(ctx, v.Plugin, v.PluginID, query, n, a.Key, a.Base())
-	notePluginSearch(ctx, v.Plugin, pluginSearchAsked(v, query, n, a.Base(), a.Key, ""), got, err)
+	notePluginSearch(ctx, v.Plugin, pluginSearchAsked(v, query, n, a.Base(), a.Key, ""), map[string]any{"results": got}, err)
 	if err != nil {
 		var r plugin.SearchRefused
 		if errors.As(err, &r) {
@@ -637,7 +643,7 @@ func readSearchAPI(vendor string, b []byte) ([]foundPage, error) {
 		PublishedTime string `json:"publishedTime"` // jina: when the page says it was published
 	}
 	var out struct {
-		Results []result `json:"results"` // tavily, exa, searxng, deepseek, tinyfish
+		Results []result `json:"results"` // tavily, exa, searxng, deepseek, ollama, tinyfish
 		Web     struct {
 			Results []result `json:"results"`
 		} `json:"web"` // brave

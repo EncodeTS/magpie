@@ -13,6 +13,8 @@
 // a page broken, in a built-in one's place, opened by an action, shared.
 (() => {
   if (mode !== "window") return;
+  // the Plugins group folded under its heading (pluginfold.js), from the first paint
+  if (window.bootPrefs?.pluginPagesFolded) $("#nav").classList.add("pp-shut");
   // how long a page has to say hello before it is taken as broken
   const HELLO_MS = 10e3;
   // how long a page the reader left keeps its frame: one left longer is
@@ -35,7 +37,11 @@
     for (const k of TOKENS) tokens[k] = css.getPropertyValue("--" + k).trim();
     const dark = document.documentElement.dataset.theme === "dark"
       || (document.documentElement.dataset.theme !== "light" && matchMedia("(prefers-color-scheme: dark)").matches);
-    return { dark, lang: locale, tokens };
+    // a picture behind the window's pages (appearance.go wallCSS): the
+    // page's own ground is left clear over it, as a built-in page's is
+    // (Antony Starr on Discord: a page plugin was a black sheet on it)
+    const wall = getComputedStyle(document.body).getPropertyValue("--wall-veil").trim() !== "";
+    return { dark, lang: locale, tokens, wall };
   }
 
   function post(win, msg) { win?.postMessage({ magpie: 1, ...msg }, "*"); }
@@ -46,6 +52,11 @@
     for (const p of [...pages.values(), ...panels.values()]) if (p.hello) post(p.frame?.contentWindow, { event: "theme", data });
   }
   new MutationObserver(pushTheme).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "lang", "class", "style"] });
+  // the look's stylesheet taken again (appearance.js lookPaint): a picture
+  // set or removed, an accent picked
+  const looked = (n) => n?.id === "lookCSS";
+  new MutationObserver((rs) => { if (rs.some((r) => looked(r.target) || [...r.addedNodes, ...r.removedNodes].some(looked))) pushTheme(); })
+    .observe(document.head, { childList: true, subtree: true });
   matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", pushTheme);
 
   function broke(key, why) { ctx?.broke(key, new Error(why)); }
@@ -262,6 +273,7 @@
       head.setAttribute("data-t", "");
       nav.append(head);
     }
+    if (own.length) import("./pluginfold.js").then(() => window.pluginFold(head), () => {});
     let at = head;
     for (const e of list) {
       let p = pages.get(e.key);
@@ -285,6 +297,7 @@
       // (and the reader on it is taken to the plugin's); else in the
       // Plugins group
       const built = e.replaces && nav.querySelector(`button[data-view="${e.replaces}"]:not([data-plugin-page])`);
+      b.toggleAttribute("data-grouped", !built);
       if (built) {
         built.dataset.replaced = e.key;
         built.after(b);
