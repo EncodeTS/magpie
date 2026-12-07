@@ -16,6 +16,7 @@ import (
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/sessions"
+	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/usage"
 )
 
@@ -95,7 +96,15 @@ func pricedRoutes(routes []gateway.Route) []routeJSON {
 	}
 	routes = gw.ResolveTitleParents(routes)
 	out := make([]routeJSON, 0, len(routes))
-	priceOf := usage.NewPricer()
+	// when the settings can't be read, no route is priced (unknown), never
+	// at the defaults' prices, which leave out any price the user set. The
+	// pricer reads them itself: it is in usage's ledger.go, which
+	// requests-v1.bin's key hashes (rowSource)
+	var priceOf func([]usage.Record) usage.Totals
+	_, unread := settings.SharedChecked()
+	if unread == nil {
+		priceOf = usage.NewPricer()
+	}
 	ids := make([]string, 0, len(routes))
 	for _, r := range routes {
 		if r.Agent == "codex" {
@@ -128,7 +137,10 @@ func pricedRoutes(routes []gateway.Route) []routeJSON {
 		for i, u := range r.Usage {
 			recs[i] = u.PricingRecord(r.Time)
 		}
-		sum := priceOf(recs)
+		sum := usage.Totals{Calls: len(recs), Unpriced: len(recs)}
+		if unread == nil {
+			sum = priceOf(recs)
+		}
 		// Old history and calls without token counts stay unknown, not free.
 		priced := sum.Calls > sum.Unpriced && sum.Input+sum.Output > 0
 		name := ""

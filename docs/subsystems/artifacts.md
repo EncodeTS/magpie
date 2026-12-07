@@ -101,6 +101,7 @@ An agent on this computer is told no base and answered as before.
 | `artifact_data` | The page's data, as its owner: `get`, `list`, `query`, `set`, `update`, `str_replace`, `delete`, `batch`, with the same paths, limits and errors as the page. A write is told to every open view of the page. |
 | `list_artifacts` | Newest first, with `query` over title and description and a `limit`. |
 | `open_artifact` | Opens it in the user's browser (`proc.OpenBrowser`). |
+| `share_artifact` | Shares its newest version on usemagpie.ai, as Work › Artifacts' Share… does (`ShareLatest`), or with `stop` takes the link down (`Unshare`), only when the user asks; it answers the link. Shared already, it brings the link up to the newest version. It refuses an `@<n>`, and a link taken down on the site says so and isn't shared again by the same call ([Sharing](#sharing)). |
 | `delete_artifact` | Deletes it with every version, for good. |
 
 The server's `instructions` and the publish tool's description tell the
@@ -576,10 +577,11 @@ Like downloads it is served only in the shell.
 - The route takes the shell's token alone, for a version that declares
   `tts`. It reads the line as plain text (`plainOfMarkdown`, 1 to 2000
   characters), maps the contract's voices onto OpenAI's (buttery nova,
-  airy shimmer, glassy alloy, rounded onyx), and asks the first speech
-  model (`FirstServing(catalog.ServesSpeech)`) through `speak` as the
+  airy shimmer, glassy alloy, rounded onyx), and asks Settings › Models
+  › Speech's text-to-speech model (`AudioModel(catalog.ServesSpeech)`,
+  Automatic the first one a provider serves) through `speak` as the
   `artifacts` agent, so masking, routing and Usage are the speech
-  route's. With no speech model it answers `unavailable`, and at most 60
+  route's. With no speech model, or with it off, it answers `unavailable`, and at most 60
   lines a minute per artifact (`rate_limited`, Retry-After).
 - While it reads, the shell shows "Reading aloud" and Stop at the bottom.
   Stop, Escape in the shell, or an Escape in the page that nothing there
@@ -620,10 +622,11 @@ served only in the shell, in a browser with `MediaRecorder`.
 - The route takes the shell's token alone, for a version that declares
   `dictation`, a recording of 1 byte to 8 MiB in a browser's format
   (webm, ogg, mp4, wav), and a language of two letters with an optional
-  region. It asks the first speech-to-text model
-  (`FirstServing(catalog.ServesTranscription)`) through `transcribe` as
+  region. It asks Settings › Models › Speech's
+  speech-to-text model (`AudioModel(catalog.ServesTranscription)`,
+  Automatic the first one a provider serves) through `transcribe` as
   the `artifacts` agent, so masking, routing and Usage are the
-  transcription route's. With no such model it answers `unavailable`,
+  transcription route's. With no such model, or with it off, it answers `unavailable`,
   and at most 120 pieces a minute per artifact (`rate_limited`).
 - While it listens, the shell shows "Listening" and Stop at the bottom.
   Stop, Escape in the shell, or an Escape in the page that nothing there
@@ -920,10 +923,12 @@ magpie itself listens on loopback (#7665,
 
 ## Sharing
 
-Only the user shares an artifact, from Work › Artifacts or
-`magpie artifacts share`; no tool lets an agent do it, and the publish
-tool's description says so. A shared artifact opens for anyone with its
-link on usemagpie.ai ([internal/artifact/share.go](../../internal/artifact/share.go),
+The user shares an artifact from Work › Artifacts or `magpie artifacts
+share`, or asks an agent to, which calls `share_artifact`. Its
+description and the server's instructions say to share or stop sharing
+only when the user asks, and what goes public (the page, its files and
+assets, and a db page's data). Publish never shares. A shared artifact
+opens for anyone with its link on usemagpie.ai ([internal/artifact/share.go](../../internal/artifact/share.go),
 [site/shares.js](../../site/shares.js)).
 
 The site:

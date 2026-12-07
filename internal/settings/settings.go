@@ -97,6 +97,20 @@ type Settings struct {
 	// Routing savings turned On clears it. Before it, the × set
 	// NoSavings, and a settings.json from then keeps both away.
 	NoSavingsCard bool `json:"noSavingsCard,omitempty"`
+	// NoSavingsPanel keeps the Routing groups page's panel of it away and
+	// leaves the small cards as they are: the panel's Hide (chen, 12-06,
+	// who wanted the page's panel gone on its own). Set by
+	// /api/settings/savings only; Routing savings turned On clears it, as
+	// it does NoSavingsCard.
+	NoSavingsPanel bool `json:"noSavingsPanel,omitempty"`
+	// NoGroupSavings keeps the line under each routing group's Tokens row,
+	// what the group's last 7 days saved, away and leaves the panel and
+	// the small cards as they are: the line's right-click Hide this line,
+	// or Settings › General › Advanced (chen, 12-07, who wanted the line
+	// gone and the panel kept). Set by /api/settings/savings only, and
+	// on its own: Routing savings turned On leaves it, as it has its own
+	// row to bring the line back. Routing savings Off hides the line too.
+	NoGroupSavings bool `json:"noGroupSavings,omitempty"`
 	// Contrast is Increase contrast, as the system's: darker text, edges
 	// that read at 3:1 and plainer selection, for low vision
 	// (usrname1833 on Discord). "" follows the system's
@@ -161,8 +175,13 @@ type Settings struct {
 	InUncached bool `json:"inUncached,omitempty"`
 	// CardHide is what the allowance cards leave off a window's reset line
 	// (Yi_timeL on X, who found them cluttered): "pace" its Pace number,
-	// "whole" the whole-window estimate, "cost" that estimate's API price.
-	// The reset time always stays. Empty, every one is shown, as before.
+	// "whole" the whole-window estimate, "cost" that estimate's API price,
+	// "resets" the card's row of resets ("↺ 2 resets · until …", and
+	// Claude's line pointing to claude.ai's), which Yi_timeL asked to hide
+	// too. That one goes wherever an allowance is shown (the Usage page,
+	// the tray panel, Providers' account meters, the TUI); Settings' Auto-use
+	// resets still lists them, and the expiry notice (ResetReminder) still
+	// comes. The reset time always stays. Empty, every one is shown.
 	CardHide []string `json:"cardHide,omitempty"`
 	// DayStart is the hour a day starts at in usage: 0 is midnight, and 1 to
 	// 6 count the small hours before it with the day before (ssharpcc on X,
@@ -740,6 +759,10 @@ type Settings struct {
 	// puts it in as it quits, and Settings' version row still offers it.
 	NoUpdatePill bool   `json:"noUpdatePill,omitempty"`
 	UpdateSkip   string `json:"updateSkip,omitempty"`
+	// NoWhatsNew keeps the release notes from opening by themselves after
+	// an update (Alex on Discord); Settings' What's new row still opens
+	// them.
+	NoWhatsNew bool `json:"noWhatsNew,omitempty"`
 	// NoAutoUpdate stops magpie asking for a newer version by itself, and
 	// so downloading one (#472): only Settings' Check, or magpie update,
 	// asks then. UpdateEvery is how often it asks otherwise, in minutes:
@@ -809,6 +832,16 @@ type Settings struct {
 	// for one magpie picks (gateway.videomaker). ImageGen's "off" turns it
 	// off too.
 	VideoGen string `json:"videoGen,omitempty"`
+	// SpeechToText and TextToSpeech are the models speech is turned into
+	// text with, and text read aloud with, when a request names none
+	// (Hank on Discord, as ImageGen is for images): the chat page's voice
+	// input and read-aloud, a page's dictation and tts, Quick check, and
+	// the gateway's /v1/audio/* with no model. A model's id
+	// (provider/model, group/<id>), "off", or empty for the first one a
+	// provider that is on serves (gateway.audioModel). A pick magpie can't
+	// find any more is kept and said, and the first one serves meanwhile.
+	SpeechToText string `json:"speechToText,omitempty"`
+	TextToSpeech string `json:"textToSpeech,omitempty"`
 	// ImageTimeout is how long, in minutes, a vendor is given to draw an
 	// image and send it (neighbads on X: a slow image endpoint needs more
 	// than 5): from 1 to ImageTimeoutMost, 0 for ImageTimeoutDefault.
@@ -892,7 +925,8 @@ type Settings struct {
 	PageReader string `json:"pageReader,omitempty"`
 	// TrayUsages are the subscriptions and plans whose windows are shown
 	// beside the tray icon, in the order shown, each by its provider and
-	// account ("claude|a@b.c"); none when empty.
+	// account ("claude|a@b.c"), or a key's fingerprint on the card of one
+	// of a provider's keys (provider.QuotaCardID, #9103); none when empty.
 	TrayUsages []string `json:"trayUsages,omitempty"`
 	// TrayUsage is TrayUsages' first, all a magpie before them read: a file
 	// with it and no TrayUsages shows that one, and it is kept written for
@@ -1310,6 +1344,10 @@ type Settings struct {
 	// the platform's stack (or Omarchy's). Sync never replaces them.
 	UIFont   *fonts.Face `json:"uiFont,omitempty"`
 	CodeFont *fonts.Face `json:"codeFont,omitempty"`
+	// FallbackFont is an installed family drawn after both of them, for
+	// what they lack: a Nerd Font's icons in an agent's session title,
+	// while Chinese keeps its own font (oceanpku on X). "" adds none.
+	FallbackFont string `json:"fallbackFont,omitempty"`
 	// How the agents are listed, by agent id. AgentOrder comes first, as
 	// ordered; an agent it doesn't name (one installed since) follows in
 	// magpie's own order. A hidden agent is folded away at the bottom of the
@@ -1336,6 +1374,10 @@ type Settings struct {
 	// not in the browser, so it holds over an update (a Docker image
 	// pulled again on the same /config) and in another browser.
 	PluginPagesFolded bool `json:"pluginPagesFolded,omitempty"`
+	// NavFolded are the sidebar's other groups folded under their
+	// headings, by name: work, models, insights, extend (chen in #help,
+	// 12-06). Kept here for the same reason; Plugins' stays above.
+	NavFolded []string `json:"navFolded,omitempty"`
 	// ProviderGroups are the groups the user made on the Providers page to
 	// tidy a long list (#7230), each folded or open as it was left. They
 	// change how that page shows the list and nothing else: routing, the
@@ -1343,6 +1385,13 @@ type Settings struct {
 	// Kept here, not in the browser, so every browser (Docker's GUI opened
 	// from several) and a new image on the same /config show them alike.
 	ProviderGroups []ProviderGroup `json:"providerGroups,omitempty"`
+	// ProviderUngroupedAt is where that page draws the providers in none
+	// of ProviderGroups, under their own Ungrouped header, while there are
+	// groups (chen on Discord): after this many groups, or after them all
+	// when unset, which is where it starts and where a new group goes
+	// above it. ProviderUngroupedFolded is that header folded.
+	ProviderUngroupedAt     *int `json:"providerUngroupedAt,omitempty"`
+	ProviderUngroupedFolded bool `json:"providerUngroupedFolded,omitempty"`
 	// PanelUsageHidden are the subscriptions, by provider id, that the tray
 	// panel's Allowances tab leaves out (H20 on Discord). It is what the
 	// panel shows, nothing more: routing, caps, the Usage page and the menu
@@ -1356,7 +1405,8 @@ type Settings struct {
 	UsageAgentsHidden []string `json:"usageAgentsHidden,omitempty"`
 	// UsageCardsHidden are the allowance cards the Usage page's Overview
 	// leaves out (whqtian_07012 on Discord), each as its tray card id (the
-	// provider id, then "|" and the account when there is one) and "|plan"
+	// provider id, then "|" and the account when there is one, or a key's
+	// fingerprint: provider.QuotaCardID, #9103) and "|plan"
 	// or "|balance", so StepFun's balance card goes while its plan card
 	// stays. Only what is shown: the tray panel's Allowances tab, the menu
 	// bar's cells, tooltip and Windows' tray figure, and the TUI's Usage
@@ -2277,7 +2327,7 @@ func (s *Settings) KeepOwn(cur Settings) {
 	s.GatewayConversations = cur.GatewayConversations
 	s.GatewayKeepDays, s.GatewayKeepMB = cur.GatewayKeepDays, cur.GatewayKeepMB
 	s.SessionReads = cur.SessionReads
-	s.UIFont, s.CodeFont = cur.UIFont, cur.CodeFont
+	s.UIFont, s.CodeFont, s.FallbackFont = cur.UIFont, cur.CodeFont, cur.FallbackFont
 	s.Window, s.Proxy, s.Port, s.Dock, s.DockWindow, s.Lightweight = cur.Window, cur.Proxy, cur.Port, cur.Dock, cur.DockWindow, cur.Lightweight
 	s.GPURendering = cur.GPURendering
 	s.DockNever, s.DockSettled = cur.DockNever, cur.DockSettled
@@ -3183,6 +3233,9 @@ func saveOwn(s Settings, recording, reads bool) error {
 			return err
 		}
 	}
+	if err := fonts.ValidateFamily(s.FallbackFont); err != nil {
+		return err
+	}
 	if !slices.Contains(Currencies, s.Currency) {
 		return fmt.Errorf("currency must be one of %v, not %q", Currencies, s.Currency)
 	}
@@ -3450,6 +3503,14 @@ func saveOwn(s Settings, recording, reads bool) error {
 	s.ImageGen = strings.TrimSpace(s.ImageGen)
 	if s.ImageGen != "" && s.ImageGen != "off" && !strings.Contains(s.ImageGen, "/") {
 		return fmt.Errorf("the image generation model must be a model's id such as openai/gpt-image-2, or off, not %q", s.ImageGen)
+	}
+	for _, f := range []struct {
+		v    *string
+		what string
+	}{{&s.SpeechToText, "speech-to-text model must be a model's id such as openai/whisper-1"}, {&s.TextToSpeech, "text-to-speech model must be a model's id such as openai/gpt-4o-mini-tts"}} {
+		if *f.v = strings.TrimSpace(*f.v); *f.v != "" && *f.v != "off" && !strings.Contains(*f.v, "/") {
+			return fmt.Errorf("the %s, or off, not %q", f.what, *f.v)
+		}
 	}
 	s.VideoGen = strings.TrimSpace(s.VideoGen)
 	if s.VideoGen != "" && !strings.Contains(s.VideoGen, "/") {
@@ -3745,7 +3806,7 @@ func ids(in []string) []string {
 
 // CardParts are what CardHide can leave off an allowance card, in the order
 // the card shows them.
-var CardParts = []string{"pace", "whole", "cost"}
+var CardParts = []string{"pace", "whole", "cost", "resets"}
 
 // cardHide is CardHide as kept: the parts it knows, once each, in the
 // card's order; nil when none, as every part is shown.

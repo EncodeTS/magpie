@@ -1,6 +1,7 @@
 package redact
 
 import (
+	"crypto/hmac"
 	"crypto/sha256"
 	"fmt"
 	"slices"
@@ -179,7 +180,13 @@ func noteScores(s string, found []span) {
 }
 
 // knownSpans are where s has a known value o masks (coversKind). Where two
-// start at the same place, the longer.
+// start at the same place, the longer; one that starts inside another and
+// runs on past it is there too, for apply to mask what it has past the
+// first (pastUsers). The scan once went on from the end of each value it
+// met, so such a value was never found: LisonFan's domain, known from
+// their rule's hits, hid the token known as "cn/2dP9…" in
+// https://aaa.com.cn/2dP9…vud/, and the token went as written whenever the
+// domain did not (#8552, xMopf7RF on X).
 func knownSpans(s string, o Options) []span {
 	if !o.Secrets && !o.Personal || len(s) < minKnown {
 		return nil
@@ -190,6 +197,7 @@ func knownSpans(s string, o Options) []span {
 		return nil
 	}
 	var out []span
+	end := 0 // where the values found so far end
 	for i := 0; i+minKnown <= len(s); i++ {
 		if g := gram(s, i); knownBits[g/64]&(1<<(g%64)) == 0 {
 			continue
@@ -228,9 +236,9 @@ func knownSpans(s string, o Options) []span {
 			}
 			best = &known[s[i:i+minKnown]][j]
 		}
-		if best != nil {
+		if best != nil && i+len(best.v) > end {
 			out = append(out, span{i, i + len(best.v), best.kind, ByKnown, 0, false})
-			i += len(best.v) - 1
+			end = i + len(best.v)
 		}
 	}
 	return out
@@ -305,10 +313,12 @@ func standsAlone(kind, s string, a, b int) bool {
 // first went with, and has the model's finds of now.
 //
 // What is remembered is a hash of the route, the text and of what o
-// covers, and the places masked in it; nothing of a value. A text no
-// longer remembered (sentEntries, or magpie started again) is masked with
-// what is known and found then; a change to what o covers (a kind turned
-// on, the model's threshold, the model itself) is another text.
+// covers, keyed by the placeholders' key, and the places masked in it;
+// nothing of a value. It is kept on disk too (sent_file.go), so a restart
+// or an update sends a conversation going on as it went. A text no longer
+// remembered (sentEntries) is masked with what is known and found then; a
+// change to what o covers (a kind turned on, the model's threshold, the
+// model itself) is another text.
 const sentEntries = 1 << 17 // a text's model finds and its known values are two
 
 // What sentSpans remembers of a text: the model's finds in it, or the
@@ -339,7 +349,7 @@ func sentSpans(what byte, s string, o Options, find func() []span) []span {
 		// finds now, wherever it goes
 		return find()
 	}
-	h := sha256.New()
+	h := hmac.New(sha256.New, key())
 	fmt.Fprintf(h, "%d\x00%q\x00%t\x00%t\x00", what, o.Route, o.Secrets, o.Personal)
 	if what == sentModel {
 		fmt.Fprintf(h, "%t\x00%t\x00%g\x00%q\x00", o.Model != nil, o.NamesByModel, o.MinScore, o.ModelGeneration)
@@ -354,6 +364,7 @@ func sentSpans(what byte, s string, o Options, find func() []span) []span {
 	var k [32]byte
 	h.Sum(k[:0])
 	sentMemo.Lock()
+	loadSent()
 	sp, ok := sentMemo.cur[k]
 	if !ok {
 		if sp, ok = sentMemo.old[k]; ok {
@@ -361,12 +372,13 @@ func sentSpans(what byte, s string, o Options, find func() []span) []span {
 		}
 	}
 	sentMemo.Unlock()
-	if ok {
+	if ok && !slices.ContainsFunc(sp, func(x span) bool { return x.start < 0 || x.end > len(s) || x.start > x.end }) {
 		return slices.Clone(sp)
 	}
 	sp = find()
 	sentMemo.Lock()
 	sentAdd(k, slices.Clone(sp))
+	sentChanged() // a text new to the file, written for the next start
 	sentMemo.Unlock()
 	return sp
 }

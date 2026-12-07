@@ -104,6 +104,15 @@
   // 12-05; settings.NoSavingsCard, on the root as savings is)
   if (window.bootPrefs?.noSavingsCard) document.documentElement.dataset.savingsCard = "off";
   const cardOff = () => document.documentElement.dataset.savingsCard === "off";
+  // panelOff: the Routing groups page's panel's Hide kept that panel away
+  // and left the small cards be (chen, 12-06; settings.NoSavingsPanel)
+  if (window.bootPrefs?.noSavingsPanel) document.documentElement.dataset.savingsPanel = "off";
+  const panelOff = () => document.documentElement.dataset.savingsPanel === "off";
+  // groupsOff: the line under each group's Tokens row put away alone, by
+  // its right-click Hide this line (client.js) or Settings › General ›
+  // Advanced (chen, 12-07; settings.NoGroupSavings), the panel kept
+  if (window.bootPrefs?.noGroupSavings) document.documentElement.dataset.groupSavings = "off";
+  const groupsOff = () => document.documentElement.dataset.groupSavings === "off";
   // drawnIn: the currency every place was last drawn in
   let drawnIn = "";
   function draw() {
@@ -165,6 +174,31 @@
       status(t("Card hidden; Routing savings in Settings › General brings it back"), "ok", 6000);
     };
     return x;
+  }
+
+  // ---------- the panel's Hide ----------
+  // a text button before the panel's fold: it hides this panel alone, the
+  // small cards kept (chen, 12-06), and the status line says where it
+  // comes back, as the ×'s does. Only on the open panel's row: folded,
+  // the row is the sum and the chevron, and Hide comes and goes with the
+  // periods and Share as the panel folds (chen, 12-06)
+  function hider() {
+    const b = el("button", "text sv-hide", t("Hide"));
+    b.type = "button";
+    b.onclick = async () => {
+      hero.hidden = true;
+      try {
+        prefs = await writingPrefs(api("settings/savings", { panel: false }));
+        state.settings = prefs;
+      } catch (err) {
+        drawHero();
+        statusTErr(err);
+        return;
+      }
+      sync();
+      status(t("Panel hidden; Routing savings in Settings › General brings it back"), "ok", 6000);
+    };
+    return b;
   }
 
   // ---------- the window's sidebar ----------
@@ -484,7 +518,7 @@
     const s = got[period];
     // nothing said until a period read saved something; then a period
     // being read, or one that saved nothing, keeps the place and says so
-    hero.hidden = off() || !PERIODS.some(([id]) => worth(got[id]));
+    hero.hidden = off() || panelOff() || !PERIODS.some(([id]) => worth(got[id]));
     if (hero.hidden) return;
     hero.classList.toggle("folded", folded);
     const top = el("div", "sv-top");
@@ -510,7 +544,7 @@
       share.onclick = () => savedShare({ s, when: periodWord(period), text: t(SHARE[period], { saved: money(savedOf(s)), pct: pctOf(s) }) });
       top.append(share);
     }
-    top.append(foldButton());
+    top.append(hider(), foldButton());
     if (!worth(s)) {
       const none = el("div", "sv-none", s ? t("Nothing saved in this period") : "");
       hero.replaceChildren(top, none);
@@ -575,13 +609,16 @@
   const groupsShown = () => mode === "window" && !$("#view-groups")?.hidden;
   function tick(force) {
     sync();
-    // with the small cards away, only the Routing groups page shows it
-    if (!seen() || off() || (cardOff() && !groupsShown()) || (typeof featuresOff !== "undefined" && (featuresOff.has("routing") || featuresOff.has("groups")))) return;
+    // with the small cards away, only the Routing groups page shows it,
+    // and with its panel away too, nothing does
+    if (!seen() || off() || (cardOff() && (panelOff() || !groupsShown())) || (typeof featuresOff !== "undefined" && (featuresOff.has("routing") || featuresOff.has("groups")))) return;
     read(period, force).catch(() => {});
   }
   // sync: Routing savings as the settings this view last read say
-  // (settings.NoSavings, Settings › General's, and NoSavingsCard, a small
-  // card's ×, here or in another window or browser): the page's root
+  // (settings.NoSavings, Settings › General's, NoSavingsCard, a small
+  // card's ×, NoSavingsPanel, the Routing groups page's panel's Hide, and
+  // NoGroupSavings, each group's saving line's,
+  // here or in another window or browser): the page's root
   // marked, the widgets drawn again or hidden, and read for at once when
   // they come back. Settings › General calls it as its save lands, and a
   // tick, a focus and the groups page shown again look; app.js has no
@@ -590,7 +627,7 @@
     // none until a state is read (applyPrefs.painted): till then the
     // root is as boot.js said
     const s = typeof applyPrefs === "function" && applyPrefs.painted ? state.settings : null;
-    if (!s || (!!s.noSavings === off() && !!s.noSavingsCard === cardOff())) {
+    if (!s || (!!s.noSavings === off() && !!s.noSavingsCard === cardOff() && !!s.noSavingsPanel === panelOff() && !!s.noGroupSavings === groupsOff())) {
       // the currency moved since (a rate read after the first draw)
       if (drawnIn && drawnIn !== sumIn()) draw();
       return;
@@ -600,6 +637,10 @@
     else delete root.savings;
     if (s.noSavingsCard) root.savingsCard = "off";
     else delete root.savingsCard;
+    if (s.noSavingsPanel) root.savingsPanel = "off";
+    else delete root.savingsPanel;
+    if (s.noGroupSavings) root.groupSavings = "off";
+    else delete root.groupSavings;
     draw();
     if (!off()) tick(true);
   }

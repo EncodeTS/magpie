@@ -16,7 +16,7 @@ func init() {
 	for _, w := range []*wbSite{wbCN, wbAI} {
 		movers[w.id] = &mover{
 			pkg:    "@magpie-community/opencode-workbuddy-auth",
-			min:    "0.2.54", // 0.2.54: a browser sign-in that can't finish says why instead of waiting on "this finishes by itself": checks to copilot.tencent.com that get no answer end it after 3 in a row, naming the host and the proxy, and 5 minutes of WorkBuddy answering "not yet" says its page never finished this sign-in (Bjing on Discord); the reasons for earlier mins are in this line's git history
+			min:    "0.2.58", // 0.2.58: glm-5.4 and other models /v3/config says take images get them (plugins#2108); 0.2.57 reads usage.jsonl once for every account, so many accounts no longer take magpie-bun past 2.5GB (plugins#2114); the reasons for earlier mins are in this line's git history
 			agents: []string{w.id},
 			out: func() ([]Moving, error) {
 				var out []Moving

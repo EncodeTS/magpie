@@ -781,7 +781,14 @@ func planFallbackGroup(g provider.Group, ms []provider.Member, from provider.Pro
 // too, within its own order (#2255), before g's Sink orders the whole.
 // A member's fallbacks are not the group's.
 func (s *Server) planGroup(g provider.Group, ms []provider.Member, from provider.Protocol) ([]candidate, planned) {
-	pl := planned{routing: g.Routing, grouped: true}
+	return planGroupAs(g, ms, from, false)
+}
+
+// planGroupAs is planGroup, dry for a preview (PlanGroup): every pool's
+// strategy, the group's and each member's, orders from its state and
+// changes none of it (weighAs).
+func planGroupAs(g provider.Group, ms []provider.Member, from provider.Protocol, dry bool) ([]candidate, planned) {
+	pl := planned{routing: g.Routing, grouped: true, dry: dry}
 	var asides []candidate
 	var wAsides []Weighed
 	out := planLevel(g, ms, 0, from, &pl, &asides, &wAsides, nil)
@@ -924,7 +931,7 @@ func planLevel(g provider.Group, ms []provider.Member, depth int, from provider.
 				for j < len(ms) && len(ms[j].Path) > depth+1 && ms[j].Path[depth] == m.Path[depth] {
 					j++
 				}
-				var sub planned
+				sub := planned{dry: pl.dry}
 				cs := planLevel(m.Via[depth], ms[i:j], depth+1, from, &sub, asides, wAsides, hold)
 				cs, sub.order = sinkOwn(m.Via[depth], cs, sub.order)
 				pl.left = append(pl.left, sub.left...)
@@ -942,7 +949,7 @@ func planLevel(g provider.Group, ms []provider.Member, depth int, from provider.
 				// in the group does: weighed as one by the first it
 				// would try, and tried whole in its own order (kchen0x
 				// on X: Antigravity in order inside a Smart group)
-				cs, wg := weigh(m.Provider, keys(m), m.Model, from)
+				cs, wg := weighAs(m.Provider, keys(m), m.Model, from, pl.dry)
 				var order []Weighed
 				for k, c := range cs {
 					w := weighed(c, m.Provider, wg, false, from)
@@ -967,7 +974,7 @@ func planLevel(g provider.Group, ms []provider.Member, depth int, from provider.
 				members[i] = u.member
 			}
 			var out []candidate
-			for i, k := range weightedUnits(g, members, heads) {
+			for i, k := range weightedUnits(g, members, heads, pl.dry) {
 				u := units[k]
 				seat := wrrSeat{round: provider.GroupPrefix + g.ID, member: u.member}
 				for _, c := range u.cs {
@@ -986,7 +993,7 @@ func planLevel(g provider.Group, ms []provider.Member, depth int, from provider.
 		if routing == provider.Manual {
 			routing = "" // the member picked, its keys or accounts weighed smartly
 		}
-		weighedHeads, wg := weigh(provider.Provider{ID: provider.GroupPrefix + g.ID, Routing: routing}, heads, "", from)
+		weighedHeads, wg := weighAs(provider.Provider{ID: provider.GroupPrefix + g.ID, Routing: routing}, heads, "", from, pl.dry)
 		var out []candidate
 		for i, c := range weighedHeads {
 			k := at[c.seat()][0]
@@ -1025,7 +1032,7 @@ func planLevel(g provider.Group, ms []provider.Member, depth int, from provider.
 			i = j
 			continue
 		}
-		cs, wg := weigh(m.Provider, keys(m), m.Model, from)
+		cs, wg := weighAs(m.Provider, keys(m), m.Model, from, pl.dry)
 		for k, c := range cs {
 			w := weighed(c, m.Provider, wg, false, from)
 			w.Turn = k == 0 && goesRound(m.Provider.Routing) && len(cs) > 1
@@ -1673,7 +1680,7 @@ func quotaHeld(cs []candidate) (Rest, time.Time, bool) {
 	now := time.Now()
 	for i, c := range cs {
 		r, ok := restingOf(c)
-		if !ok || c.p.Account != nil || r.there || r.Why != failQuota && r.Why != failCredit || !quotaStatus(r.Status) || r.said == "" {
+		if !ok || c.p.Account != nil && !copilotHeld(c, r) || r.there || r.Why != failQuota && r.Why != failCredit || !quotaStatus(r.Status) || r.said == "" {
 			return Rest{}, time.Time{}, false
 		}
 		at := r.asksAt(now)
@@ -1688,6 +1695,15 @@ func quotaHeld(cs []candidate) (Rest, time.Time, bool) {
 		}
 	}
 	return first, back, len(cs) > 0
+}
+
+// copilotHeld says c, a Copilot account, rests on GitHub's 402 for its
+// allowance (copilotQuotaOut): held as a key is, as it spends no resets
+// by itself, and asked again before its rest ends it is refused the same
+// (AlanOpsLab, plugins#2123: a lone copilot/auto asked on every request,
+// 6 to 12 seconds each, its Codex WebSocket again every quarter hour).
+func copilotHeld(c candidate, r Rest) bool {
+	return copilotAccount(c.p) && r.Why == failQuota && r.Status == http.StatusPaymentRequired
 }
 
 // timedHeld is, when every candidate of cs rests on a 429 for as long as
@@ -5558,7 +5574,14 @@ func streamStatus(msg string) int {
 		return 400
 	case strings.Contains(l, "overloaded"):
 		return 529
-	case creditWords.MatchString(msg) && !strings.Contains(l, "rate"):
+	case demanded(wordsOf([]byte(msg))):
+		// the vendor too busy for anyone just now ("We're experiencing
+		// high demand right now … or upgrade to a monthly subscription"),
+		// as overloaded, never a 402 (煮酒 on Discord, 12-07)
+		return 529
+	case creditWords.Match(wordsOf([]byte(msg))) && !strings.Contains(l, "rate"):
+		// the words without a plugin's own (pluginGloss): AutoClaw's
+		// "credits route" is how the plugin checked the sign-in
 		return 402
 	case strings.Contains(l, "rate_limit"), strings.Contains(l, "rate limit"), strings.Contains(l, "too many"), quotaSaid(msg):
 		return 429
@@ -5582,8 +5605,42 @@ func streamStatus(msg string) int {
 // sends one a test (tmr11235 on X: a plugin testing an account before it
 // is turned on). offOK is false for a caller held to limits (keyHolds,
 // accountHolds), which is told no rather than reaching it.
-func pinTo(raw string, cands []candidate, pl planned, from provider.Protocol, offOK bool) ([]candidate, planned, int, string) {
+//
+// sc is what the caller may be told and use (pinScopeOf): an account it
+// may not be told of is said as the request named it, and left out of the
+// list of those there are; one it may not use is answered as no such
+// account, so naming one finds out nothing of it. nil is everything.
+func pinTo(raw string, cands []candidate, pl planned, from provider.Protocol, offOK bool, sc *pinScope) ([]candidate, planned, int, string) {
 	want := pinnedName(raw)
+	told, uses := sc.told, sc.uses
+	name := func(w Weighed) string {
+		if told(w) {
+			return w.shown()
+		}
+		return strconv.Quote(want)
+	}
+	// notFound is the answer for no such account, naming those the caller
+	// may be told of: also the one for an account it may not be told of,
+	// so a held key learns nothing of one by naming it
+	notFound := func() string {
+		// each as the header takes it, with the name the user gave it beside
+		var have, said []string
+		for _, w := range append(slices.Clone(pl.order), pl.left...) {
+			if (w.Kind == "account" || w.Kind == "key") && w.Who != "" && told(w) && !slices.Contains(have, w.Who) {
+				have = append(have, w.Who)
+				s := w.Who
+				if n := w.shown(); n != w.Who {
+					s += " (" + n + ")"
+				}
+				said = append(said, s)
+			}
+		}
+		msg := fmt.Sprintf("%s: no account %q serves this model", AccountHeader, want)
+		if len(said) > 0 {
+			msg += "; its accounts are " + strings.Join(said, ", ")
+		}
+		return msg
+	}
 	// by its stable id too, as AccountsPath lists it: "<provider>/<id>",
 	// or the id alone; a key so, whatever it is named
 	targets := pinTargets(want, append(slices.Clone(pl.order), pl.left...))
@@ -5602,7 +5659,11 @@ func pinTo(raw string, cands []candidate, pl planned, from provider.Protocol, of
 			r, ok = restOf(c.restID())
 		}
 		if ok {
-			rests = append(rests, fmt.Sprintf("%s rests until %s (%s)", c.label(), r.Until.Format(time.RFC3339), r.Why))
+			if told(pl.order[i]) {
+				rests = append(rests, fmt.Sprintf("%s rests until %s (%s)", c.label(), r.Until.Format(time.RFC3339), r.Why))
+			} else {
+				rests = append(rests, fmt.Sprintf("%q rests until %s", want, r.Until.Format(time.RFC3339)))
+			}
 			continue
 		}
 		out, order = append(out, c), append(order, pl.order[i])
@@ -5618,51 +5679,41 @@ func pinTo(raw string, cands []candidate, pl planned, from provider.Protocol, of
 	// the plan's wording sent a user to the vendor's plan for a list
 	// magpie kept (#8603)
 	localList := func(w Weighed) string {
-		return fmt.Sprintf("%s: %s's own list of models in magpie leaves out %s. Add it in Providers → the account's Models, or with magpie provider account-models %s", AccountHeader, w.shown(), w.Model, w.Provider)
+		return fmt.Sprintf("%s: %s's own list of models in magpie leaves out %s. Add it in Providers → the account's Models, or with magpie provider account-models %s", AccountHeader, name(w), w.Model, w.Provider)
 	}
 	for _, w := range pl.left {
 		if !match(w, nil) {
 			continue
 		}
 		switch {
+		case !uses(w):
+			return nil, pl, http.StatusNotFound, notFound()
 		case w.Held:
-			return nil, pl, http.StatusForbidden, fmt.Sprintf("%s: the gateway key may not use %s's account", AccountHeader, w.shown())
-		case w.Capped > 0:
+			return nil, pl, http.StatusForbidden, fmt.Sprintf("%s: the gateway key may not use %s's account", AccountHeader, name(w))
+		case w.Capped > 0 && told(w):
 			msg, _ := cappedError(w.Model, []Weighed{w}, time.Now())
 			return nil, pl, http.StatusTooManyRequests, AccountHeader + ": " + msg + "; no other account is tried in its place"
+		case w.Capped > 0:
+			return nil, pl, http.StatusTooManyRequests, fmt.Sprintf("%s: %s is past the cap magpie sets on it; no other account is tried in its place", AccountHeader, name(w))
 		case w.Barred:
 			return nil, pl, http.StatusBadRequest, localList(w)
 		default:
-			return nil, pl, http.StatusBadRequest, fmt.Sprintf("%s: %s's plan doesn't list %s", AccountHeader, w.shown(), w.Model)
+			return nil, pl, http.StatusBadRequest, fmt.Sprintf("%s: %s's plan doesn't list %s", AccountHeader, name(w), w.Model)
 		}
 	}
 	if c, w, found := pinOff(raw, want, targets, cands, pl, from); found {
 		switch {
+		case !uses(w):
+			return nil, pl, http.StatusNotFound, notFound()
 		case !offOK:
-			return nil, pl, http.StatusForbidden, fmt.Sprintf("%s: %s is turned off in magpie, and a gateway key held to limits doesn't send to an account that is off", AccountHeader, w.shown())
+			return nil, pl, http.StatusForbidden, fmt.Sprintf("%s: %s is turned off in magpie, and a gateway key held to limits doesn't send to an account that is off", AccountHeader, name(w))
 		case w.Unlisted:
 			return nil, pl, http.StatusBadRequest, localList(w)
 		}
 		w.Unlisted = false
 		return []candidate{c}, planned{order: []Weighed{w}}, 0, ""
 	}
-	// each as the header takes it, with the name the user gave it beside
-	var have, said []string
-	for _, w := range append(slices.Clone(pl.order), pl.left...) {
-		if (w.Kind == "account" || w.Kind == "key") && w.Who != "" && !slices.Contains(have, w.Who) {
-			have = append(have, w.Who)
-			s := w.Who
-			if n := w.shown(); n != w.Who {
-				s += " (" + n + ")"
-			}
-			said = append(said, s)
-		}
-	}
-	msg := fmt.Sprintf("%s: no account %q serves this model", AccountHeader, want)
-	if len(said) > 0 {
-		msg += "; its accounts are " + strings.Join(said, ", ")
-	}
-	return nil, pl, http.StatusNotFound, msg
+	return nil, pl, http.StatusNotFound, notFound()
 }
 
 // pinnedName is the account AccountHeader names, raw as the request sent

@@ -111,7 +111,7 @@ const usage = `magpie — one place to pick every agent's model
   magpie visible [<agent> <family|provider|group>,… | all | --only-picked | --show-new | --provider-picks]
                                   which models an agent is shown: families (magpie provider/group set <id> family=…),
                                   or only the models ticked for it, a new one off until it is ticked
-  magpie search [add <api> <key>|rm <api>]   Tavily, Brave, Exa, Firecrawl, You.com, DeepSeek, Ollama, Doubao Search (Volcengine), Yuanbao Search (Tencent Cloud), TinyFish, Jina or SearXNG for web search when no provider can search
+  magpie search [add <api> <key>|rm <api>]   Tavily, Brave, Exa, Firecrawl, You.com, DeepSeek, Ollama, Doubao Search (Volcengine), Yuanbao Search (Tencent Cloud), TinyFish, Jina, Context.dev or SearXNG for web search when no provider can search
   magpie groups                   routing groups: several models agents pick as one, group/<id>
   magpie group add <name> models=<m1>,<m2> [routing=smart|order|rotate|usage|pace|weight|free|fast|cheap|drain|pace-drain|expiring|free-cheap|fit] [stays=auto|session|turn|off]
   magpie group <id> | set <id> k=v… | rm <id>   show, change or remove one (magpie group help for more)
@@ -598,6 +598,10 @@ func run(args []string) error {
 	// a model Claude Code names that magpie doesn't serve goes to the one
 	// it is set to use for that tier
 	gateway.StandIn = agent.StandIn
+	// Claude Desktop's inferenceModels brought up to what the gateway
+	// serves as Desktop starts, and when its menu named a model magpie
+	// serves no more (fishstar on Discord)
+	gateway.DesktopListCheck = agent.SyncCatalogSoon
 	// a bare name an agent asks for goes to its own subscription, unless
 	// magpie set the agent to the group magpie found by that name
 	gateway.SetToGroup = agent.SetToGroup
@@ -649,6 +653,10 @@ func run(args []string) error {
 	// and Claude Science's daemon, which a restart of the computer ends,
 	// started on the gateway again while it is connected
 	gateway.WhileServing = append(gateway.WhileServing, agent.KeepClaudeScience)
+	// and Claude Magpie.app made again when an older magpie made it: it
+	// ran Desktop from the user's Claude.app, which then wouldn't open
+	// beside it (baranwang on X)
+	gateway.WhileServing = append(gateway.WhileServing, agent.KeepClaudeMagpieCurrent)
 	// and every agent's own telemetry off while Settings › Privacy says so,
 	// an agent found since too
 	gateway.WhileServing = append(gateway.WhileServing, agent.KeepTelemetryAllOff)
@@ -952,6 +960,15 @@ func set(a *agent.Agent, key, value string) error {
 			fmt.Println(muted.Render("  ↻ " + n))
 		}
 	}
+	// Paseo connected while its Claude Code isn't: its menu's models
+	// answer /login (agent.MenuNotOn, BoYanZh on Discord)
+	if id := agent.MenuOfHere(a); id != "" {
+		if b, err := agent.Find(id); err == nil {
+			if said := agent.MenuNotOnSaid(a, []*agent.Agent{b}); said != "" {
+				fmt.Println(muted.Render("  " + said + " (magpie " + id + " <model> connects it)"))
+			}
+		}
+	}
 	saidLinked(linked)
 	return nil
 }
@@ -1136,6 +1153,11 @@ func list(agents []*agent.Agent, detectedOnly bool, dimFrom int) error {
 			said := a.FailoverSaid()
 			if said == "" {
 				said = a.ThroughSaid()
+			}
+			// Paseo's Claude Code not on magpie: its menu's models answer
+			// /login (agent.MenuNotOn, BoYanZh on Discord)
+			if said == "" {
+				said = agent.MenuNotOnSaid(a, agents)
 			}
 			if said != "" {
 				r.vals += label.Render("  ·  " + said)

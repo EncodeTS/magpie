@@ -130,7 +130,7 @@ A group is several models, from one provider or many, that an agent picks as one
 | Before expiry, one by one `pace-drain` | The account with the most of its allowance left per hour until it is lost, as Use before expiry picks it, takes every request until it is used up or fails; then the next is picked the same way. One picked keeps the requests while its pace falls below another’s, and one that renews meanwhile doesn’t take them back. |
 | In turn `rotate` | Each message you send goes to the next member’s account or key; the agent’s tool calls for it stay on the same one. With Stays on Session, a whole conversation stays on one instead. |
 | Least used `usage` | The account or key with the most of its allowance left. |
-| Use before expiry `pace` | The account with the most of its week left per hour until it renews — the one with the most to lose at its reset — so less of each member’s week is lost at its reset; an account with five hours and no week (Claude Enterprise) by what its five hours have left per hour until they renew, so almost always first. Credits in an account that expire before it resets count too: those that expire first, per hour until they do, when that is the more (WorkBuddy’s check-in credits). One at 90% or more waits until the others can’t answer. A key by the tokens sent it lately. |
+| Use before expiry `pace` | The account with the most of its week left per hour until it renews — the one with the most to lose at its reset — so less of each member’s week is lost at its reset; an account with five hours and no week (Claude Enterprise) by what its five hours have left per hour until they renew, so almost always first. Beside a week, the five hours cap what of the week can be spent before they renew: what they have left, as a share of the week, per hour until they renew, counts when it is the lower, so an account nearly out of its five hours waits behind one with fresh ones. A week is taken to hold seven five hours unless the vendor’s counts or magpie’s own calls tell otherwise. Credits in an account that expire before it resets count too: those that expire first, per hour until they do, when that is the more (WorkBuddy’s check-in credits). One at 90% or more waits until the others can’t answer. A key by the tokens sent it lately. |
 | By weight `weight` | Each model takes its share of the requests by the weight set beside it in the group editor (1 to 1000, 1 if unset): one weighing 3 takes three for every one a model weighing 1 takes, spread out rather than in bursts. Each model is tried whole over its own accounts or keys, as its provider routes them, and a group in the group counts as one. One resting after a failure leaves the round; the next model is the fallback when one fails. |
 | Speed first `fast` | The member, account or key that answered this model fastest lately: the time to its first token and how fast it writes, newer answers counting more. Those within a tenth of each other keep their order. One not measured in the last hour gets one request in five, so a channel that was slow once is tried again; one resting after a failure goes last. Only streamed replies are measured, and a restart measures again from scratch. |
 | Cheapest first `cheap` | Groups only. The member whose model costs least now, by its price a million tokens in and out at this hour as Usage counts it: your own price for it, else its list price, at the provider’s price rate and rate windows. DeepSeek’s own API, Command Code’s and OpenCode Go’s DeepSeek models cost double in their peak hours (weekdays 01:00–04:00 and 06:00–10:00 UTC), and Ollama Cloud’s DeepSeek V4.1 Flash and V4 Pro in its own (weekdays 12:00–18:00 UTC, half price the rest of the time), so a DeepSeek model listed on two providers goes to the one cheaper at that hour. Members that cost the same keep their order; one with no known price goes last. |
@@ -195,7 +195,7 @@ magpie claude group/opus-anywhere    # use it
 
 **Usage.** The Usage tab counts tokens, cache hits and cost for each agent and model, from every call through the gateway, for Today, 7 days, 30 days or All; your subscriptions’ allowance used, and when it resets, sits on top. Calls an agent makes to its own vendor directly don’t pass through magpie and aren’t counted.
 
-**Context.** Usage’s Context tab shows what each agent’s prompts hold, read as they pass through the gateway: its system prompt, tool definitions (an MCP server’s as one), instruction files and skills, the files its tools read, their other output and the conversation, as parts of the model’s context window. Each agent gets a score out of 100 — how much of its prompt the cache reads, how lean it starts, how fast it fills and how often it fails — and tags such as *Lean start* or *MCP-heavy* that say what the score was told by. Open a session to see its latest request’s window, cell by cell; the Routing page shows the same for any request you pick. Click a part, a cell or an item to read its text as magpie sent it, masked where masking is on. That text is kept for the last 10 requests only, in memory while magpie runs; what is saved keeps names only, never your prompt’s text, and nothing of it is sent anywhere.
+**Context.** Usage’s Context tab shows what each agent’s prompts hold, read as they pass through the gateway: its system prompt, tool definitions (an MCP server’s as one), instruction files and skills, the files its tools read, their other output and the conversation, as parts of the model’s context window. Each agent gets a score out of 100 — how much of its prompt the cache reads, how lean it starts, how fast it fills and how often it fails — and tags such as *Lean start* or *MCP-heavy* that say what the score was told by. Open a session to see its latest request’s window, cell by cell; the Routing page shows the same for any request you pick. Click a part, a cell or an item to read its text as the agent sent it, masked where masking is on; changes magpie or a plugin makes for the provider (a model’s own system prompt, for one) aren’t shown. That text is kept for the last 10 requests only, in memory while magpie runs; what is saved keeps names only, never your prompt’s text, and nothing of it is sent anywhere.
 
 **Profiles.** At the bottom of the Agents tab, ＋ Save current snapshots every agent’s settings under a name; click the chip to switch everything back in one move. The profile in use is ticked, and the tray panel’s Profiles button shows its name; a setting changed by hand since clears the tick.
 
@@ -9040,7 +9040,7 @@ To use Search APIs only, turn provider search off: every model then uses only th
 
 ## Search APIs
 
-The Search APIs you can add are Tavily, Brave Search, Exa, Firecrawl, You.com, DeepSeek, Ollama, Doubao Search (Volcengine), Yuanbao Search (Tencent Cloud), TinyFish, Jina and SearXNG, and the ones a plugin gives. They are asked in the list's order: drag them to reorder, or switch one off (kept with its key, and never asked). The CLI does the same:
+The Search APIs you can add are Tavily, Brave Search, Exa, Firecrawl, You.com, DeepSeek, Ollama, Doubao Search (Volcengine), Yuanbao Search (Tencent Cloud), TinyFish, Jina, Context.dev and SearXNG, and the ones a plugin gives. They are asked in the list's order: drag them to reorder, or switch one off (kept with its key, and never asked). The CLI does the same:
 
 ```
 magpie search add tavily 
@@ -10547,6 +10547,15 @@ A skill is a folder with a `SKILL.md` in it. The agent reads each skill’s name
 | Copilot CLI | `~/.copilot/skills` |
 | Goose | `~/.agents/skills` |
 
+### magpie’s own skills
+
+The market lists magpie’s own skills first, marked Official. To let an agent manage magpie for you, open Library › Skills › Discover, click Add on **magpie-setup** and pick the agents. Then ask in your own words: “add my DeepSeek key”, “put GLM before Kimi in my routing group”, “install the Qoder plugin”. The agent runs `magpie` commands, asks before it removes anything or changes what your other agents use, and leaves sign-ins to you in the browser. Nothing is added to an agent until you add it.
+
+- **magpie-setup.** : providers and keys, subscriptions, agents’ models, routing groups and rules, plugins, gateway keys and budgets, model settings, and the library.
+- **magpie-quota.** : what is left of each subscription, and waiting for a reset.
+- **magpie-sessions.** : search and read every agent’s sessions.
+- **magpie-api.** : the gateway’s own HTTP API, for an agent that spreads work across models.
+
 ### Links or copies
 
 Give skills as sets how a skill reaches an agent, for every agent or, under By agent, for one:
@@ -11654,6 +11663,8 @@ magpie keeps the list it already had, as it does for a built-in subscription who
 - throws;
 - returns a list of its own with `list[Symbol.for("magpie.fellBack")] = true`.
 
+The editor then says why under the account’s models: a thrown error’s message, or, beside the mark, `list[Symbol.for("magpie.fellBackWhy")]`, a sentence the user can act on, such as `"agy isn't signed in, so it can't list this account's models. Sign in again."` Without either it says what your last fetch got, or that the plugin couldn’t get its vendor’s list. Keep setting the mark to `true` beside it: older magpie releases read the mark alone.
+
 If what failed was the sign-in, throw an error with `signIn: "expired"` on it. The account is then marked as needing a new sign-in (see Sign-in state).
 
 ## Signing in
@@ -11944,10 +11955,12 @@ export const AcmePlugin = async ({ magpie }) => ({
 | Field | Meaning |
 | --- | --- |
 | `id` | What `auth.action` is given: lower-case letters, digits, `_` and `-`, 40 at most. |
-| `label` | The button, as written, in every language: 40 characters at most. |
+| `label` | The button, as written: 40 characters at most. Shown in every language that `labels` doesn’t name. |
+| `labels` | Optional: the button in other languages, by the app’s language code (`zh`, `zh-TW`, `ja`, `de`), each 40 characters at most. A window in `zh-TW` with no `zh-TW` takes `zh`. |
 | `confirm` | A question magpie asks in its own sheet before the action runs, for one that spends something. 300 characters at most. Left out, a click runs it at once. |
+| `confirms` | Optional: `confirm` in other languages, as `labels` is. |
 
-`auth.action(getAuth, provider, { id, signal })` runs in the account’s scope, as `usage` does, and answers `{ message?, url? }`. magpie shows `message` (300 characters at most), or “Done” when there is none. An `https://` `url` is opened in the user’s browser after the click, and any other is dropped. A hook that throws failed, and its message is shown. Then the card is read again, so `usage` says what changed.
+`auth.action(getAuth, provider, { id, signal })` runs in the account’s scope, as `usage` does, and answers `{ message?, messages?, url? }`. magpie shows `messages`’ words in the window’s language when it has them (as `labels` are picked), else `message` (300 characters at most), or “Done” when there is neither. An `https://` `url` is opened in the user’s browser after the click, and any other is dropped. A hook that throws failed, and its message is shown. Then the card is read again, so `usage` says what changed.
 
 magpie keeps the first 4 actions with a good `id` and a `label`, and drops an `id` seen before. It keeps them only when the plugin has `auth.action`, and runs only an `id` the account’s last reading named. A card read from another computer’s magpie, or kept from an earlier reading because the last one failed, shows none. magpie handles no payments: a top-up is the vendor’s own page, which `url` opens.
 
