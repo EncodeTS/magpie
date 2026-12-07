@@ -109,50 +109,86 @@ var capSizes = lazyre.New(`(?i)(\d+(?:\.\d+)?)\s*(bytes|b|kb|kib|mb|mib|gb|gib)\
 // request is fitted well under the cap anyway (capRoom). 0 when it names
 // none.
 func statedCap(errBody []byte, sent int) int {
-	least := 0
+	n, _ := statedCapExact(errBody, sent)
+	return n
+}
+
+// statedCapExact parses any cap named in errBody under sent and reports whether
+// the tightest match used an unambiguous byte or binary IEC unit (bytes/b/KiB/
+// MiB/GiB). Decimal KB/MB/GB without an accompanying exact byte count remain
+// exact=false so binary/decimal rounding never overstates a hard limit.
+func statedCapExact(errBody []byte, sent int) (int, bool) {
+	least, exact := 0, false
 	for _, m := range capSizes.FindAllStringSubmatch(string(wordsOf(errBody)), -1) {
 		f, err := strconv.ParseFloat(m[1], 64)
 		if err != nil || f <= 0 {
 			continue
 		}
-		unit := map[string]float64{"bytes": 1, "b": 1, "kb": 1 << 10, "kib": 1 << 10, "mb": 1 << 20, "mib": 1 << 20, "gb": 1 << 30, "gib": 1 << 30}[strings.ToLower(m[2])]
+		u := strings.ToLower(m[2])
+		unit := map[string]float64{"bytes": 1, "b": 1, "kb": 1 << 10, "kib": 1 << 10, "mb": 1 << 20, "mib": 1 << 20, "gb": 1 << 30, "gib": 1 << 30}[u]
 		n := int(f * unit)
 		if n < 1<<10 || n >= sent {
 			continue // not a body's cap, or the body itself
 		}
+		isExact := u == "bytes" || u == "b" || u == "kib" || u == "mib" || u == "gib"
 		if least == 0 || n < least {
-			least = n
+			least, exact = n, isExact
+		} else if n == least && isExact {
+			exact = true
 		}
 	}
-	return least
+	return least, exact
 }
 
 // bodyCaps are the caps providers refused requests over, bytes by
 // provider id (or a model's images, image_cap.go), for as long as magpie
 // runs.
 type bodyCaps struct {
-	mu sync.Mutex
-	m  map[string]int
+	mu    sync.Mutex
+	m     map[string]int
+	exact map[string]bool
 }
 
 func (c *bodyCaps) of(id string) int {
+	n, _ := c.ofCap(id)
+	return n
+}
+
+func (c *bodyCaps) ofCap(id string) (int, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.m[id]
+	return c.m[id], c.exact[id]
 }
 
 // learn keeps the smaller of n and the cap known before.
 func (c *bodyCaps) learn(id string, n int) int {
+	got, _ := c.learnCap(id, n, false)
+	return got
+}
+
+func (c *bodyCaps) learnCap(id string, n int, isExact bool) (int, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.m == nil {
 		c.m = map[string]int{}
 	}
-	if old := c.m[id]; old > 0 && old <= n {
-		return old
+	if c.exact == nil {
+		c.exact = map[string]bool{}
+	}
+	if old := c.m[id]; old > 0 {
+		if old < n {
+			return old, c.exact[id]
+		}
+		if old == n {
+			if isExact {
+				c.exact[id] = true
+			}
+			return old, c.exact[id]
+		}
 	}
 	c.m[id] = n
-	return n
+	c.exact[id] = isExact
+	return n, isExact
 }
 
 // capRoom is what a request is fitted to under a cap: three quarters of
@@ -164,21 +200,76 @@ func bodyCapKey(p provider.Provider, to provider.Protocol) string {
 	return p.ID + "|" + string(to)
 }
 
-type sentLenKey struct{}
+type capAttemptState struct {
+	entryLen      int
+	imgCapDelta   int
+	preCapLen     int
+	fittedLen     int
+	sentLen       int
+	mandRemaining time.Duration
+}
 
-func withSentLen(ctx context.Context, n *int) context.Context {
-	return context.WithValue(ctx, sentLenKey{}, n)
+type capAttemptKey struct{}
+
+func withCapAttemptState(ctx context.Context) context.Context {
+	return context.WithValue(ctx, capAttemptKey{}, &capAttemptState{
+		mandRemaining: budgetMandatoryHistoryDeadline,
+	})
+}
+
+func capAttemptOf(ctx context.Context) *capAttemptState {
+	if ctx == nil {
+		return nil
+	}
+	st, _ := ctx.Value(capAttemptKey{}).(*capAttemptState)
+	return st
+}
+
+func noteEntryLen(ctx context.Context, n int) {
+	if st := capAttemptOf(ctx); st != nil {
+		st.entryLen = n
+		st.imgCapDelta = 0
+		st.preCapLen = n
+		st.fittedLen = n
+	}
+}
+
+func noteImgCapDelta(ctx context.Context, delta int) {
+	if st := capAttemptOf(ctx); st != nil {
+		st.imgCapDelta = delta
+	}
+}
+
+func notePreCapLen(ctx context.Context, n int) {
+	if st := capAttemptOf(ctx); st != nil {
+		st.preCapLen = n
+	}
+}
+
+func noteFittedLen(ctx context.Context, n int) {
+	if st := capAttemptOf(ctx); st != nil {
+		st.fittedLen = n
+	}
 }
 
 func noteSentLen(ctx context.Context, n int) {
-	if p, ok := ctx.Value(sentLenKey{}).(*int); ok && p != nil {
-		*p = n
+	if st := capAttemptOf(ctx); st != nil {
+		st.sentLen = n
+	}
+}
+
+func spendMandatoryBudget(ctx context.Context, d time.Duration) {
+	if st := capAttemptOf(ctx); st != nil && d > 0 {
+		st.mandRemaining -= d
+		if st.mandRemaining < 0 {
+			st.mandRemaining = 0
+		}
 	}
 }
 
 func sentLenOf(ctx context.Context) int {
-	if p, ok := ctx.Value(sentLenKey{}).(*int); ok && p != nil {
-		return *p
+	if st := capAttemptOf(ctx); st != nil {
+		return st.sentLen
 	}
 	return 0
 }
@@ -193,19 +284,22 @@ func minPositive(a, b int) int {
 	return b
 }
 
-func (s *Server) budgetFitOpts(p provider.Provider, to provider.Protocol, convKey string, body []byte, refitTarget int, prov *imageProvenance) budgetFitOptions {
+func (s *Server) budgetFitOpts(ctx context.Context, p provider.Provider, to provider.Protocol, convKey string, body []byte, refitHard, refitSoft int, prov *imageProvenance) budgetFitOptions {
 	var opts budgetFitOptions
-	if refitTarget > 0 {
+	if refitHard > 0 {
+		if refitSoft <= 0 || refitSoft > refitHard {
+			refitSoft = refitHard
+		}
 		opts = budgetFitOptions{
-			hardCap:     refitTarget,
-			triggerCap:  refitTarget,
-			softTarget:  refitTarget,
-			protTarget:  refitTarget,
-			dropTrigger: refitTarget,
+			hardCap:     refitHard,
+			triggerCap:  refitHard,
+			softTarget:  refitSoft,
+			protTarget:  refitHard,
+			dropTrigger: refitHard,
 		}
 	} else {
 		hardCap := knownBodyCap(p, to, body)
-		n := s.bodyCaps.of(bodyCapKey(p, to))
+		n, exact := s.bodyCaps.ofCap(bodyCapKey(p, to))
 		if hardCap > 0 {
 			opts.hardCap = hardCap
 			opts.triggerCap = hardCap
@@ -214,17 +308,30 @@ func (s *Server) budgetFitOpts(p provider.Provider, to provider.Protocol, convKe
 			opts.dropTrigger = hardCap
 		}
 		if n > 0 {
-			opts.hardCap = minPositive(opts.hardCap, n)
-			opts.triggerCap = minPositive(opts.triggerCap, capNear(n))
-			opts.softTarget = minPositive(opts.softTarget, capRoom(n))
-			opts.protTarget = minPositive(opts.protTarget, capRoom(n))
-			opts.dropTrigger = minPositive(opts.dropTrigger, capNear(n))
+			if exact {
+				opts.hardCap = minPositive(opts.hardCap, n)
+				opts.triggerCap = minPositive(opts.triggerCap, n)
+				opts.softTarget = minPositive(opts.softTarget, capRoom(n))
+				opts.protTarget = minPositive(opts.protTarget, n)
+				opts.dropTrigger = minPositive(opts.dropTrigger, n)
+			} else {
+				opts.hardCap = minPositive(opts.hardCap, n)
+				opts.triggerCap = minPositive(opts.triggerCap, capNear(n))
+				opts.softTarget = minPositive(opts.softTarget, capRoom(n))
+				opts.protTarget = minPositive(opts.protTarget, capRoom(n))
+				opts.dropTrigger = minPositive(opts.dropTrigger, capNear(n))
+			}
 		}
 	}
 	if opts.hardCap > 0 && s.imageStickies.hasConv(p.ID, to, convKey) {
 		opts.stickyTier = func(msgIdx int, hash [sha256.Size]byte) int {
 			return s.imageStickies.get(p.ID, to, convKey, msgIdx, hash)
 		}
+	}
+	opts.ctx = ctx
+	if st := capAttemptOf(ctx); st != nil {
+		opts.mandatoryBudget = st.mandRemaining
+		opts.hasMandatoryBudget = true
 	}
 	opts.prov = prov
 	return opts
@@ -250,8 +357,13 @@ func normalizeChatMedia(ctx context.Context, p provider.Provider, to provider.Pr
 // learned provider cap when body comes near it, returning any sticky tier updates
 // to commit if the upstream responds with success.
 func (s *Server) withinCap(ctx context.Context, p provider.Provider, to provider.Protocol, path, convKey string, body []byte) ([]byte, []stickyTierUpdate) {
+	// Record pre-cap length BEFORE normalizeChatMedia so refitOverCap (which
+	// normalizes fitBody itself) counts pre-withinCap transforms like
+	// chatTokenField/ExtraBody without double-counting GIF normalization.
+	notePreCapLen(ctx, len(body))
 	body = normalizeChatMedia(ctx, p, to, path, body)
 	out, left, updates := s.capFit(ctx, p, to, path, convKey, body)
+	noteFittedLen(ctx, len(out))
 	if left > 0 {
 		capBytes := s.bodyCaps.of(bodyCapKey(p, to))
 		if hard := knownBodyCap(p, to, body); hard > 0 && (capBytes == 0 || hard < capBytes) {
@@ -270,7 +382,7 @@ func (s *Server) capFit(ctx context.Context, p provider.Provider, to provider.Pr
 	if countsTokens(path) {
 		return body, 0, nil
 	}
-	opts := s.budgetFitOpts(p, to, convKey, body, 0, imageProvenanceOf(ctx))
+	opts := s.budgetFitOpts(ctx, p, to, convKey, body, 0, 0, imageProvenanceOf(ctx))
 	if opts.stickyTier == nil && opts.hardCap <= 0 {
 		return body, 0, nil
 	}
@@ -280,7 +392,11 @@ func (s *Server) capFit(ctx context.Context, p provider.Provider, to provider.Pr
 				p.Name, mb(len(body)), mb(opts.hardCap), reason, totalImgs, protImgs, elapsed.Milliseconds())
 		}
 	}
+	fitStart := time.Now()
 	out, left, updates, ok := fitImageBudgetWithOptions(to, body, opts)
+	if len(out) != len(body) || !ok {
+		spendMandatoryBudget(ctx, time.Since(fitStart))
+	}
 	if !ok {
 		return body, 0, nil
 	}
@@ -296,6 +412,9 @@ func (s *Server) refitOverCap(ctx context.Context, p provider.Provider, to provi
 	var err error
 	key := bodyCapKey(p, to)
 	convKey := imageStickyConvKey(provider.Conversation{Session: cmp.Or(sessionOf(in), conversationID(in, body)), Subagent: subOf(in)})
+	if capAttemptOf(ctx) == nil {
+		ctx = withCapAttemptState(ctx)
+	}
 	for range 3 {
 		if res.StatusCode < 400 || countsTokens(path) {
 			return res, nil
@@ -305,36 +424,73 @@ func (s *Server) refitOverCap(ctx context.Context, p provider.Provider, to provi
 		if page && !pageOverSize(res.StatusCode, b, pageCapLeast) {
 			return res, nil
 		}
+		st := capAttemptOf(ctx)
 		sent := sentLenOf(ctx)
+		var preOverhead, postOverhead int
+		if st != nil && st.sentLen > 0 {
+			if st.entryLen > 0 {
+				if delta := (st.preCapLen - st.entryLen) - st.imgCapDelta; delta > 0 {
+					preOverhead = delta
+				}
+			}
+			if st.fittedLen > 0 && st.sentLen > st.fittedLen {
+				postOverhead = st.sentLen - st.fittedLen
+			}
+		}
 		if sent == 0 {
 			sent = s.capSent(ctx, p, to, path, convKey, body)
 		}
 		if page && sent < pageCapLeast {
 			return res, nil
 		}
-		n := statedCap(b, sent)
+		stated, statedExact := statedCapExact(b, sent)
+		n := stated
+		exact := !page && statedExact
 		if n == 0 {
 			n = sent
 		}
 		if page {
 			// a page is a guess at a cap, not a vendor's word: it isn't
 			// kept for the provider's later requests
-			if k := s.bodyCaps.of(key); k > 0 && k < n {
-				n = k
+			if k, ke := s.bodyCaps.ofCap(key); k > 0 && k < n {
+				n, exact = k, ke
 			}
 		} else {
-			n = s.bodyCaps.learn(key, n)
-		}
-		target := capRoom(n)
-		if hardCap := knownBodyCap(p, to, body); hardCap > 0 && hardCap < target {
-			target = hardCap * 4 / 5
+			n, exact = s.bodyCaps.learnCap(key, n, exact)
 		}
 		fitBody, fitCtx := s.withinImageCapCtx(ctx, p, to, path, body)
 		fitBody = normalizeChatMedia(fitCtx, p, to, path, fitBody)
 		fitProv := imageProvenanceOf(fitCtx)
-		opts := s.budgetFitOpts(p, to, convKey, fitBody, target, fitProv)
+		overhead := preOverhead + postOverhead
+		if st == nil || st.fittedLen == 0 {
+			overhead = max(0, sent-len(fitBody))
+		}
+		known := knownBodyCap(p, to, body)
+		if known > 0 && (n == 0 || known <= n) {
+			n, exact = known, true
+		}
+		var retryHard, retrySoft int
+		if exact && sent > n {
+			retryHard = minPositive(n, sent-1) - overhead
+			if retryHard <= 0 {
+				retryHard = capRoom(len(fitBody))
+			}
+			retrySoft = capRoom(retryHard)
+			if known > 0 && known == n {
+				retrySoft = retryHard * 4 / 5
+			}
+		} else {
+			retryHard = capRoom(n) - overhead
+			if retryHard <= 0 || retryHard >= len(fitBody) {
+				retryHard = capRoom(len(fitBody))
+			}
+			retrySoft = retryHard
+		}
+		opts := s.budgetFitOpts(fitCtx, p, to, convKey, fitBody, retryHard, retrySoft, fitProv)
+		fitStart := time.Now()
 		fitted, left, updates, nextProv, ok := fitImageBudgetWithProvenance(to, fitBody, opts)
-		if !ok || len(fitted) >= sent {
+		spendMandatoryBudget(fitCtx, time.Since(fitStart))
+		if !ok || len(fitted) >= len(fitBody) || len(fitted)+overhead >= sent {
 			res.Body.Close()
 			reqSize := sent
 			if reqSize == 0 {

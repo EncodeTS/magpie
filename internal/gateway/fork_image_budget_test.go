@@ -2174,3 +2174,526 @@ func TestForkCopilotAutoStaleSessionSigningRestartAndCrossAPI(t *testing.T) {
 		}
 	})
 }
+
+func TestForkPNGSDRCICPAllowsJPEGWhileHDRWideGamutAnd16BitStayPNG(t *testing.T) {
+	resetImageBudgetCacheForTest()
+	base := makeTexturedOpaquePNG(900, 900, 910, png.DefaultCompression)
+	injectChunk := func(raw []byte, ch []byte) []byte {
+		return bytes.Join([][]byte{raw[:8+12+13], ch, raw[8+12+13:]}, nil)
+	}
+
+	for _, tc := range []struct {
+		name string
+		cicp []byte
+		want bool // true = standard SDR (allow JPEG), false = keep PNG
+	}{
+		{"bt709_sdr", []byte{1, 1, 0, 1}, true},
+		{"srgb_sdr", []byte{1, 13, 0, 1}, true},
+		{"pq_hdr", []byte{9, 16, 0, 1}, false},
+		{"hlg_hdr", []byte{9, 18, 0, 1}, false},
+		{"display_p3", []byte{12, 13, 0, 1}, false},
+		{"limited_range", []byte{1, 1, 0, 0}, false},
+		{"malformed_short", []byte{1, 1, 0}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := injectChunk(base, makeRawPNGChunk("cICP", tc.cicp))
+			info, err := parsePNGChunks(raw)
+			if err != nil {
+				t.Fatalf("parsePNGChunks: %v", err)
+			}
+			if info.hdr == tc.want {
+				t.Fatalf("cICP=%v: info.hdr=%v, want %v", tc.cicp, info.hdr, !tc.want)
+			}
+			url := toDataURL("image/png", raw)
+			body := makePaddedChatImageRequest("gemini-4-neon", url, len(url)+500)
+			out, dropped, ok := fitImageBudget(provider.Chat, body, len(body)*4/5)
+			if !ok || dropped != 0 {
+				t.Fatalf("fit failed: ok=%v dropped=%d", ok, dropped)
+			}
+			urls := extractChatDataURLs(t, out)
+			isJPEG := len(urls) == 1 && strings.HasPrefix(urls[0], "data:image/jpeg;base64,")
+			if isJPEG != tc.want {
+				t.Fatalf("cICP=%v: got jpeg=%v (%.40s), want jpeg=%v", tc.cicp, isJPEG, urls[0], tc.want)
+			}
+		})
+	}
+
+	// 16-bit PNG must stay PNG even when opaque and without cICP.
+	img16 := image.NewRGBA64(image.Rect(0, 0, 800, 800))
+	st := uint32(0x55aa3311)
+	for y := range 800 {
+		for x := range 800 {
+			st = st*1664525 + 1013904223
+			img16.SetRGBA64(x, y, color.RGBA64{
+				R: uint16(st >> 16),
+				G: uint16((st >> 8) ^ st),
+				B: uint16(st),
+				A: 0xffff,
+			})
+		}
+	}
+	var buf16 bytes.Buffer
+	if err := (&png.Encoder{CompressionLevel: png.NoCompression}).Encode(&buf16, img16); err != nil {
+		t.Fatal(err)
+	}
+	info16, err := parsePNGChunks(buf16.Bytes())
+	if err != nil || !info16.highBitDepth || info16.bitDepth != 16 {
+		t.Fatalf("expected 16-bit PNG metadata, got info=%+v err=%v", info16, err)
+	}
+	url16 := toDataURL("image/png", buf16.Bytes())
+	body16 := makePaddedChatImageRequest("gemini-4-neon", url16, len(url16)+500)
+	out16, dropped16, ok16 := fitImageBudget(provider.Chat, body16, len(body16)*9/10)
+	if !ok16 || dropped16 != 0 {
+		t.Fatalf("16-bit PNG fit failed: ok=%v dropped=%d", ok16, dropped16)
+	}
+	if urls := extractChatDataURLs(t, out16); len(urls) != 1 || !strings.HasPrefix(urls[0], "data:image/png;base64,") {
+		t.Fatalf("expected 16-bit PNG preserved as PNG, got %.40s", urls)
+	}
+}
+
+func TestForkStatedCapExactParsingAndUnderCapPassThrough(t *testing.T) {
+	cases := []struct {
+		name      string
+		msg       string
+		sent      int
+		wantBytes int
+		wantExact bool
+	}{
+		{"binary_mib", `{"error":{"message":"Request body exceeds the 12 MiB limit."}}`, 20 << 20, 12 << 20, true},
+		{"mb_with_bytes", commandCodeCap, 42 << 20, 32 << 20, true},
+		{"decimal_mb_only", `{"error":{"message":"Request body exceeds the 10 MB limit."}}`, 20 << 20, 10 << 20, false},
+		{"no_size", `{"error":{"message":"Request entity too large"}}`, 20 << 20, 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, exact := statedCapExact([]byte(tc.msg), tc.sent)
+			if got != tc.wantBytes || exact != tc.wantExact {
+				t.Fatalf("statedCapExact(%s) = (%d, %v), want (%d, %v)", tc.name, got, exact, tc.wantBytes, tc.wantExact)
+			}
+		})
+	}
+
+	// End-to-end exact stated cap (4 MiB):
+	// 1. Over-cap compressible Anthropic request -> 413 once, compresses with 0 drops, succeeds.
+	// 2. Next request between 90% and 100% of cap (3.8 MiB) -> passes untouched with 0 drops.
+	resetImageBudgetCacheForTest()
+	fresh(t)
+	const capLimit = 4 << 20
+	var mu sync.Mutex
+	var seenSizes []int
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		seenSizes = append(seenSizes, len(b))
+		mu.Unlock()
+		if len(b) > capLimit {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			io.WriteString(w, `{"error":{"type":"request_too_large","message":"Request body exceeds the 4 MiB limit."}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"id":"msg_ok","type":"message","role":"assistant","model":"m1","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":2}}`)
+	}))
+	defer up.Close()
+	p := provider.Provider{ID: "exactcap", Name: "ExactCap", Key: "k", Anthropic: up.URL}
+	s := New()
+
+	// Build a ~4.8 MiB Anthropic /v1/messages body with compressible opaque history PNGs.
+	pngRaw := makeTexturedOpaquePNG(1200, 1200, 921, png.NoCompression)
+	b64 := base64.StdEncoding.EncodeToString(pngRaw)
+	overBody := []byte(fmt.Sprintf(`{"model":"m1","max_tokens":16,"messages":[`+
+		`{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":%q}},{"type":"text","text":"hist 1"}]},`+
+		`{"role":"assistant","content":"ok"},`+
+		`{"role":"user","content":[{"type":"text","text":"latest"}]}]}`, b64))
+	if len(overBody) <= capLimit {
+		t.Fatalf("expected overBody > %d, got %d", capLimit, len(overBody))
+	}
+	res, err := s.forward(context.Background(), p, provider.Anthropic, "m1", "/v1/messages", overBody, http.Header{})
+	if err != nil {
+		t.Fatalf("forward over-cap: %v", err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("expected 200 after exact-cap compression retry, got %d", res.StatusCode)
+	}
+	if learned, exact := s.bodyCaps.ofCap(bodyCapKey(p, provider.Anthropic)); learned != capLimit || !exact {
+		t.Fatalf("expected learned exact cap (%d, true), got (%d, %v)", capLimit, learned, exact)
+	}
+
+	// Send a fresh 3.85 MiB (>90% of 4 MiB, <= 4 MiB) body on a new conversation: must pass untouched!
+	smallImg := makeTexturedOpaquePNG(600, 600, 922, png.NoCompression)
+	smallB64 := base64.StdEncoding.EncodeToString(smallImg)
+	pad := capLimit*96/100 - len(smallB64) - 400
+	nearBody := []byte(fmt.Sprintf(`{"model":"m1","max_tokens":16,"messages":[`+
+		`{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":%q}},{"type":"text","text":%q}]},`+
+		`{"role":"assistant","content":"ok"},`+
+		`{"role":"user","content":"latest"}]}`, smallB64, strings.Repeat("a", pad)))
+	if len(nearBody) <= capNear(capLimit) || len(nearBody) > capLimit {
+		t.Fatalf("expected nearBody in (%d, %d], got %d", capNear(capLimit), capLimit, len(nearBody))
+	}
+	res2, err := s.forward(context.Background(), p, provider.Anthropic, "m1", "/v1/messages", nearBody, http.Header{})
+	if err != nil {
+		t.Fatalf("forward near-cap: %v", err)
+	}
+	res2.Body.Close()
+	if res2.StatusCode != 200 {
+		t.Fatalf("expected 200 for near-cap body, got %d", res2.StatusCode)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenSizes) != 3 {
+		t.Fatalf("expected 3 upstream calls (413 + retry + untouched near-cap), got %d: %v", len(seenSizes), seenSizes)
+	}
+	if seenSizes[2] != len(nearBody) {
+		t.Fatalf("expected 96%% exact-cap body sent untouched (%d), got %d", len(nearBody), seenSizes[2])
+	}
+}
+
+func TestForkImageBudgetMandatoryDeadlinePreventsDropAndSkipsStaleStickyDropUnderCap(t *testing.T) {
+	resetImageBudgetCacheForTest()
+	hist0 := toDataURL("image/png", makeTexturedOpaquePNG(1000, 1000, 931, png.NoCompression))
+	hist1 := toDataURL("image/png", makeTexturedOpaquePNG(1000, 1000, 932, png.NoCompression))
+	body := []byte(fmt.Sprintf(`{"model":"m1","messages":[`+
+		`{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}}]},`+
+		`{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}}]},`+
+		`{"role":"user","content":"latest"}]}`, hist0, hist1))
+
+	// Fake clock jumps to +3s after first call (>2s optional deadline, <15s mandatory deadline).
+	baseTime := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	calls := 0
+	fakeNow := func() time.Time {
+		calls++
+		if calls == 1 {
+			return baseTime
+		}
+		return baseTime.Add(3 * time.Second)
+	}
+	// Hard cap sits between compressed size and original size: mandatory budget must compress instead of dropping!
+	hardCap := len(body) * 3 / 4
+	out, dropped, _, _, ok := fitImageBudgetWithProvenance(provider.Chat, body, budgetFitOptions{
+		hardCap:     hardCap,
+		triggerCap:  hardCap,
+		softTarget:  hardCap * 3 / 4,
+		protTarget:  hardCap,
+		dropTrigger: hardCap,
+		now:         fakeNow,
+	})
+	if !ok || dropped != 0 || len(out) > hardCap {
+		t.Fatalf("expected mandatory deadline to compress without dropping: ok=%v dropped=%d len=%d hardCap=%d", ok, dropped, len(out), hardCap)
+	}
+
+	// Stale sticky tier-5 drop must NOT replay when raw body already fits hardCap.
+	outFit, droppedFit, _, _, okFit := fitImageBudgetWithProvenance(provider.Chat, body, budgetFitOptions{
+		hardCap:     len(body) + 1000,
+		triggerCap:  len(body) + 1000,
+		softTarget:  len(body) / 2,
+		protTarget:  len(body) + 1000,
+		dropTrigger: len(body) + 1000,
+		stickyTier:  func(_ int, _ [sha256.Size]byte) int { return 5 },
+	})
+	if !okFit || droppedFit != 0 || len(outFit) != len(body) {
+		t.Fatalf("expected stale sticky tier-5 drop skipped when raw body fits hardCap: ok=%v dropped=%d len=%d/%d", okFit, droppedFit, len(outFit), len(body))
+	}
+
+	// Canceled context stops compression promptly.
+	resetImageBudgetCacheForTest()
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	outCanc, droppedCanc, _, _, okCanc := fitImageBudgetWithProvenance(provider.Chat, body, budgetFitOptions{
+		ctx:         cctx,
+		hardCap:     hardCap,
+		triggerCap:  hardCap,
+		softTarget:  hardCap * 3 / 4,
+		protTarget:  hardCap,
+		dropTrigger: hardCap,
+	})
+	if okCanc || droppedCanc != 0 || len(outCanc) != len(body) {
+		t.Fatalf("expected canceled ctx to abort cleanly without dropping or mutating body: ok=%v dropped=%d len=%d/%d", okCanc, droppedCanc, len(outCanc), len(body))
+	}
+
+	// Cancellation occurring mid-Step 0 sticky replay must also abort instead of
+	// returning modified sticky output through the !needTrigger fast path.
+	cctx2, cancel2 := context.WithCancel(context.Background())
+	outCanc2, droppedCanc2, _, _, okCanc2 := fitImageBudgetWithProvenance(provider.Chat, body, budgetFitOptions{
+		ctx:         cctx2,
+		hardCap:     len(body) + 1000,
+		triggerCap:  len(body) + 1000,
+		softTarget:  len(body) / 2,
+		protTarget:  len(body) + 1000,
+		dropTrigger: len(body) + 1000,
+		stickyTier: func(_ int, _ [sha256.Size]byte) int {
+			cancel2()
+			return 2
+		},
+	})
+	if okCanc2 || droppedCanc2 != 0 || len(outCanc2) != len(body) {
+		t.Fatalf("expected mid-Step-0 cancel to abort without returning edits: ok=%v dropped=%d len=%d/%d", okCanc2, droppedCanc2, len(outCanc2), len(body))
+	}
+}
+
+func TestForkRefitOverCapTightensPastPostCapOverheadNoLoop(t *testing.T) {
+	// Regression: an Anthropic provider with StreamOff rewrites "stream":true to
+	// "stream":false (+1 B) AFTER withinCap. If prefit lands on exact cap n,
+	// wire sends n+1 -> 413. refitOverCap must account for postOverhead (+1 B)
+	// and tighten retryHard to n-1 instead of resending the same n+1 body.
+	resetImageBudgetCacheForTest()
+	fresh(t)
+
+	protRaw := makeTexturedOpaquePNG(1200, 1200, 941, png.NoCompression)
+	protB64 := base64.StdEncoding.EncodeToString(protRaw)
+	body := []byte(fmt.Sprintf(`{"model":"m1","stream":true,"max_tokens":16,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":%q}},{"type":"text","text":"latest"}]}]}`, protB64))
+
+	// Find exact Tier 2 fitted length of body so prefit hits capLimit exactly.
+	var used int64
+	imgs := collectBudgetImages(provider.Anthropic, body)
+	if len(imgs) != 1 {
+		t.Fatalf("expected 1 image, got %d", len(imgs))
+	}
+	t2Raw, t2MIME, ok := encodeTierCandidate(&imgs[0], 2, &used, nil)
+	if !ok {
+		t.Fatal("expected Tier 2 candidate")
+	}
+	snapT2 := makeCompressedSnapshot(&imgs[0], 2, t2Raw, t2MIME)
+	capLimit := len(body) + snapT2.delta
+	if capLimit >= len(body) {
+		t.Fatalf("expected Tier 2 to shrink body: cap=%d body=%d", capLimit, len(body))
+	}
+
+	var mu sync.Mutex
+	var seenSizes []int
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		seenSizes = append(seenSizes, len(b))
+		mu.Unlock()
+		if len(b) > capLimit {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			io.WriteString(w, fmt.Sprintf(`{"error":{"type":"request_too_large","message":"Request body exceeds %d bytes limit."}}`, capLimit))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"id":"msg_ok","type":"message","role":"assistant","model":"m1","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":2}}`)
+	}))
+	defer up.Close()
+
+	p := provider.Provider{ID: "streamoff-cap", Name: "StreamOffCap", Key: "k", Anthropic: up.URL, StreamOff: true}
+	s := New()
+	// Seed exact cap so initial forwardOnce pre-fits to capLimit, then StreamOff (+1 B) sends capLimit+1 -> 413.
+	s.bodyCaps.learnCap(bodyCapKey(p, provider.Anthropic), capLimit, true)
+
+	res, err := s.forward(context.Background(), p, provider.Anthropic, "m1", "/v1/messages", body, http.Header{})
+	if err != nil {
+		t.Fatalf("forward failed: %v", err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("expected 200 after tightening past StreamOff +1 B overhead, got %d (seen=%v)", res.StatusCode, seenSizes)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenSizes) != 2 {
+		t.Fatalf("expected exactly 2 calls (capLimit+1 -> 413, then tightened -> 200), got %d: %v", len(seenSizes), seenSizes)
+	}
+	if seenSizes[0] != capLimit+1 || seenSizes[1] > capLimit {
+		t.Fatalf("unexpected wire sizes: got %v, want [%d, <=%d]", seenSizes, capLimit+1, capLimit)
+	}
+
+	// Also verify pre-withinCap rewrite (Chat max_tokens -> max_completion_tokens,
+	// +11 B) combined with post-withinCap StreamOff (+1 B) does not loop.
+	resetImageBudgetCacheForTest()
+	chatURL := toDataURL("image/png", protRaw)
+	chatBody := []byte(fmt.Sprintf(`{"model":"m1","stream":true,"max_tokens":16,"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}},{"type":"text","text":"latest"}]}]}`, chatURL))
+	chatImgs := collectBudgetImages(provider.Chat, chatBody)
+	if len(chatImgs) != 1 {
+		t.Fatalf("expected 1 chat image, got %d", len(chatImgs))
+	}
+	var usedChat int64
+	ct2Raw, ct2MIME, okChat := encodeTierCandidate(&chatImgs[0], 2, &usedChat, nil)
+	if !okChat {
+		t.Fatal("expected Chat Tier 2 candidate")
+	}
+	chatSnapT2 := makeCompressedSnapshot(&chatImgs[0], 2, ct2Raw, ct2MIME)
+	// Exact cap equals Tier 2 body AFTER max_tokens -> max_completion_tokens (+11 B);
+	// StreamOff (+1 B) pushes wire to chatCap+1 -> 413 -> retry must reserve +12 B.
+	const tokenFieldDelta = len("max_completion_tokens") - len("max_tokens")
+	chatCap := len(chatBody) + tokenFieldDelta + chatSnapT2.delta
+
+	var mu2 sync.Mutex
+	var seenChat []int
+	up2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu2.Lock()
+		seenChat = append(seenChat, len(b))
+		mu2.Unlock()
+		if len(b) > chatCap {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			io.WriteString(w, fmt.Sprintf(`{"error":{"type":"request_too_large","message":"Request body exceeds %d bytes limit."}}`, chatCap))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"id":"chatcmpl_ok","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}`)
+	}))
+	defer up2.Close()
+
+	pChat := provider.Provider{ID: "chat-token-streamoff", Name: "ChatTokenStreamOff", Key: "k", Chat: up2.URL, StreamOff: true}
+	s2 := New()
+	s2.markUnfit(pChat.ID, tokenFieldRefused+provider.MaxTokensField, provider.Chat)
+	s2.bodyCaps.learnCap(bodyCapKey(pChat, provider.Chat), chatCap, true)
+
+	res2, err := s2.forward(context.Background(), pChat, provider.Chat, "m1", "/chat/completions", chatBody, http.Header{})
+	if err != nil {
+		t.Fatalf("chat forward failed: %v", err)
+	}
+	res2.Body.Close()
+	if res2.StatusCode != 200 {
+		t.Fatalf("expected 200 after tightening past chatTokenField+StreamOff overhead, got %d (seen=%v)", res2.StatusCode, seenChat)
+	}
+	mu2.Lock()
+	defer mu2.Unlock()
+	if len(seenChat) != 2 {
+		t.Fatalf("expected exactly 2 chat calls (chatCap+1 -> 413, then tightened -> 200), got %d: %v", len(seenChat), seenChat)
+	}
+	if seenChat[0] != chatCap+1 || seenChat[1] > chatCap {
+		t.Fatalf("unexpected chat wire sizes: got %v, want [%d, <=%d]", seenChat, chatCap+1, chatCap)
+	}
+
+	// Composition edge: when an image-count cap (max 1 image) drops a large
+	// history image in withinImageCapCtx, that negative delta must not mask the
+	// +11 B chatTokenField rewrite in preOverhead.
+	resetImageBudgetCacheForTest()
+	histRaw := makeTexturedOpaquePNG(900, 900, 942, png.NoCompression)
+	histURL := toDataURL("image/png", histRaw)
+	composedBody := []byte(fmt.Sprintf(`{"model":"m1","stream":true,"max_tokens":16,"messages":[`+
+		`{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}},{"type":"text","text":"old"}]},`+
+		`{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}},{"type":"text","text":"latest"}]}]}`, histURL, chatURL))
+	var mu3 sync.Mutex
+	var seenComposed []int
+	var composedCap int
+	// Compute exact wire cap after 1-image drop + tokenFieldDelta + Tier 2 on protRaw.
+	s3 := New()
+	pComp := provider.Provider{ID: "chat-imgcap-token-streamoff", Name: "ChatImgCapTokenStreamOff", Key: "k", StreamOff: true}
+	s3.imageCaps.learn(imageCapKey(pComp, composedBody), 1)
+	trimmed, _ := s3.withinImageCapCtx(context.Background(), pComp, provider.Chat, "/chat/completions", composedBody)
+	trimImgs := collectBudgetImages(provider.Chat, trimmed)
+	if len(trimImgs) != 1 {
+		t.Fatalf("expected 1 image after image-count cap, got %d", len(trimImgs))
+	}
+	var usedComp int64
+	compT2, compMIME, okComp := encodeTierCandidate(&trimImgs[0], 2, &usedComp, nil)
+	if !okComp {
+		t.Fatal("expected Tier 2 candidate on composed body")
+	}
+	composedCap = len(trimmed) + tokenFieldDelta + makeCompressedSnapshot(&trimImgs[0], 2, compT2, compMIME).delta
+
+	up3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu3.Lock()
+		seenComposed = append(seenComposed, len(b))
+		mu3.Unlock()
+		if len(b) > composedCap {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			io.WriteString(w, fmt.Sprintf(`{"error":{"type":"request_too_large","message":"Request body exceeds %d bytes limit."}}`, composedCap))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"id":"chatcmpl_ok","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}`)
+	}))
+	defer up3.Close()
+	pComp.Chat = up3.URL
+	s3.markUnfit(pComp.ID, tokenFieldRefused+provider.MaxTokensField, provider.Chat)
+	s3.bodyCaps.learnCap(bodyCapKey(pComp, provider.Chat), composedCap, true)
+
+	res3, err := s3.forward(context.Background(), pComp, provider.Chat, "m1", "/chat/completions", composedBody, http.Header{})
+	if err != nil {
+		t.Fatalf("composed forward failed: %v", err)
+	}
+	res3.Body.Close()
+	if res3.StatusCode != 200 {
+		t.Fatalf("expected 200 on composed imgcap+tokenField+StreamOff, got %d (seen=%v)", res3.StatusCode, seenComposed)
+	}
+	mu3.Lock()
+	defer mu3.Unlock()
+	if len(seenComposed) != 2 {
+		t.Fatalf("expected exactly 2 composed calls (no duplicate 413), got %d: %v", len(seenComposed), seenComposed)
+	}
+	if seenComposed[0] != composedCap+1 || seenComposed[1] > composedCap {
+		t.Fatalf("unexpected composed wire sizes: got %v, want [%d, <=%d]", seenComposed, composedCap+1, composedCap)
+	}
+
+	// Mandatory budget must track compression spend (not wall-clock I/O wait),
+	// and even an exhausted shared budget floors at budgetHistoryDeadline (2s).
+	resetImageBudgetCacheForTest()
+	baseTime := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	ticks := 0
+	fakeNow := func() time.Time {
+		ticks++
+		if ticks == 1 {
+			return baseTime
+		}
+		return baseTime.Add(500 * time.Millisecond) // < 2s floor
+	}
+	histBody := []byte(fmt.Sprintf(`{"model":"m1","messages":[`+
+		`{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}}]},`+
+		`{"role":"user","content":"latest"}]}`, histURL))
+	hardCap := len(histBody) * 3 / 4
+	outFloor, droppedFloor, _, _, okFloor := fitImageBudgetWithProvenance(provider.Chat, histBody, budgetFitOptions{
+		hardCap:            hardCap,
+		triggerCap:         hardCap,
+		softTarget:         hardCap * 3 / 4,
+		protTarget:         hardCap,
+		dropTrigger:        hardCap,
+		mandatoryBudget:    0,
+		hasMandatoryBudget: true,
+		now:                fakeNow,
+	})
+	if !okFloor || droppedFloor != 0 || len(outFloor) > hardCap {
+		t.Fatalf("expected exhausted mandatoryBudget to floor at 2s historyDeadline and compress without dropping: ok=%v dropped=%d len=%d/%d", okFloor, droppedFloor, len(outFloor), hardCap)
+	}
+}
+
+func TestForkImageBudgetNegativeCacheSkipsBase64DecodeOnWarmTurns(t *testing.T) {
+	resetImageBudgetCacheForTest()
+	// Create a low-quality JPEG so Tier 2 (JPEG Q85) is strictly larger than origRaw -> deterministic noShrink.
+	src := image.NewRGBA(image.Rect(0, 0, 800, 800))
+	st := uint32(0x11223344)
+	for y := range 800 {
+		for x := range 800 {
+			st = st*1664525 + 1013904223
+			src.SetRGBA(x, y, color.RGBA{R: uint8(st >> 24), G: uint8(st >> 16), B: uint8(st >> 8), A: 255})
+		}
+	}
+	var smallBuf bytes.Buffer
+	if err := jpeg.Encode(&smallBuf, src, &jpeg.Options{Quality: 45}); err != nil {
+		t.Fatal(err)
+	}
+	dataURL := toDataURL("image/jpeg", smallBuf.Bytes())
+	_, b64, _ := parseSupportedDataURL(dataURL)
+	sum := sha256.Sum256([]byte(dataURL))
+
+	im1 := budgetImage{kind: imgKindDataURL, origMIME: "image/jpeg", origB64: b64, hash: sum}
+	var used int64
+	if raw, mime, ok := encodeTierCandidate(&im1, 2, &used, nil); ok || raw != nil || mime != "" {
+		t.Fatalf("expected Q85 on Q45 JPEG not to shrink, got ok=%v len=%d mime=%q", ok, len(raw), mime)
+	}
+	if _, _, state := budgetCacheGet(sum, "t2-q85"); state != budgetCacheNoShrink {
+		t.Fatalf("expected budgetCacheNoShrink cached, got state=%v", state)
+	}
+	// Second call on a fresh budgetImage must hit negative cache BEFORE ensureOrig (origLoaded stays false).
+	im2 := budgetImage{kind: imgKindDataURL, origMIME: "image/jpeg", origB64: b64, hash: sum}
+	if raw, mime, ok := encodeTierCandidate(&im2, 2, &used, nil); ok || raw != nil || mime != "" {
+		t.Fatalf("expected negative cache hit, got ok=%v len=%d mime=%q", ok, len(raw), mime)
+	}
+	if im2.origLoaded {
+		t.Fatalf("expected warm negative cache hit to skip base64 ensureOrig")
+	}
+	imageBudgetCache.mu.Lock()
+	cachedBytes := imageBudgetCache.bytes
+	imageBudgetCache.mu.Unlock()
+	if cachedBytes < budgetCacheEntryOverhead {
+		t.Fatalf("expected cache overhead accounted (>= %d), got %d", budgetCacheEntryOverhead, cachedBytes)
+	}
+}

@@ -7574,8 +7574,7 @@ func (s *Server) forward(ctx context.Context, p provider.Provider, to provider.P
 		// which images a try named by file (deepseek_files.go)
 		ctx = context.WithValue(ctx, dsSentKey{}, &dsSent{})
 	}
-	var sentLen int
-	ctx = withSentLen(ctx, &sentLen)
+	ctx = withCapAttemptState(ctx)
 	// the reply limit a vendor turned a larger one away over (maxoutput.go)
 	body = s.withinOutputCap(p, to, model, path, body)
 	if p.Flex && p.ArkFlexAt(to) {
@@ -7704,6 +7703,7 @@ type autoSignRestartKey struct{}
 func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provider.Protocol, path string, body []byte, in http.Header) (*http.Response, error) {
 	reqCtx := ctx
 	rawBody := body
+	noteEntryLen(ctx, len(body))
 	ctx = s.metered(p.Via(ctx), p, "")
 	body = deepseekToolPatterns(p, to, body)
 	body = grokToolPatterns(p, to, body)
@@ -7723,7 +7723,9 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 	body = openRouterUpstream(ctx, p, to, path, body)
 	body = codexImagesFit(p, to, body)
 	// no more images than the model refused more over (image_cap.go)
+	beforeImgCap := len(body)
 	body, ctx = s.withinImageCapCtx(ctx, p, to, path, body)
+	noteImgCapDelta(ctx, len(body)-beforeImgCap)
 	// the tool turns' thinking a provider's model asked for before
 	// (thinking_back.go)
 	body = s.withThinkingBack(p, to, body)

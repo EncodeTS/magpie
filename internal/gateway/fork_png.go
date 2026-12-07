@@ -38,12 +38,27 @@ type pngChunk struct {
 }
 
 type pngInfo struct {
-	width      int
-	height     int
-	interlaced bool
-	animated   bool
-	hdr        bool
-	chunks     []pngChunk
+	width        int
+	height       int
+	bitDepth     uint8
+	interlaced   bool
+	animated     bool
+	hdr          bool
+	highBitDepth bool
+	chunks       []pngChunk
+}
+
+// isStandardSDRCICP reports whether a PNG cICP chunk explicitly declares
+// full-range SDR BT.709 / sRGB RGB encoding (primaries=1 BT.709, transfer=1
+// BT.709 or 13 sRGB, matrix=0 RGB, fullRange=1). Unknown, malformed,
+// wide-gamut, or PQ/HLG HDR tuples return false so JPEG export never strips
+// non-sRGB or HDR color metadata.
+func isStandardSDRCICP(data []byte) bool {
+	return len(data) == 4 &&
+		data[0] == 1 &&
+		(data[1] == 1 || data[1] == 13) &&
+		data[2] == 0 &&
+		data[3] == 1
 }
 
 func isSafeColorOrGeomChunk(typ string) bool {
@@ -94,12 +109,18 @@ func parsePNGChunks(raw []byte) (pngInfo, error) {
 			sawIHDR = true
 			info.width = int(binary.BigEndian.Uint32(data[0:4]))
 			info.height = int(binary.BigEndian.Uint32(data[4:8]))
+			info.bitDepth = data[8]
+			info.highBitDepth = data[8] > 8
 			info.interlaced = data[12] != 0
 		}
 		switch typ {
 		case "acTL", "fcTL", "fdAT":
 			info.animated = true
-		case "cICP", "mDCv", "cLLi":
+		case "cICP":
+			if !isStandardSDRCICP(data) {
+				info.hdr = true
+			}
+		case "mDCv", "cLLi":
 			info.hdr = true
 		}
 		info.chunks = append(info.chunks, pngChunk{
