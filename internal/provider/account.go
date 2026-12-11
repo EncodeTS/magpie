@@ -111,6 +111,9 @@ type Account struct {
 	// is one the account was refused (copilot_refused.go); and on a ZCode
 	// account on the Start Plan: whether it is one only the Coding Plan has.
 	unusable func(model string) bool
+	// served is called when a request for model succeeds (2xx), clearing any
+	// temporary runtime refusal for that model (copilot_refused.go).
+	served func(model string)
 	// listedOnly is set on a ChatGPT account: the backend serves none of
 	// the models its list leaves out ("The 'gpt-5.5' model is not
 	// supported when using Codex with a ChatGPT account", #4772), so a
@@ -333,6 +336,14 @@ func (p Provider) Retry(ctx context.Context, sent []byte, status int, body []byt
 		return false
 	}
 	return p.Account.retry(p.Via(ctx), bodyModel(sent), status, body)
+}
+
+// NoteServed records that the provider answered a request for model
+// successfully, clearing any temporary refusal for it.
+func (p Provider) NoteServed(model string) {
+	if p.Account != nil && p.Account.served != nil {
+		p.Account.served(model)
+	}
 }
 
 // Explain is the error a refusal is passed on as: msg, with what the
@@ -1834,6 +1845,7 @@ func copilotProvider(app copilotApp, plan string) Provider {
 		return copilotRefused(ctx, app, model, status, body)
 	}
 	acct.unusable = func(model string) bool { return copilotRefuses(app.Token, model) }
+	acct.served = func(model string) { copilotClearRefusedModel(app.Token, model) }
 	acct.explain = copilotExplain
 	acct.fetch = func(ctx context.Context) ([]catalog.Model, error) {
 		ms, err := copilotModels(ctx, app)
@@ -2190,6 +2202,9 @@ func copilotModels(ctx context.Context, app copilotApp) ([]catalog.Model, error)
 	copilotTerms[app.Token] = waiting
 	copilotPicks[app.Token] = picks
 	copilotTermsMu.Unlock()
+	if plugin.IsUserRefresh(ctx) {
+		copilotClearRefusedAccount(app.Token)
+	}
 	return out, nil
 }
 

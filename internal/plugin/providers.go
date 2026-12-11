@@ -655,6 +655,11 @@ func userRefresh(ctx context.Context) bool {
 	return v
 }
 
+// IsUserRefresh reports whether ctx is an explicit user refresh (UserRefresh).
+func IsUserRefresh(ctx context.Context) bool {
+	return userRefresh(ctx)
+}
+
 // commitProviders keeps ps for Cached and on disk, with a list a plugin
 // fell back to replaced by the one it told last, and gives what was kept.
 // epoch, when given, is the invalidation the read began under: a newer

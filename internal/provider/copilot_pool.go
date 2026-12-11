@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/catalog"
+	"github.com/yetone/magpie/internal/plugin"
 )
 
 // copilotSavedListAge is how old another account's list is before it is
@@ -50,6 +51,13 @@ var copilotSavedNow = time.Now
 func copilotPoolModels(ctx context.Context, user string, ms []catalog.Model) []catalog.Model {
 	_ = catalog.SaveLive(accountModels("copilot", user), copilotBase, ms)
 	copilotFetchSaved(ctx, user)
+	if plugin.IsUserRefresh(ctx) {
+		for _, c := range copilotLogins(copilotConfigDir()) {
+			if c.On && c.app.Token != "" {
+				copilotClearRefusedAccount(c.app.Token)
+			}
+		}
+	}
 	return poolModels("copilot", ms)
 }
 

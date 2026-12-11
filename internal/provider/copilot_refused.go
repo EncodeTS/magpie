@@ -24,6 +24,8 @@ const copilotRefusedFor = 6 * time.Hour
 var (
 	copilotRefusedMu sync.Mutex
 	copilotRefusedAt = map[string]map[string]time.Time{} // by GitHub token: model → when refused
+	// copilotRefusedNow is copilot_refused's wall clock; a var so tests can move it.
+	copilotRefusedNow = time.Now
 )
 
 // copilotNotServed is how Copilot says the account may not call the model —
@@ -78,8 +80,10 @@ func copilotRefused(ctx context.Context, app copilotApp, model string, status in
 	if copilotRefusedAt[app.Token] == nil {
 		copilotRefusedAt[app.Token] = map[string]time.Time{}
 	}
-	copilotRefusedAt[app.Token][model] = time.Now()
+	// Strip the monotonic reading so laptop sleep does not freeze the 6h TTL.
+	copilotRefusedAt[app.Token][model] = copilotRefusedNow().Round(0)
 	copilotRefusedMu.Unlock()
+	Changed()
 	if !auto {
 		return false
 	}
@@ -97,5 +101,48 @@ func copilotRefuses(token, model string) bool {
 	copilotRefusedMu.Lock()
 	defer copilotRefusedMu.Unlock()
 	at, ok := copilotRefusedAt[token][model]
-	return ok && time.Since(at) < copilotRefusedFor
+	if !ok {
+		return false
+	}
+	elapsed := copilotRefusedNow().Round(0).Sub(at.Round(0))
+	return elapsed >= 0 && elapsed < copilotRefusedFor
+}
+
+// copilotClearRefusedModel forgets a temporary refusal for model on token
+// once direct counter-evidence (such as a 2xx reply) arrives.
+func copilotClearRefusedModel(token, model string) bool {
+	if token == "" || model == "" {
+		return false
+	}
+	copilotRefusedMu.Lock()
+	_, had := copilotRefusedAt[token][model]
+	if had {
+		delete(copilotRefusedAt[token], model)
+		if len(copilotRefusedAt[token]) == 0 {
+			delete(copilotRefusedAt, token)
+		}
+	}
+	copilotRefusedMu.Unlock()
+	if had {
+		Changed()
+	}
+	return had
+}
+
+// copilotClearRefusedAccount forgets all temporary refusals for token when
+// the user explicitly refreshes Copilot's model list.
+func copilotClearRefusedAccount(token string) bool {
+	if token == "" {
+		return false
+	}
+	copilotRefusedMu.Lock()
+	had := len(copilotRefusedAt[token]) > 0
+	if had {
+		delete(copilotRefusedAt, token)
+	}
+	copilotRefusedMu.Unlock()
+	if had {
+		Changed()
+	}
+	return had
 }

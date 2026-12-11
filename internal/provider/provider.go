@@ -1669,6 +1669,9 @@ func save(p Provider, picked bool) error {
 	if i >= 0 {
 		was = &f.Providers[i]
 	}
+	if picked {
+		p.Models = unusableKept(p, was)
+	}
 	p.Models, p.Delisted = goneKeptAside(p, was)
 	p.PickedFrom = listedWith(p, was, picked)
 	p.Delisted = delistedWith(p, was)
@@ -1788,6 +1791,66 @@ func goneKeptAside(p Provider, was *Provider) ([]string, []string) {
 	return kept, d
 }
 
+// unusableKept preserves picks from was.Models that are absent from p.Models
+// only because the account's temporary refusal hid them from the editor
+// (copilot_refused.go), keeping their relative order so saving while a model
+// is temporarily refused never deletes the user's pick.
+func unusableKept(p Provider, was *Provider) []string {
+	if was == nil || len(was.Models) == 0 || len(p.Models) == 0 || p.ServesNone() {
+		return p.Models
+	}
+	q, err := Find(p.ID)
+	if err != nil || q.Account == nil || q.Account.unusable == nil {
+		return p.Models
+	}
+	var hidden []string
+	for _, id := range was.Models {
+		if !slices.Contains(p.Models, id) && q.Account.unusable(id) {
+			hidden = append(hidden, id)
+		}
+	}
+	if len(hidden) == 0 {
+		return p.Models
+	}
+	before := map[string][]string{}
+	var pending []string
+	for _, id := range was.Models {
+		if slices.Contains(hidden, id) {
+			pending = append(pending, id)
+		} else if slices.Contains(p.Models, id) && len(pending) > 0 {
+			before[id] = pending
+			pending = nil
+		}
+	}
+	out := make([]string, 0, len(p.Models)+len(hidden))
+	added := make(map[string]bool, len(p.Models)+len(hidden))
+	for _, id := range p.Models {
+		for _, h := range before[id] {
+			if !added[h] {
+				out = append(out, h)
+				added[h] = true
+			}
+		}
+		if !added[id] {
+			out = append(out, id)
+			added[id] = true
+		}
+	}
+	for _, h := range pending {
+		if !added[h] {
+			out = append(out, h)
+			added[h] = true
+		}
+	}
+	for _, h := range hidden {
+		if !added[h] {
+			out = append(out, h)
+			added[h] = true
+		}
+	}
+	return out
+}
+
 // delistedAtWith is what p.DelistedAt is saved as: zero while some pick is
 // in Models or none is set aside; else p's, or what was kept before when p
 // has none, as a save of another setting keeps the wait going.
@@ -1843,6 +1906,13 @@ func listedWith(p Provider, was *Provider, picked bool) []string {
 	if was != nil && len(ids) > 0 && len(delistedWith(p, was)) > 0 {
 		for _, id := range was.PickedFrom {
 			if !slices.Contains(ids, id) {
+				ids = append(ids, id)
+			}
+		}
+	}
+	if was != nil && len(ids) > 0 && from.Account != nil && from.Account.unusable != nil {
+		for _, id := range was.PickedFrom {
+			if from.Account.unusable(id) && !slices.Contains(ids, id) {
 				ids = append(ids, id)
 			}
 		}

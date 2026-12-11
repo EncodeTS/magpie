@@ -7710,6 +7710,9 @@ func (s *Server) forward(ctx context.Context, p provider.Provider, to provider.P
 	// (#4145), not one asked before it
 	defer func() {
 		if err == nil {
+			if res != nil && res.StatusCode >= 200 && res.StatusCode < 300 {
+				p.NoteServed(model)
+			}
 			heardReply(ctx, p, res)
 			noteWireModel(ctx, p, res)
 			notePluginShape(p, res)
@@ -7838,6 +7841,7 @@ func (s *Server) forward(ctx context.Context, p provider.Provider, to provider.P
 					break
 				}
 				ctx = nextCtx
+				model = nextModel
 				body = rewriteModel(body, nextModel)
 			}
 			if res, err = s.forwardOnce(ctx, p, to, path, body, in); err != nil || res.StatusCode != http.StatusForbidden && res.StatusCode != http.StatusBadRequest {
