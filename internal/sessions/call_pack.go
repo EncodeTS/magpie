@@ -107,7 +107,12 @@ func readPackIndex(name string) []packEntry {
 		return nil
 	}
 	var es []packEntry
-	if gob.NewDecoder(bytes.NewReader(b)).Decode(&es) != nil {
+	if hasBinMagic(b, binMagicPackIndex) {
+		var ok bool
+		if es, ok = decodePackIndexBin(b); !ok {
+			return nil
+		}
+	} else if gob.NewDecoder(bytes.NewReader(b)).Decode(&es) != nil {
 		return nil
 	}
 	for _, e := range es {
@@ -185,12 +190,14 @@ func writePack(name string, refs []*packRef) ([]packEntry, bool) {
 		es[i] = packEntry{Path: r.e.Path, Off: w.n, N: int64(len(r.mem))}
 		ok = ok && writeAll(w, r.mem)
 	}
-	var idx bytes.Buffer
-	ok = ok && gob.NewEncoder(&idx).Encode(es) == nil
+	bp := getBinBuf()
+	defer putBinBuf(bp)
+	idx := appendPackIndexBin(*bp, es)
+	*bp = idx
 	var end [8]byte
-	binary.LittleEndian.PutUint32(end[:4], uint32(idx.Len()))
-	binary.LittleEndian.PutUint32(end[4:], crc32.ChecksumIEEE(idx.Bytes()))
-	ok = ok && writeAll(w, idx.Bytes()) && writeAll(w, end[:]) && writeAll(w, []byte(packMagic))
+	binary.LittleEndian.PutUint32(end[:4], uint32(len(idx)))
+	binary.LittleEndian.PutUint32(end[4:], crc32.ChecksumIEEE(idx))
+	ok = ok && writeAll(w, idx) && writeAll(w, end[:]) && writeAll(w, []byte(packMagic))
 	if cerr := out.Close(); !ok || cerr != nil || os.Rename(out.Name(), name) != nil {
 		return nil, false
 	}
@@ -277,8 +284,9 @@ func forgetCallPacks() {
 
 // sweepCallPacks removes the packs in root none of whose sessions is
 // still listed (on), and forgets them. A pack written in the last minute
-// is left: its sessions may not point at it yet (flushCallPack).
-func sweepCallPacks(root string, on map[string]struct{}) {
+// is left: its sessions may not point at it yet (flushCallPack). So is
+// one held (keepGone): calls of it couldn't be kept yet.
+func sweepCallPacks(root string, on map[string]struct{}, hold map[string]bool) {
 	callPacks.Lock()
 	packsFor(root)
 	live := map[string]bool{}
@@ -293,7 +301,7 @@ func sweepCallPacks(root string, on map[string]struct{}) {
 	callPacks.Unlock()
 	names, _ := filepath.Glob(filepath.Join(root, "*.pack"))
 	for _, name := range names {
-		if live[name] {
+		if live[name] || hold[filepath.Base(name)] {
 			continue
 		}
 		if st, err := os.Stat(name); err != nil || time.Since(st.ModTime()) < time.Minute {

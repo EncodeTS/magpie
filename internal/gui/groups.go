@@ -154,7 +154,8 @@ type groupJSON struct {
 	// and by a group's classifier, never by an agent
 	Decides bool `json:"decides,omitempty"`
 	// Ref: the id agents pick it by (provider.Group.Ref): auto/<model> for
-	// a group magpie found, group/<id> for any other
+	// a group magpie found, group/<listed> for one the user listed by a
+	// name of their own (ListedAs), group/<id> for any other
 	Ref string `json:"ref"`
 	// ClassifierFailed: its classifier couldn't say the last time this
 	// group asked it, and why (gateway.GroupClassifierFailure), which its
@@ -502,6 +503,24 @@ func groupsState() groupsJSON {
 		}
 		return testWhy(p)
 	}
+	// whether a member's model is free, read from its provider's list built
+	// once for every member of that provider (FreeModels): FreeModel built
+	// the whole list again for each, 15.6 MB of the 21.3 MB a load of the
+	// Routing page allocated with 20 groups of 49 members
+	type freeKey struct {
+		id   string
+		acct *provider.Account
+	}
+	frees := map[freeKey]func(string) bool{}
+	freeOf := func(p provider.Provider, model string) bool {
+		k := freeKey{p.ID, p.Account}
+		f := frees[k]
+		if f == nil {
+			f = p.FreeModels()
+			frees[k] = f
+		}
+		return f(model)
+	}
 	// the models the groups name: a drawing model one names is listed
 	// whatever its editor hides
 	named, all := map[string]bool{}, provider.Groups()
@@ -538,14 +557,19 @@ func groupsState() groupsJSON {
 	// Drawers less those unticked in its editor, but one a group names
 	// already, so its card still reads it. draws: every one, an unticked
 	// one included, which draws all the same
-	draws := map[string]provider.Provider{}
-	for _, p := range provider.All() {
+	// draws holds each provider by address: held by value, a provider was
+	// copied to the heap for each of its image models, 5 MB of what 16 GUI
+	// polls allocated in a sandbox
+	draws := map[string]*provider.Provider{}
+	ps := provider.All()
+	for i := range ps {
+		p := ps[i]
 		if !p.On() || p.DecideOnly() {
 			continue
 		}
 		for _, m := range gateway.Drawers(p) {
 			ref := p.ID + "/" + m.ID
-			draws[ref] = p
+			draws[ref] = &ps[i]
 			if chat[ref] || p.DrawerHidden(m.ID) && !named[ref] {
 				continue
 			}
@@ -643,7 +667,7 @@ func groupsState() groupsJSON {
 				m.Fast = m.CanFast && g.IsFast(id)
 				m.UltraOK = m.CanFast && provider.UltraOn(p, model, ultraModels())
 				m.Ultra = m.Fast && m.UltraOK && g.IsUltra(id)
-				m.Free = p.FreeModel(model)
+				m.Free = freeOf(p, model)
 				m.Billing = p.BillingKind()
 				m.ModelTest = testWhyOf(p, model)
 				var outputs []string // nil: no chat entry of p's (MakesOnly)
@@ -659,7 +683,8 @@ func groupsState() groupsJSON {
 				}
 				m.Makes = provider.MakesOnly(p, model, outputs)
 				gj.Ready = gj.Ready || !g.IsOff(id)
-			} else if p, ok := draws[of]; ok && effort == "" {
+			} else if drawn, ok := draws[of]; ok && effort == "" {
+				p := *drawn
 				// an image model its provider's picks leave out: the group
 				// draws on it (gateway.drawingMembers)
 				_, who := onOf(p)
@@ -714,7 +739,9 @@ func groupsState() groupsJSON {
 		}
 		pools := keyPools(p)
 		for _, kp := range pools {
-			if len(kp.Who) > 1 {
+			// Keys made for different protocols are separate pools, so a
+			// provider with two enabled keys can have one key in each pool
+			if len(kp.Who) > 1 || len(pools) > 1 {
 				kp.Provider, kp.Name, kp.Icon, kp.Kind, kp.Routing, kp.Affinity, kp.Sink = p.ID, p.Name, p.Icon, "key", p.Routing, p.Affinity, p.Sink
 				if len(pools) == 1 {
 					kp.Protocol = ""
@@ -799,8 +826,10 @@ func groupRoutes(mux *http.ServeMux) {
 			moved, err = agent.Reseat(func() error { return provider.SetAutoGroupSkip(body.Skip) })
 		case "save":
 			to := strings.ToLower(strings.TrimSpace(in.ID))
+			// the agents on it follow a change to the id it is listed by
+			// (agent.SaveGroup), as they do a new id
 			if body.From == "" || body.From == to {
-				err = provider.SaveGroup(in)
+				_, err = agent.SaveGroup(in)
 				break
 			}
 			if to == "" || to != provider.GroupSlug(to) {
@@ -808,7 +837,7 @@ func groupRoutes(mux *http.ServeMux) {
 				break
 			}
 			in.ID = body.From
-			if err = provider.SaveGroup(in); err == nil {
+			if _, err = agent.SaveGroup(in); err == nil {
 				// the agents on group/<from> move to group/<to>
 				_, err = agent.RenameGroup(body.From, to)
 			}
@@ -844,8 +873,9 @@ func groupRoutes(mux *http.ServeMux) {
 			// (jiezhengj on Discord: set once, not in each group)
 			err = settings.SetGroupDefaults(in.Sink, in.FirstToken, in.Patience)
 		case "restore":
-			// the group as a version of its history was, saved as a new one
-			err = provider.RestoreGroup(in.ID, body.Version)
+			// the group as a version of its history was, saved as a new one;
+			// one listed by another name moves the agents on it there
+			_, err = agent.RestoreGroup(in.ID, body.Version)
 		case "pick":
 			// a Manual group's member every request goes to, and nothing
 			// else of it (#2489: the tray panel switches it)

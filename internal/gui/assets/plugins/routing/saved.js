@@ -113,6 +113,11 @@
   // Advanced (chen, 12-07; settings.NoGroupSavings), the panel kept
   if (window.bootPrefs?.noGroupSavings) document.documentElement.dataset.groupSavings = "off";
   const groupsOff = () => document.documentElement.dataset.groupSavings === "off";
+  // and every group's Tokens row put away by its right-click Hide this
+  // line (client.js) or Settings › General › Advanced (chen on Discord,
+  // 12-09; settings.NoGroupTokens), marked here as the savings are, since
+  // sync is where each settings read lands
+  if (window.bootPrefs?.noGroupTokens) document.documentElement.dataset.groupTokens = "off";
   // drawnIn: the currency every place was last drawn in
   let drawnIn = "";
   function draw() {
@@ -620,13 +625,15 @@
   // NoGroupSavings, each group's saving line's,
   // here or in another window or browser): the page's root
   // marked, the widgets drawn again or hidden, and read for at once when
-  // they come back. Settings › General calls it as its save lands, and a
-  // tick, a focus and the groups page shown again look; app.js has no
-  // part in it (its size budget)
+  // they come back. Settings › General calls it as its save lands, app.js's
+  // load as each state read lands (a focus looks before the read it starts
+  // has landed), and a tick and the groups page shown again look
   function sync() {
     // none until a state is read (applyPrefs.painted): till then the
     // root is as boot.js said
     const s = typeof applyPrefs === "function" && applyPrefs.painted ? state.settings : null;
+    if (s?.noGroupTokens) document.documentElement.dataset.groupTokens = "off";
+    else if (s) delete document.documentElement.dataset.groupTokens;
     if (!s || (!!s.noSavings === off() && !!s.noSavingsCard === cardOff() && !!s.noSavingsPanel === panelOff() && !!s.noGroupSavings === groupsOff())) {
       // the currency moved since (a rate read after the first draw)
       if (drawnIn && drawnIn !== sumIn()) draw();

@@ -87,14 +87,17 @@ async function reach(page, locator) {
 
 // viewOf: the id of the view the control is in ("" for none), read once
 // it is in the page: an element just drawn again over is out of it, and in
-// no view (#2658)
-async function viewOf(page, locator) {
+// no view (#2658). With inView it also looks again while the control is in
+// the page but in no view: wheelTo needs a view, and once read a row in
+// none and asked for the view "#" (privacy-model, #5292). reach takes ""
+// as a control outside every view, as in a dialog, and returns.
+async function viewOf(page, locator, inView = false) {
   for (let i = 0; i < 50; i++) {
     const id = await locator.evaluateAll((es) => es.length === 1 ? es[0].closest(".view")?.id || "" : null);
-    if (id != null) return id;
+    if (id || (id === "" && !inView)) return id;
     await page.waitForTimeout(40);
   }
-  throw new Error("control not in the page: " + locator);
+  throw new Error((inView ? "control not in a view: " : "control not in the page: ") + locator);
 }
 
 // wheeled sends one wheel over the view and waits for its scroll to land;
@@ -127,7 +130,7 @@ async function wheeled(page, id, dy) {
 // control is looked at again (#2370).
 async function wheelTo(page, locator, y) {
   await locator.waitFor({ state: "visible" });
-  const id = await viewOf(page, locator);
+  const id = await viewOf(page, locator, true);
   const v = await page.locator("#" + id).boundingBox();
   await page.mouse.move(v.x + v.width / 2, v.y + v.height / 2);
   for (let i = 0; i < 80; i++) {
@@ -269,6 +272,21 @@ async function openAgentSettings(page, id = "codex") {
 async function settled(page) {
   await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
   await page.waitForFunction(() => !document.getAnimations().some((a) => a.playState === "running" && Number.isFinite(a.effect?.getComputedTiming().endTime)));
+}
+
+// scrollStill waits for a view's scroll to stop: ten frames with no
+// change, or about five seconds. WebKit on Linux works a wheel off over
+// several frames, and wheels sent meanwhile add up, so a box read before
+// then is where the page was on its way, not where it lands (#9272).
+async function scrollStill(view) {
+  await view.evaluate((v) => new Promise((done) => {
+    let last = v.scrollTop, still = 0, n = 0;
+    const look = () => {
+      if (v.scrollTop !== last) { last = v.scrollTop; still = 0; } else still++;
+      if (still >= 10 || ++n > 300) done(); else requestAnimationFrame(look);
+    };
+    requestAnimationFrame(look);
+  }));
 }
 
 // pickItem presses an item of an open picker where the reader sees it.
@@ -419,4 +437,4 @@ function recordNavigationErrors(page, engine, errors, onError = (e) => errors.pu
   });
 }
 
-module.exports = { openPage, openRequest, closeRequest, provPrefsProviders, openProvPrefs, inEditor, settled, inView, reach, wheelTo, click, openPart, openLibTab, watchSettingsReads, settingsDrawn, agentRow, openAgentSettings, pickItem, recordNavigationErrors };
+module.exports = { openPage, openRequest, closeRequest, provPrefsProviders, openProvPrefs, inEditor, settled, scrollStill, inView, reach, wheelTo, click, openPart, openLibTab, watchSettingsReads, settingsDrawn, agentRow, openAgentSettings, pickItem, recordNavigationErrors };

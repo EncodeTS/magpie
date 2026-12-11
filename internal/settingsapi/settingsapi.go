@@ -298,20 +298,26 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 		in.NoBird = cur.NoBird
 	}
 	// nor whether what the routing groups saved is shown; and its small
-	// cards, which their × keeps away on their own (savings), and the
-	// Routing groups page's panel, which its Hide does, come back when it
-	// is turned On
+	// cards, which their × keeps away on their own (savings), the Routing
+	// groups page's panel, which its Hide does, and each group's saving
+	// line, which its Hide this line does, come back when it is turned On:
+	// On shows everything Off hid (OnurBennm on X, who turned it Off and
+	// On and still missed the lines). The line is set by its own route
+	// otherwise, a save of the page never changes it
 	if _, sent := fields["noSavings"]; !sent {
 		in.NoSavings = cur.NoSavings
 	}
 	if _, sent := fields["noSavings"]; sent && !in.NoSavings {
-		in.NoSavingsCard, in.NoSavingsPanel = false, false
+		in.NoSavingsCard, in.NoSavingsPanel, in.NoGroupSavings = false, false, false
 	} else {
-		in.NoSavingsCard, in.NoSavingsPanel = cur.NoSavingsCard, cur.NoSavingsPanel
+		in.NoSavingsCard, in.NoSavingsPanel, in.NoGroupSavings = cur.NoSavingsCard, cur.NoSavingsPanel, cur.NoGroupSavings
 	}
-	// and each group's saving line, set by its own route alone and not
-	// brought back by On: it has its own row
-	in.NoGroupSavings = cur.NoGroupSavings
+	// nor whether the routing groups' Tokens rows are shown, set by the
+	// row's own Hide this line and its row in General's Advanced alone
+	in.NoGroupTokens = cur.NoGroupTokens
+	// nor whether a plain open of magpie shows its window, set by its row
+	// in General's Advanced alone
+	in.OpenInTray = cur.OpenInTray
 	// nor whether a Quit asks first while agents go through magpie
 	// (zhujiu on Discord), which the Quit question sets too
 	if _, sent := fields["quitNoAsk"]; !sent {
@@ -433,7 +439,9 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	// used or left is the Usage page's toggle as much as Settings', set on its own
 	in.QuotaLeft = cur.QuotaLeft
 	in.QuotaReads = cur.QuotaReads               // set on its own (quota-reads)
+	in.QuotaEvery = cur.QuotaEvery               // set on its own (quota-every)
 	in.SearchAll = cur.SearchAll                 // set on its own (search-all)
+	in.SearchFetch = cur.SearchFetch             // and this (search-fetch)
 	in.SearchCount = cur.SearchCount             // and so is this (search-count)
 	in.PageReader = cur.PageReader               // and this (page-reader)
 	in.UsageOrder = cur.UsageOrder               // the Usage page's, dragged there
@@ -457,6 +465,8 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	in.UsageCleared = cur.UsageCleared
 	// and the clients it counts as agents, set there too (#1958)
 	in.ClientAgents = cur.ClientAgents
+	// and the names and icons given to clients on the Requests page
+	in.ClientLooks = cur.ClientLooks
 	// and the providers its Overview shows inside another's card, set there
 	in.UsageBound = cur.UsageBound
 	// how agents' lists name models, set on its own for the agents to be told
@@ -467,6 +477,7 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	in.BusyLoad = cur.BusyLoad // and so is this (busy-load)
 	in.CodexAgentsV1 = cur.CodexAgentsV1
 	in.FullContext = cur.FullContext     // set on its own (full-context)
+	in.DefaultWindow = cur.DefaultWindow // and so is Default window
 	in.CompactAt = cur.CompactAt         // and so is the threshold
 	in.AgentCompacts = cur.AgentCompacts // and each agent's own (agent-compact)
 	// and where in its window each compacts (agent-compact-pct)

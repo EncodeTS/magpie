@@ -321,7 +321,7 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
 <span class="c">// options: plugins.json 中这一项的 "options"，没有则为 undefined</span>
 <span class="c">// hooks:   { config?, auth?, provider?, "chat.headers"? }</span></pre>
     </div>
-    <p>导出多个函数，一个插件就能提供多个供应商，每个函数的钩子互不相干。两个插件为同一个供应商提供了 <code>auth</code> 钩子时，后加载的生效，和 OpenCode 一样。</p>
+    <p>导出多个函数，一个插件就能提供多个供应商，每个函数的钩子互不相干。两个插件为同一个供应商提供了 <code>auth</code> 钩子时，后加载的生效，和 OpenCode 一样；只是第三方的包不会因为后添加就从社区插件（<code>@magpie-community/</code>）手里接走这个供应商。</p>
     <h3>package.json 里 magpie 的字段</h3>
     <p>OpenCode 会忽略 <code>magpie</code> 对象，所以给 OpenCode 插件加上它是安全的。</p>
     <div class="table-wrap"><table>
@@ -518,7 +518,7 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
           <li><code>client.auth.set({ path: { id: "acme" }, body })</code> 保存到这个账号。</li>
         </ul>
         所以每个账号的状态要按拿到的 auth 来保存，不要放进以供应商为键的模块变量。</li>
-      <li><b>刷新。</b>提供 <code>auth.refresh</code>，magpie 就会替你续期（见<a href="#renew">续期登录</a>）。否则 token 过期时，在 <code>fetch</code> 里刷新，再用 <code>client.auth.set</code> 保存完整对象。你给的内容会替换原有内容，不做合并。</li>
+      <li><b>刷新。</b>提供 <code>auth.refresh</code>，magpie 就会替你续期（见<a href="#renew">续期登录</a>）。否则 token 过期时，在 <code>fetch</code> 里刷新，再用 <code>client.auth.set</code> 保存完整对象。你给的内容会替换原有内容，不做合并。如果厂商的 refresh token 只能用一次，这次续期要放在 <code>client.auth.lock</code> 里做（见<a href="#input">插件能拿到什么</a>）：magpie 可能同时跑着两个插件进程，两边都拿同一个 token 去续期，账号就会被登出。</li>
     </ul>
     <h3 id="renew">续期登录</h3>
     <p>从 magpie 0.1.684 起，插件可以用 <code>auth.refresh</code> 把 token 续期交给 magpie。这是 magpie 自己的钩子（OpenCode 会忽略它）：</p>
@@ -654,7 +654,10 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
     aside: false,               <span class="c">// true：用完也不影响账号使用</span>
     runsOutAt: <span class="s">"2026-10-05T00:00:00Z"</span>, runsOut: 120, <span class="c">// 剩余额度中最早作废的一笔何时作废、作废多少</span>
     outlasts: 80,               <span class="c">// 剩余额度中有多少（以 unit 计）在重置后仍然保留（随套餐重置的总额度里的加量包积分）</span>
+    free: false,                <span class="c">// true：剩余额度是免费送的（签到或每月赠送的积分）；免费额度优先的分组会把该账号算作免费</span>
     balance: 6291,              <span class="c">// 预付钱包：剩余多少（按 unit 计），不写 used 和 limit</span>
+    balanceText: <span class="s">"6,291"</span>,        <span class="c">// 和 balance 一起：显示这句话，代替“剩余 6,291 积分”</span>
+    marker: 28.2,               <span class="c">// 一个已用比例（0–100），在额度条上画一条线：供应商标出的某个位置</span>
   }],
   resets: { count: 2, until: <span class="s">"…"</span>, byWindow: false, fiveHour: 1, weekly: 1 }, <span class="c">// 账号可用的重置次数</span>
   signIn: <span class="s">"kept"</span>,               <span class="c">// 同 X-Magpie-Sign-In</span>
@@ -663,6 +666,8 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
     </div>
     <p>时间可以是 ISO 字符串，也可以是以秒或毫秒为单位的时间戳。没有 <code>signIn</code> 时，提示要重新登录的 <code>error</code> 会标记账号，一次正常读取会清除标记。</p>
     <p>厂商没有给出 <code>used</code> 时就不要传，不要用 0 表示“不知道”。没传 <code>used</code> 但给了 <code>amount</code> 和 <code>limit</code> 时，用量就按它们算（1000 用了 370 就是 37）。没传也没有计数时，窗口只显示它的 <code>display</code>：路由不读它，所有窗口都没给用量的账号，按从未读到用量来权衡，而不是当作剩得最多的那个。<code>aside: true</code> 的窗口会连同用量和计数显示在账号卡片上，也会出现在 <code>GET /v1/magpie/quotas</code> 里，但路由从不读它：不管 <code>amount</code> 和 <code>limit</code> 是多少，用完它不会让账号停用，也不会让账号在比较中靠后。账号真正会被它卡住的窗口，不要设 <code>aside</code>。</p>
+    <p>带 <code>balance</code> 的窗口是预付钱包：magpie 显示“剩余 6,291 积分”，路由按这个数走，剩得多的账号先用，为 0 的算用完。如果窗口名本身已经说明是剩余的（比如“积分”），就同时传 <code>balanceText</code>，写成想显示的样子（“6,291”）；magpie 会显示这句话，代替自己的说法，路由仍按 <code>balance</code> 走。不要为此只把数字放进 <code>display</code>：没有 <code>used</code>、计数或 <code>balance</code> 的窗口只是文字，路由不读。</p>
+    <p>窗口可以传 <code>marker</code>，一个 0 到 100 的已用比例，额度条会在那里画一条细线，和表示时间已过的刻度分开：供应商在额度上标出的某个位置，比如套餐超额前给的积分。它只用于显示，路由不读。没有比例的窗口（只有 <code>display</code>）带了它，会显示一条空的额度条，上面画着这条线。</p>
 
     <h2 id="checkin"><a class="anchor" href="#checkin">签到</a></h2>
     <p>每日签到送额度的供应商，可以让插件用 <code>auth.checkin</code> 去签，这是 magpie 自己的 hook（OpenCode 会忽略）。用户为这个供应商开着签到时，magpie 每个北京日为每个已登录账号调用一次，结果显示在账号的用量卡片和设置里。</p>
@@ -685,10 +690,10 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
       <tr><td><code>done</code></td><td>今天已经签过。供应商返回 2xx 但没有可领的，是 <code>done</code>，不是 <code>failed</code>。</td></tr>
       <tr><td><code>ineligible</code></td><td>这个账号不能参加。</td></tr>
       <tr><td><code>inactive</code></td><td>当前没有签到活动。</td></tr>
-      <tr><td><code>captcha</code></td><td>供应商要求验证码。不要去解：用户在供应商自己的应用里签到。</td></tr>
+      <tr><td><code>captcha</code></td><td>供应商要求验证码。不要去解：由用户自己完成。在 <code>message</code> 里写明去哪里完成（哪个应用或网页、截止时间），magpie 会用它代替“请在它自己的 App 里签到”。</td></tr>
       <tr><td><code>failed</code></td><td>没成功。magpie 当天稍后会再试。</td></tr>
     </table></div>
-    <p><code>streak</code> 是连续天数，<code>message</code> 原样显示。抛出异常，或返回的 outcome 不在上表里，都算 <code>failed</code>。它在账号的作用域里运行，所以用 <code>client.auth.set</code> 续期的 token 会存到这个账号。</p>
+    <p><code>streak</code> 是连续天数，<code>message</code> 以纯文本原样显示，最多 300 个字符。抛出异常，或返回的 outcome 不在上表里，都算 <code>failed</code>。它在账号的作用域里运行，所以用 <code>client.auth.set</code> 续期的 token 会存到这个账号。</p>
 
     <h2 id="card-actions"><a class="anchor" href="#card-actions">卡片操作</a></h2>
     <p>账号的用量卡片可以带上插件自己的按钮：比如用掉供应商的一次储备重置，或者打开供应商的充值页面。<code>auth.usage</code> 在 <code>actions</code> 里列出它们，<code>auth.action</code> 在用户点击时运行其中一个，这是 magpie 自己的 hook（OpenCode 会忽略）。magpie 把它们显示在自己卡片的按钮所在的位置：用量页、菜单栏面板、终端的用量页（<kbd>a</kbd>），以及 <code>magpie quota action &lt;provider&gt;[/&lt;account&gt;] [&lt;id&gt;]</code>。操作只在用户点击时运行，不会因为定时、读取用量或请求而运行。</p>
@@ -768,6 +773,7 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
     <div class="table-wrap"><table>
       <tr><th>字段</th><th>在 magpie 里</th></tr>
       <tr><td><code>client.auth.set</code> / <code>.remove</code></td><td>保存或删除当前作用域账号的登录信息。</td></tr>
+      <tr><td><code>client.auth.lock({ path: { id } }, fn)</code></td><td>拿着这个账号的续期锁运行 <code>fn(stored)</code>，并返回它的结果。magpie 自己的续期和其他 magpie 进程也用这把锁。<code>stored</code> 是现在保存着的登录信息：如果它的 refresh token 不是你正要用的那个，说明别的进程已经续过了，直接用它。在 <code>fn</code> 里保存。旧版 magpie 会直接回 <code>{ data: undefined }</code>，不运行 <code>fn</code>，所以要记下它有没有运行。</td></tr>
       <tr><td><code>client.app.log</code></td><td>写入 magpie 的日志，格式为 <code>plugin [level]: [service] message</code>。</td></tr>
       <tr><td><code>client.tui.showToast</code></td><td>写入 magpie 的日志。</td></tr>
       <tr><td><code>client.config.get</code></td><td>所有插件的 <code>config</code> 钩子运行之后的配置。</td></tr>
@@ -786,7 +792,7 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
       <li>agent 用 <code>&lt;id&gt;/&lt;model&gt;</code> 指代插件的模型，id 就是插件的 <code>auth.provider</code>。</li>
       <li>这个 id 在 magpie 里已被占用时，比如内置订阅、预设（<code>google</code>、<code>openai</code>、<code>anthropic</code> 等）或 <code>magpie</code> 本身，插件的供应商会叫 <code>&lt;id&gt;-plugin</code>。请选一个只属于你的 id。</li>
       <li>社区为 magpie 已弃用的内置订阅做的插件是例外。它们用内置订阅的 id（<code>cursor</code>、<code>zed</code> 等），用户迁移到插件后就接管这个 id，agent 无需任何改动。</li>
-      <li>两个已安装的插件登录同一个 id 时（比如已发布的插件和你自己的副本），只由其中一个提供：选定的那个，否则是后添加的那个。两个插件都留在<span class="ui">插件 → 已安装</span>里，各自那一行会写明由哪个提供。在另一行点<span class="ui">用于 …</span>，或运行 <code>magpie plugin use &lt;名字&gt; &lt;id&gt;</code>，即可改选。</li>
+      <li>两个已安装的插件登录同一个 id 时（比如已发布的插件和你自己的副本），只由其中一个提供：选定的那个，否则是后添加的那个；但后添加的第三方包不会从社区插件手里接走这个 id。两个插件都留在<span class="ui">插件 → 已安装</span>里，各自那一行会写明由哪个提供。在另一行点<span class="ui">用于 …</span>，或运行 <code>magpie plugin use &lt;名字&gt; &lt;id&gt;</code>，即可改选。</li>
     </ul>
 
     <h2 id="test"><a class="anchor" href="#test">测试</a></h2>
@@ -843,7 +849,7 @@ m plugin logout acme</pre>
     <p>可选的异步 <code>onResponse(reply, ctx)</code> 在输出完成后接收尽力投递的通知，不修改回复，也不阻塞实时流。工具声明和工具循环由客户端负责。</p>
     <p>可选的异步 <code>onSignIn(event, ctx)</code> 在订阅账号需要重新登录时收到通知：<code>event</code> 为 <code>{provider, providerName, account, state, endsAt?}</code>，<code>state</code> 是 <code>signed-out</code>，或 Claude 登录三天内到期时的 <code>ending</code>。每次失效只通知一次，直到账号恢复可用，不含任何令牌。钩子文件可以只导出 <code>onSignIn</code>。</p>
 <p>它在 Bun 中运行，每个 Agent 请求调用一次，位于 JS 网关中间件之前，对所有供应商生效，包括 Codex 自己的 ChatGPT 登录。body 是 Agent API 请求对象；ctx 包含 <code>protocol</code>、<code>model</code>、<code>stream</code>、<code>path</code>、<code>agent</code>、<code>caller</code>、<code>key</code>、<code>session</code>、<code>cwd</code>、<code>query</code>、<code>options</code>、<code>signal</code>。<code>caller</code> 是 <code>{agent, name, via}</code>，与<a href="#middleware">中间件</a>的 <code>ctx.caller</code> 相同，<code>onRequest</code> 和 <code>onResponse</code> 里都有。<code>key</code> 是 <code>{id, name}</code>，请求所用的网关密钥，和网关密钥页列出的一样；没有密钥时不存在，也从不包含密钥本身。请求钩子不能拒绝请求；中间件的 <code>ctx.reject</code> 可以，而且在问任何供应商之前。query 是最后一条用户文本，不含工具结果和图片；缺失身份信息为空，HTTP Authorization 不传入。</p>
-<p>返回对象替换请求，undefined 保留此前请求。改动模型、流式、客户端工具或工具选择的钩子会被回滚，算作失败，这次请求不会调用它的 <code>onResponse</code>。每个钩子收到独立副本，失败或返回 undefined 时丢弃其原地修改。成功修改按启用顺序传给后续插件。每个钩子默认 1 秒；选项 <code>gatewayTimeoutMs</code> 可设为 100 到 30000 毫秒的整数，超出范围时取较近的边界。整条链按预算求和，限制为 2 到 10 秒；若最长的单个钩子超时更长，则以它为准。宿主启动最多 11 秒，启动及 RPC 共为链预算加 1 秒（至少 11 秒）。设置 → 插件提供选项编辑及调用次数、耗时、失败与最近结果。<code>ctx.report(code, bytes)</code> 只接受 ready/empty/unbound/unauthorized/unavailable/invalid/skipped 和字节数；不保存私有文本，重载后统计清零。fetch 应使用 <code>ctx.signal</code>。异常、畸形返回、超时、宿主正忙于启动时保留原请求。Bun 插件具有宿主权限，只安装可信代码。</p>
+<p>返回对象替换请求，undefined 保留此前请求。改动模型、流式、客户端工具或工具选择的钩子会被回滚，算作失败，这次请求不会调用它的 <code>onResponse</code>。每个钩子收到独立副本，失败或返回 undefined 时丢弃其原地修改。成功修改按启用顺序传给后续插件。每个钩子默认 1 秒；选项 <code>gatewayTimeoutMs</code> 可设为 100 到 30000 毫秒的整数，超出范围时取较近的边界。整条链按预算求和，限制为 2 到 10 秒；若最长的单个钩子超时更长，则以它为准。宿主启动最多 11 秒；启动之后的 RPC 为链预算加 1 秒（至少 11 秒），启动再慢也不占钩子的时间。设置 → 插件提供选项编辑及调用次数、耗时、失败与最近结果。<code>ctx.report(code, bytes)</code> 只接受 ready/empty/unbound/unauthorized/unavailable/invalid/skipped 和字节数；不保存私有文本，重载后统计清零。fetch 应使用 <code>ctx.signal</code>。异常、畸形返回、超时、宿主正忙于启动时保留原请求。Bun 插件具有宿主权限，只安装可信代码。</p>
 <p>用 <code>magpie plugin add ./my-plugin</code> 安装，<code>magpie plugin options my-plugin '&lbrace;"serverUrl":"http://127.0.0.1:8000"&rbrace;'</code> 设置选项。on/off 和选项变更触发宿主重载；仅修改源码需主动触发配置重载。内部标题和分类请求跳过此钩子。</p>
 
     <h2 id="middleware"><a class="anchor" href="#middleware">网关中间件</a></h2>
@@ -919,13 +925,13 @@ magpie plugin options model-map '{"mapping": {"fast": "deepseek/deepseek-chat"}}
 }</pre>
     </div>
     <h3>钩子出错时</h3>
-    <p>处理请求、一次供应商尝试或完整回复时，钩子有 250 毫秒；处理一个事件时有 50 毫秒；加载有 1 秒。钩子抛出异常、超时或返回了别的东西，都当作它不存在：请求或事件按原样发送。设置 → 插件会显示每个中间件的钩子、调用次数、平均每次耗时和失败次数，以及最近一次错误。钩子看到的是 agent 发出和收到的原始内容：发出时在 magpie 脱敏之前，返回时在还原之后。magpie 自己的请求（会话标题、路由分类器，以及它为 agent 的请求做的网页搜索和图片描述）不经过中间件。</p>
+    <p>处理请求、一个账号或一次供应商尝试时，钩子有 15 秒；处理完整回复时有 5 秒；处理一个事件时有 1 秒；加载有 15 秒。这远多于钩子实际需要的时间，所以电脑很忙时也不会被中途打断：请求宁可多等一会儿，也不按原样发出而错过供应商的提示词缓存。钩子抛出异常、超时或返回了别的东西，都当作它不存在：请求或事件按原样发送。超时的中间件在这个请求余下的部分不再被调用。设置 → 插件会显示每个中间件的钩子、调用次数、平均每次耗时和失败次数，以及最近一次错误。钩子看到的是 agent 发出和收到的原始内容：发出时在 magpie 脱敏之前，返回时在还原之后。magpie 自己的请求（会话标题、路由分类器，以及它为 agent 的请求做的网页搜索和图片描述）不经过中间件。</p>
 
     <h3 id="gateway-points"><a class="anchor" href="#gateway-points">路由与用量记录</a></h3>
     <p>同一个模块还可以导出 <code>strategies</code> 和 <code>onUsage</code>。这样的文件可以命名为 <code>*.gateway.js</code>，包里也可以写 <code>"magpie": { "gateway": "./gw.js" }</code>。</p>
     <ul>
-      <li><b>路由。</b>每个 <code>strategies[name]</code> 是一个名为 <code>&lt;插件&gt;/&lt;name&gt;</code> 的路由（插件包的短名，或去掉 <code>.gateway.js</code> 的文件名），插件开着时，供应商、号池和分组的路由选择里都会列出它。它是函数 <code>(pool, seats, options)</code>，或带 <code>order</code> 的对象，返回尝试各个座位的顺序（下标）。每个座位有 <code>key</code>、<code>account</code>、<code>known</code>、<code>learns</code>、<code>used</code>、<code>soon</code>（额度窗口何时刷新，毫秒）、<code>pace</code>、<code>weight</code>、<code>resting</code> 和 <code>tokens</code>（最近发给它的量）。它有 20 ms；出错、超时或返回别的东西时，按列表顺序尝试。插件关掉后，用它的供应商或分组也按列表顺序。</li>
-      <li><b>用量。</b><code>onUsage(row, options)</code> 在每个请求结束后拿到它的用量记录：供应商、账号和密钥、模型、token、<code>ms</code>、<code>ttftMs</code>、状态、错误类型和费用，不含请求体、提示词或错误文本。它单独运行，请求从不等它；它忙到队列满时到来的记录会被丢弃并计数。它有 250 ms。</li>
+      <li><b>路由。</b>每个 <code>strategies[name]</code> 是一个名为 <code>&lt;插件&gt;/&lt;name&gt;</code> 的路由（插件包的短名，或去掉 <code>.gateway.js</code> 的文件名），插件开着时，供应商、号池和分组的路由选择里都会列出它。它是函数 <code>(pool, seats, options)</code>，或带 <code>order</code> 的对象，返回尝试各个座位的顺序（下标）。每个座位有 <code>key</code>、<code>account</code>、<code>known</code>、<code>learns</code>、<code>used</code>、<code>soon</code>（额度窗口何时刷新，毫秒）、<code>pace</code>、<code>weight</code>、<code>resting</code> 和 <code>tokens</code>（最近发给它的量）。它有 5 秒；出错、超时或返回别的东西时，按列表顺序尝试。插件关掉后，用它的供应商或分组也按列表顺序。</li>
+      <li><b>用量。</b><code>onUsage(row, options)</code> 在每个请求结束后拿到它的用量记录：供应商、账号和密钥、模型、token、<code>ms</code>、<code>ttftMs</code>、状态、错误类型和费用，不含请求体、提示词或错误文本。它单独运行，请求从不等它；它忙到队列满时到来的记录会被丢弃并计数。它有 1 秒。</li>
     </ul>
     <div class="code">
       <span class="lang">spread.gateway.js</span>
@@ -979,7 +985,7 @@ magpie group set fast routing=spread/fewest-tokens</pre>
       <pre id="tools-cli">magpie plugin add ./weather-tools
 claude mcp add --transport http magpie-tools http://127.0.0.1:3425/mcp/magpie/tools   <span class="c"># Claude Code；其他智能体填同一个地址</span></pre>
     </div>
-    <p>设置 → 插件里会按这些名字列出每个插件的工具，并能复制服务器地址。<code>args</code> 可以是 zod 字段表（<code>tool.schema</code> 就是 zod）、zod 对象或 JSON Schema 对象。智能体会看到它，magpie 在 <code>execute</code> 运行前按它检查调用的参数；参数不对时回一个写明是哪个参数的错误。<code>ctx</code> 与 OpenCode 的相同，<code>agent</code> 是发起调用的智能体。每个工具最多运行 55 秒，到时 <code>ctx.abort</code> 触发。</p>
+    <p>设置 → 插件里会按这些名字列出每个插件的工具，并能复制服务器地址。<code>args</code> 可以是 zod 字段表（<code>tool.schema</code> 就是 zod）、zod 对象或 JSON Schema 对象。智能体会看到它，magpie 在 <code>execute</code> 运行前按它检查调用的参数；参数不对时回一个写明是哪个参数的错误。<code>ctx</code> 与 OpenCode 的相同，<code>agent</code> 是发起调用的智能体。每个工具最多运行十分钟，到时或智能体不再等待时 <code>ctx.abort</code> 触发。要把图片（比如截图）交给智能体，返回 <code>{output, content: [{type: "image", data, mimeType}]}</code>，即 MCP 的内容块，<code>data</code> 为 base64；也可以用 OpenCode 的 <code>attachments</code>，写 <code>data:</code> URL。</p>
     <p>这个服务器由内置插件 <span class="ui">插件工具</span> 提供。只要有已开启的插件提供工具，它就保持开启；关闭时不列出任何工具，调用会说明它已关闭。用网关密钥发起的调用计入该密钥的限额。工具和提供方插件一样，以你的权限在插件宿主里运行，结果只回给调用它的智能体。</p>
     <p>每个提供工具的插件也会在资料库的 MCP 页里成为一个独立的服务器，以插件的短名命名（如 <code>search1api</code>），不用再手动添加地址。开启 <a href="mcp-router.html">MCP 路由</a>时，它的工具会出现在每个接入路由的智能体里，名为 <code>search1api__search</code>；和资料库里其他服务器一样，可以按智能体开关，或单独关掉某个工具。删掉后，只有把插件移除再重新添加才会再出现。</p>
     <p>想保留插件的供应商、却不把它的工具给任何智能体：在<span class="ui">插件</span> › <span class="ui">已安装</span>里，点它工具那一行的<span class="ui">对智能体隐藏</span>。之后它的服务器不会给任何智能体，也不会给连到路由地址的应用；插件更新、关了再开、重启都保持不变。点<span class="ui">交给智能体</span>，就还给原来那些智能体。</p>

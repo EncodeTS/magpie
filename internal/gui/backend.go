@@ -48,12 +48,19 @@ func StopServing() { stopServing() }
 // model lists kept warm.
 func startBackend() (gw *gateway.Server) {
 	gateway.Window = true // the routing this process serves is shown on its page
+	// a reading made here while another magpie serves (a Usage refresh
+	// beside `magpie serve`) is told to that one, where its rests are
+	gateway.TellOwner()
 	gw = serveGateway()
 	go watchGateway(backendCtx, gatewayWatch)
 	// Claude's way out looked up in this process, for its editor, the
 	// line over Providers and the tray, when another magpie serves the
 	// gateway too (egress.Keep: one at a time with the gateway's)
 	go egress.Keep(backendCtx, provider.ClaudeProxies)
+	// the allowances read in the background as often as Settings › Usage
+	// › Advanced says, off unless set (Axel Burks on Discord), until a
+	// handover (reaching.go)
+	keepReaching(func(ctx context.Context) { provider.KeepQuotasRead(ctx, quotaEveryWake) })
 	// the usage log parsed now, not when the tray panel first asks for
 	// today's calls (CyberCaius)
 	go func() {

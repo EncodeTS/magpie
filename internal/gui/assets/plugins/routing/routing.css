@@ -22,10 +22,15 @@
 /* a flowing wire is drawn by its copy in .rt-flows, a layer of its own, so
    the wires that don't move aren't drawn again each frame (#3164) */
 .rt-wires path.flown { visibility: hidden; animation: none; }
+/* a live wire with no d (one of its ends isn't laid out: a key folded
+   away or out of the list) draws nothing, and its dashes moving still
+   had Chromium paint the wires every frame: in Edge, with five requests
+   in flight, 3 or 4 such wires repainted .rt-wires 546 times in 10s */
+.rt-wires path.live:not([d]), .rt-wires path.live[d=""] { animation: none; }
 .rt-flows { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; will-change: transform; }
 /* its dashes move by --rt-dash, which a timer sets 15 times a second
    (slowTick): an animated offset was drawn again every frame. With motion
-   reduced they stand still and the layer's opacity fades instead */
+   reduced they stand still, and nothing fades them */
 .rt-flows path { fill: none; stroke: var(--agent, var(--muted)); stroke-width: 1.5; stroke-dasharray: 3 5; stroke-dashoffset: var(--rt-dash, 0); }
 @keyframes rtflow { to { stroke-dashoffset: -8; } }
 /* the magpies: one carries each request out, another brings its answer
@@ -54,6 +59,7 @@
 .rt-flier .rt-lift { animation: rtcome .3s ease-out; transition: transform .45s cubic-bezier(.3, 0, .2, 1), opacity .45s; }
 /* motion reduced: the magpie only fades in and out, wings still (opacity alone) */
 .rt-flier.calm .wing { animation: none; }
+.rt-sky.tucked .rt-flier { display: none; }
 .rt-flier.calm .rt-lift { animation: rtfade .2s cubic-bezier(.23, 1, .32, 1); transition: opacity .25s cubic-bezier(.23, 1, .32, 1); }
 .rt-flier.calm.away .rt-lift { transform: none; opacity: 0; }
 @keyframes rtfade { from { opacity: 0; } }
@@ -74,7 +80,7 @@
 @keyframes rtturn { 50% { transform: scaleX(.12); } }
 .rt-coin .face > circle { fill: var(--green); }
 .rt-coin .face > .rim { fill: none; stroke: rgba(255, 255, 255, .5); stroke-width: .8; }
-.rt-coin .sign { fill: #fff; font-size: 9.5px; font-weight: 700; text-anchor: middle; }
+.rt-coin .sign { fill: #fff; font-size: 9.5px; font-weight: calc(700 + var(--ui-shift, 0)); text-anchor: middle; }
 .rt-coin .amt { fill: var(--green); font-size: 11.5px; font-weight: calc(600 + var(--ui-shift, 0)); font-variant-numeric: tabular-nums; paint-order: stroke; stroke: var(--card); stroke-width: 3px; stroke-linejoin: round; }
 .rt-coin.calm .rt-coin-up { animation-name: rtcoinfade; }
 .rt-coin.calm .face { animation: none; }
@@ -104,7 +110,8 @@
    last drew it (content-visibility), and in a column as wide as its rows
    "No request yet" held the page as wide as a wider window had it, a
    scrollbar under it (young02036 on Discord) */
-.rt-accts { position: relative; z-index: 1; list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 7px; min-width: 0; }
+/* held taller than its cards (holdList in client.js), the cards stay at its top */
+.rt-accts { position: relative; z-index: 1; list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 7px; min-width: 0; }
 /* a row's name, plan and model as wide as they are, and what it says the
    rest: a long status (an intent smart routing picked it for) is what is
    cut short, never the model, which says what answered (yi_time on
@@ -202,8 +209,12 @@
    cards under it slide there by transform (nudge in client.js, li.nudge),
    the line fading in: unscientific-9 on Discord saw cards "repeatedly
    stretched and resized" when they jumped. A card the line left keeps
-   its room (li.hold) until no line has moved for a while, so requests
-   coming one after another move the line, not the cards (chen: 鸟多的时候).
+   its room (li.hold) until no line has moved for a while and no request
+   is under way, so requests coming one after another move the line, not
+   the cards (chen: 鸟多的时候); with requests under way the first line to
+   come gives every card its room at once, so the cards don't grow one by
+   one under the reader as the requests reach them (unscientific-9 on
+   Discord: the page jumps up and down).
    An open fold has none: its accounts' cards say it */
 .rt-accts li > .pick { grid-column: 2 / -1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; line-height: 16px; color: var(--fg-2); font-variant-numeric: tabular-nums; animation: rtpick .18s cubic-bezier(.23, 1, .32, 1); }
 .rt-accts li > .pick:empty { display: none; }
@@ -409,13 +420,13 @@
 @media (hover: hover) and (pointer: fine) { .rt-ghist-v:hover { background: var(--pill-hover); } }
 .rt-ghist-v.on { background: var(--accent-soft); }
 .rt-ghist-top { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
-.rt-ghist-top b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rt-ghist-top b { font-weight: calc(600 + var(--ui-shift, 0)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rt-ghist-v .n { margin-left: auto; flex: none; color: var(--faint); font-size: 11px; font-variant-numeric: tabular-nums; }
 .rt-ghist-v small { color: var(--muted); font-size: 11px; }
 .rt-ghist-v small.what { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rt-ghist-diff { min-width: 0; overflow: auto; }
-.rt-ghist-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-weight: 600; }
-.rt-ghist-head .rt-ghist-cmp { margin-left: auto; font-weight: normal; }
+.rt-ghist-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-weight: calc(600 + var(--ui-shift, 0)); }
+.rt-ghist-head .rt-ghist-cmp { margin-left: auto; font-weight: calc(400 + var(--ui-shift, 0)); }
 .rt-ghist-row { display: grid; grid-template-columns: 120px 1fr; gap: 10px; padding: 6px 0; border-top: 1px solid var(--line); font-size: 12px; }
 .rt-ghist-row .k { color: var(--muted); }
 .rt-ghist-row .val { min-width: 0; overflow-wrap: anywhere; }
@@ -430,6 +441,9 @@
 }
 /* the toolbar's Hide plans: every group's quota lines folded */
 .rt-groups.rt-noplans .rt-gquota, .rt-groups.rt-noplans .rt-gtok { display: none; }
+/* every group's Tokens row put away by its Hide this line (Settings ›
+   General › Advanced brings it back), over the row's grid below */
+:root[data-group-tokens="off"] .rt-groups .rt-group .mem.rt-gplan.rt-gtok { display: none; }
 /* a group's members line: with the plans shown, only the members no bar
    stands for (rt-grest, planRest); hidden, the whole line (rt-gall) */
 .rt-groups.rt-noplans .rt-grest, .rt-groups:not(.rt-noplans) .rt-gall { display: none; }
@@ -483,6 +497,9 @@ body.side-nav #view-groups:not(.rt-gfrom) .rt-gback { display: none; }
 @keyframes rtpii { from { filter: blur(0); opacity: 1; } }
 #view-routing .rt { margin: 0; }
 .rt-more { padding-bottom: 12px; }
+/* Keep the requests and accounts out of the stage's layout work (#9157)
+   No paint containment: overflow stays visible, and row menus live on body */
+#rtMore { contain: layout style; }
 .rt-cols { display: grid; grid-template-columns: minmax(0, 1fr); column-gap: 16px; }
 /* side by side, the accounts end where the requests do and scroll like
    them, not run on down the page beside an empty column: of no height of
@@ -493,10 +510,14 @@ body.side-nav #view-groups:not(.rt-gfrom) .rt-gback { display: none; }
    (#860, huoranxuanyuan). Where the page is 1150px wide or more and the
    requests, tried beside, keep their numbers on one line (sideFit in
    client.js: normalcoder_ on X saw a wider window put each request on two
-   lines where a narrower one kept it on one). Kept to
-   28%, no more than 360px: in a page kept to 1200px the accounts had room
-   to spare while the requests' models were cut (#1926, hibaliqya-yonma) */
-:where(.rt-more.min1150) .rt-cols { grid-template-columns: minmax(0, 1fr) clamp(260px, 28%, 360px); }
+   lines where a narrower one kept it on one). The accounts take 34%, no
+   more than 480px (#9175, bibibiu-84): a page kept to 1200px leaves the
+   requests ~776px, enough for their one-line rows and a whole answered
+   model (#1926), instead of ~850px while the accounts had 336px. Never
+   more than leaves the requests 764px (their 760px one-line floor plus
+   rounding room), so a page only just wide enough still sits beside them
+   rather than squeezing them onto three lines. */
+:where(.rt-more.min1150) .rt-cols { grid-template-columns: minmax(0, 1fr) minmax(260px, min(34%, 480px, calc(100% - 780px))); }
 :where(.rt-more.min1150) .rt-cols:not(.solo) .rt-col:last-child { display: flex; flex-direction: column; }
 :where(.rt-more.min1150) .rt-cols:not(.solo) .rt-acts { flex: 1 1 auto; height: 0; min-height: 216px; overflow-y: auto; overscroll-behavior: contain; }
 /* each column sized by its own width: a request's row lays itself out by
@@ -675,6 +696,17 @@ button.rt-session { cursor: pointer; }
 .rt-reqs.none .empty-state b { font-size: 13px; }
 .rt-prov { display: flex; align-items: center; gap: 7px; padding: 8px 12px 4px; font-size: 12px; }
 .rt-prov .ic, .rt-prov .ic img, .rt-prov .ic svg { width: 14px; height: 14px; }
+/* a name that opens its settings (KaCli Core H on Discord) */
+.rt-open { cursor: pointer; border-radius: 4px; }
+@media (hover: hover) and (pointer: fine) { .rt-open:hover { text-decoration: underline; text-underline-offset: 2px; } }
+.rt-open:focus-visible { outline: 2px solid var(--fg); outline-offset: 1px; }
+/* its provider switched off for a while: shown on the heading's hover */
+.rt-prov > .rt-off { font-size: 11px; padding: 0 4px; min-height: 0; color: var(--muted); }
+@media (hover: hover) and (pointer: fine) {
+  .rt-prov > .rt-off { opacity: 0; transition: opacity .15s ease; }
+  .rt-prov:hover > .rt-off, .rt-prov > .rt-off.open { opacity: 1; }
+}
+.rt-prov > .rt-off:focus-visible { opacity: 1; }
 .rt-prov > span:last-child { margin-left: auto; font-size: 10.5px; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 0 7px; }
 /* a provider's heading and rows, one box (.rt-pgrp); one to a line, a
    line between providers; in columns a gap instead, a line standing over
@@ -875,7 +907,7 @@ button.rt-session { cursor: pointer; }
    own grey, more use being neither good nor bad */
 .rt-gtok .fig { display: flex; align-items: center; gap: 8px; }
 .rt-gtok .fig .say { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.rt-gtok .fig .trend, .rt-gtok .fig .of { color: var(--muted); }
+.rt-gtok .fig .trend, .rt-gtok .fig .of, .rt-gtok .fig .unknown { color: var(--muted); }
 .rt-gtok .fig .part { white-space: nowrap; }
 .rt-gtok .fig .part + .part { margin-inline-start: .4em; }
 .rt-gspark { flex: none; width: 76px; height: 12px; overflow: visible; }

@@ -97,12 +97,12 @@ func RestoreGroups(gs []Group) error {
 // from another computer: one not among them goes, one that came without
 // keys keeps the keys it has here, and an access key or balance token it
 // came without is kept too (KeepSecrets). Which account an agent is kept
-// signed in to (KeepLogin, KeepLoginAs, SwitchOnly, AutoSwitch), whether its app is
+// signed in to (KeepLogin, KeepLoginAs, SwitchOnly, AutoSwitch, Isolated), whether its app is
 // restarted to follow (RestartApp), and whether a Remote magpie that is
 // this magpie is used anyway (KeepSelf), is this computer's own:
 // one person signs in to a personal account at home and a work account at
 // the office, and sync set each computer to the other's every day. A
-// provider kept on this computer (ThisDevice) is neither replaced nor
+// provider kept on this computer (OnThisDevice) is neither replaced nor
 // removed by them.
 func Mirror(ps []Provider, gs []Group) error { return mirror(ps, gs, false) }
 
@@ -129,20 +129,23 @@ func mirror(ps []Provider, gs []Group, settingsHere bool) error {
 			continue
 		}
 		// a provider kept on this computer isn't replaced by another
-		// computer's copy of its id, and one another computer kept is not
-		// here to be taken in
-		if p.ThisDevice || here[p.ID].ThisDevice {
+		// computer's copy of its id, and one another computer keeps (one
+		// on its loopback, from a magpie that still sent it) is not here
+		// to be taken in
+		if p.OnThisDevice() || here[p.ID].OnThisDevice() {
 			continue
 		}
 		if h, ok := here[p.ID]; ok {
 			p = KeepSecrets(p, h, p.Key == "" && len(p.Keys) == 0)
 			p.KeepLogin, p.KeepLoginAs, p.SwitchOnly, p.RestartApp = h.KeepLogin, h.KeepLoginAs, h.SwitchOnly, h.RestartApp
 			p.KeepSelf, p.AutoSwitch, p.AutoSwitchSet = h.KeepSelf, h.AutoSwitch, h.AutoSwitchSet
+			p.Isolated = h.Isolated
 			if settingsHere {
 				p = WithSettingsOf(p, h)
 			}
 		} else {
 			p.KeepLoginAs = "" // an account signed in on the other computer
+			p.Isolated = false // the other computer's Claude Code, not this one's
 			p.KeepSelf = false // kept on the other computer, of a magpie that isn't this one
 			// automatic switching is turned on here only by a word given here
 			p.AutoSwitch, p.AutoSwitchSet = false, false
@@ -150,7 +153,7 @@ func mirror(ps []Provider, gs []Group, settingsHere bool) error {
 		out = append(out, p)
 	}
 	for _, h := range f.Providers { // and those kept here stay, whatever the others have
-		if h.ThisDevice {
+		if h.OnThisDevice() {
 			out = append(out, h)
 		}
 	}
@@ -304,25 +307,27 @@ func notSignedIn(ps []Provider, have map[string]bool) []string {
 func OnlyPicks(p Provider) bool { return !hasEndpoint(normalize(p)) }
 
 // SetThisDevice keeps a provider on this computer, out of sync, or lets it
-// sync again (Provider.ThisDevice).
+// sync again (Provider.ThisDevice); one on loopback, kept here without the
+// mark, syncs then all the same (SyncLocal).
 func SetThisDevice(id string, only bool) error {
 	p, err := Find(id)
 	if err != nil {
 		return err
 	}
 	p.ThisDevice = only
+	p.SyncLocal = !only && p.OnLoopback()
 	return Save(*p)
 }
 
 // SyncedOnly is the providers and their order without those kept on this
-// computer (ThisDevice): what sync sends out.
+// computer (OnThisDevice): what sync sends out.
 func SyncedOnly(ps []Provider, order []string) ([]Provider, []string) {
 	here := map[string]bool{}
 	out := slices.DeleteFunc(slices.Clone(ps), func(p Provider) bool {
-		if p.ThisDevice {
+		if p.OnThisDevice() {
 			here[p.ID] = true
 		}
-		return p.ThisDevice
+		return here[p.ID]
 	})
 	return out, slices.DeleteFunc(slices.Clone(order), func(id string) bool { return here[id] })
 }

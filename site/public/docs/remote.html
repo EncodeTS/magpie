@@ -183,7 +183,7 @@ magpie provider refresh office   <span class="c"># fetch its list again</span></
     <h2 id="models"><a class="anchor" href="#models">What you get</a></h2>
     <ul>
       <li><b>Its models</b>, as its own agents are shown them: <code>office/relay-a/claude-sonnet-5</code>, labelled <code>Claude Sonnet 5 · Relay A · office</code>. The ids stay ids; only the labels carry the names. Pick them for an agent here like any other model.</li>
-      <li><b>Its routing groups</b>, as <code>office/group/…</code>. The group decides on the shared magpie, with its accounts.</li>
+      <li><b>Its routing groups</b>, as <code>office/group/…</code>, and the groups it found by itself, as <code>office/auto/…</code>. The group decides on the shared magpie, with its accounts and its settings for that group; the routing groups made on this computer play no part in it.</li>
       <li><b>Every API.</b> A request goes on in the API the agent spoke (Anthropic Messages and token counting, Responses, Chat Completions). A model that the shared magpie’s provider serves on another API only is turned into that API once, never on both computers. Responses go over HTTP, SSE included, not WebSocket.</li>
       <li><b>Images and video.</b> Its image and video models are found by themselves and served through its image generation and edit, and video, APIs.</li>
       <li><b>System One.</b> Its decision models (Jev, Clef, and models with names of your own) are set up at its <code>/v1/systemone</code> and appear as decision models, not chat models. Refresh the provider’s list to find new ones. A bare <code>office</code> asks the first decision model listed.</li>
@@ -269,7 +269,8 @@ curl -s -X POST http://127.0.0.1:3425/v1/magpie/admin/gateway-keys/add-key \
       <pre id="ex-memory">magpie gateway-key add remote-box
 magpie gateway-key memory &lt;id&gt; on</pre>
     </div>
-    <p>While magpie is shared, that agent uses <code>http://&lt;this computer&gt;:3425/mcp/magpie/memory</code> with <code>Authorization: Bearer &lt;key&gt;</code>, or finds <code>magpie-memory</code> in the MCP router. What it saves goes into every agent’s instructions here, so no other key gets it: not the sharing key, a read-only, issued or short-lived key, nor a web page, with the key or without.</p>
+    <p>While magpie is shared, that agent uses <code>http://&lt;this computer&gt;:3425/mcp/magpie/memory</code> with <code>Authorization: Bearer &lt;key&gt;</code>, or finds <code>magpie-memory</code> in the MCP router. What it saves goes into every agent’s instructions here, so no other key gets it: not the sharing key, a read-only, issued or short-lived key, nor a web page, with the key or without. In the app, the sharing key’s Advanced shows Magpie Memory turned off and says why.</p>
+    <p>Through the MCP router, the same key is also given the Library’s skills (<code>get_skill</code>), even when it is held to some models, accounts or a spend limit, as long as it isn’t held to some MCP servers. See <a href="/docs/docker#skills">Skills on other computers</a>. At <code>127.0.0.1</code> there is no <code>get_skill</code>: an agent there is on this computer, and the Library puts the skills in its own folder.</p>
     <p>The Library’s other MCP servers through the MCP router: a key with a model, account or spend limit isn’t given the ones that run as programs on the shared computer. See <a href="/docs/mcp-router#away">From another computer</a>.</p>
 
     <h2 id="api"><a class="anchor" href="#api">Stats API</a></h2>
@@ -300,6 +301,8 @@ curl -s http://127.0.0.1:3425/v1/magpie/concurrency</pre>
       <tr><td>“remote magpie didn’t take this key” (401)</td><td>use one of its enabled gateway keys: <span class="ui">Gateway</span> → <span class="ui">Gateway keys</span> there</td></tr>
       <tr><td>403 for a model</td><td>that key may use only some models: <code>magpie gateway-key models &lt;id&gt;</code> on that computer shows or changes them. A bare <code>office</code> asks System One’s first decision model, whatever the key allows; use the full <code>office/provider/model</code> id</td></tr>
       <tr><td>“couldn’t reach the remote magpie”</td><td>check the address, that magpie is running there with sharing on, and that its firewall lets the port in</td></tr>
+      <tr><td>“dial tcp …: connection refused”, or “nothing on … takes connections on port …”</td><td>that computer answered, but nothing there takes the port: magpie isn’t running there, <span class="ui">Share on local network</span> is off there (while it is off, magpie listens on that computer only), or the port in this provider’s address is another one</td></tr>
+      <tr><td>“dial tcp …: i/o timeout”, or “… didn’t answer on port …”</td><td>nothing answered at all: that computer is off or asleep, has another address now (the <span class="ui">Address</span> row under <span class="ui">Share on local network</span> there shows the current one), is on another network, or its firewall drops the port. On Windows, allow magpie on private networks and set the network to Private; on macOS, let magpie take incoming connections in the firewall’s options. <span class="ui">Share on local network</span> must be on there too</td></tr>
       <tr><td>no System One models, or “doesn’t share its quotas”</td><td>update magpie on that computer, then refresh the list here</td></tr>
     </table></div>
     <div class="callout"><b>Away from home</b>, reach the shared magpie over a VPN such as Tailscale or WireGuard, with its address there. Don’t open its port to the internet.</div>

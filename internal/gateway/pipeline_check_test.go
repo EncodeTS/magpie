@@ -154,7 +154,7 @@ func TestFirstServingSkipsPluginAudioModelsWhenOffNoneOrDisabled(t *testing.T) {
 	if err := provider.Save(*entry); err != nil {
 		t.Fatal(err)
 	}
-	if err := provider.SetDisabledModels([]string{p + "/workbuddy-tts", p + "/workbuddy-transcribe", p + "/workbuddy-tts-alt"}); err != nil {
+	if err := provider.SetDisabledModels([]string{p + "/workbuddy-tts", p + "/workbuddy-transcribe", p + "/workbuddy-tts-other"}); err != nil {
 		t.Fatal(err)
 	}
 	for _, kind := range []string{"speech", "transcription"} {
@@ -170,13 +170,38 @@ func TestFirstServingPutsPickedPluginAudioModelFirst(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	entry.Models = []string{"workbuddy-tts-alt"}
+	entry.Models = []string{"workbuddy-tts-other"}
 	if err := provider.Save(*entry); err != nil {
 		t.Fatal(err)
 	}
-	if got := FirstServing("speech"); got != p+"/workbuddy-tts-alt" {
+	if got := FirstServing("speech"); got != p+"/workbuddy-tts-other" {
 		t.Fatalf("FirstServing(speech) = %q, want the picked plugin model", got)
 	}
+}
+
+func TestFirstServingKeepsPickedMixedOutputModelInChat(t *testing.T) {
+	pid := pluginWithAudioModels(t)
+	p, err := provider.Find(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Models = []string{"workbuddy-tts-alt"}
+	if err := provider.Save(*p); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{pid + "/workbuddy-tts", pid + "/workbuddy-tts-other"}
+	if got := ServingAll("speech"); !slices.Equal(got, want) {
+		t.Errorf("speech models = %v, want only audio-only models %v", got, want)
+	}
+	for _, m := range p.Available() {
+		if m.ID == "workbuddy-tts-alt" {
+			if !slices.Equal(m.OutputModalities, []string{"text", "audio"}) {
+				t.Fatalf("mixed-output chat model's capabilities = %v", m.OutputModalities)
+			}
+			return
+		}
+	}
+	t.Fatal("the mixed-output model left the chat list")
 }
 
 func TestFirstServingKeepsProviderOrderAndSkipsAudioChatModels(t *testing.T) {
@@ -217,7 +242,7 @@ func TestFirstServingFindsPluginModelFromAnotherOnAccount(t *testing.T) {
 	if _, err := plugin.Providers(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := provider.SetDisabledModels([]string{p + "/workbuddy-tts", p + "/workbuddy-tts-alt"}); err != nil {
+	if err := provider.SetDisabledModels([]string{p + "/workbuddy-tts", p + "/workbuddy-tts-other"}); err != nil {
 		t.Fatal(err)
 	}
 	if got := FirstServing("speech"); got != p+"/workbuddy-tts-second" {
@@ -227,7 +252,15 @@ func TestFirstServingFindsPluginModelFromAnotherOnAccount(t *testing.T) {
 
 func TestFirstServingUsesPluginModelAlias(t *testing.T) {
 	p := pluginWithAudioModels(t)
-	if _, _, err := provider.SetModelID(p+"/workbuddy-tts-alt", "my-read-aloud"); err != nil {
+	entry, err := provider.Find(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry.Models = []string{"workbuddy-tts-other"}
+	if err := provider.Save(*entry); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := provider.SetModelID(p+"/workbuddy-tts-other", "my-read-aloud"); err != nil {
 		t.Fatal(err)
 	}
 	if err := provider.SetDisabledModels([]string{p + "/workbuddy-tts"}); err != nil {
@@ -379,5 +412,52 @@ func TestCheckSearchAsksEveryAPI(t *testing.T) {
 	slices.Sort(asked)
 	if !slices.Equal(asked, []string{"exa: magpie", "tavily: magpie"}) {
 		t.Fatalf("one call each: asked %v", asked)
+	}
+}
+
+// A search API row's Test (Settings › Models › Web search) asks that API
+// alone, once, one switched off included, and says what it found as the
+// check's one part.
+func TestCheckSearchAPIAsksOnlyIt(t *testing.T) {
+	fresh(t)
+	f := newSearchAPIs(t)
+	for _, a := range []provider.SearchAPI{f.api("exa", "exa-k"), f.api("tavily", "tvly-k")} {
+		if err := provider.SetSearchAPI(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := provider.SwitchSearchAPI("tavily", false); err != nil {
+		t.Fatal(err)
+	}
+	asked := func() []string {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		a := slices.Clone(f.asked)
+		f.asked = nil
+		return a
+	}
+	s := New()
+	c := s.CheckSearchAPI(context.Background(), "exa")
+	if !c.OK || c.Error != "" || len(c.Searches) != 1 || c.Searches[0].Name != "Exa" || !c.Searches[0].OK {
+		t.Fatalf("exa: %+v", c)
+	}
+	if got := asked(); !slices.Equal(got, []string{"exa: magpie"}) {
+		t.Fatalf("exa's Test asked %v", got)
+	}
+	f.mu.Lock()
+	f.broken = true
+	f.mu.Unlock()
+	c = s.CheckSearchAPI(context.Background(), "tavily")
+	if c.OK || c.Error == "" || len(c.Searches) != 1 || c.Searches[0].Name != "Tavily" || c.Searches[0].OK {
+		t.Fatalf("tavily, off and down: %+v", c)
+	}
+	if got := asked(); !slices.Equal(got, []string{"tavily: magpie"}) {
+		t.Fatalf("tavily's Test, switched off, asked %v", got)
+	}
+	if c := s.CheckSearchAPI(context.Background(), "brave"); c.OK || !strings.Contains(c.Error, "no such search API") {
+		t.Fatalf("one not added: %+v", c)
+	}
+	if got := asked(); len(got) != 0 {
+		t.Fatalf("one not added asked %v", got)
 	}
 }

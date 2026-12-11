@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/catalog"
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
 )
@@ -97,7 +98,7 @@ func readAtOf(q provider.SubscriptionQuota, now time.Time) time.Time {
 // it can be, else the provider.Holds* reason it can't, or "-" for a window
 // whose whole is never told (no reason worth a line on the card).
 func holdsBounds(q provider.SubscriptionQuota, w provider.QuotaWindow, at time.Time) (start, end time.Time, why string) {
-	if q.Error != "" || q.From != "" || q.User == "" || q.Balance != "" {
+	if q.Error != "" || q.From != "" || q.User == "" {
 		return time.Time{}, time.Time{}, "-"
 	}
 	// An Antigravity pool's window is told, by its models' calls (max2020 on
@@ -108,6 +109,9 @@ func holdsBounds(q provider.SubscriptionQuota, w provider.QuotaWindow, at time.T
 	// what it spent in the cap's period (provider's wallet_spend.go)
 	if w.Unlimited || w.Aside && !pool || w.Family != "" || w.Pool != "" && !pool || w.Balance != nil || math.IsNaN(w.Used) {
 		return time.Time{}, time.Time{}, "-"
+	}
+	if paidApart(q) {
+		return time.Time{}, time.Time{}, provider.HoldsBalance
 	}
 	if w.Used < provider.HoldsFloor {
 		return time.Time{}, time.Time{}, provider.HoldsLow
@@ -126,6 +130,49 @@ func holdsBounds(q provider.SubscriptionQuota, w provider.QuotaWindow, at time.T
 	}
 	return start, end, ""
 }
+
+// paidApart is whether q tells a balance of its own beside its windows,
+// one its calls may have been paid from instead (Codex's credits, a
+// ClinePass key's beside its limits): then no window of it is reckoned,
+// and the window says so (HoldsBalance). A balance that is what one of
+// its windows has left, in that window's unit, is that window told
+// again, not a purse beside it: Meoo's "0 积分" beside its 积分用量 of
+// 5,533 of 5,533 积分 (chen on Discord, v0.1.5874), which left all four
+// of its accounts out of a group's Tokens row with no reason.
+func paidApart(q provider.SubscriptionQuota) bool {
+	if q.Balance == "" {
+		return false
+	}
+	n, ok := provider.BalanceNumber(q.Balance)
+	unit := balanceUnit(q.Balance)
+	if !ok || unit == "" {
+		return true
+	}
+	for _, w := range q.Windows {
+		if w.Limit <= 0 || math.IsInf(w.Limit, 0) || w.Balance != nil || !strings.EqualFold(strings.TrimSpace(w.Unit), unit) {
+			continue
+		}
+		// read with the card, so the same number but for how either was
+		// rounded ("1.2k credits")
+		if left := max(0, w.Limit-max(0, w.Amount)); math.Abs(left-n) <= max(0.5, 0.01*w.Limit) {
+			return false
+		}
+	}
+	return true
+}
+
+// balanceUnit is what a balance is counted in, as told after its number
+// ("0 积分", "12.3k credits"); "" where something comes before the number
+// (a currency's sign) or nothing after it.
+func balanceUnit(s string) string {
+	m := balanceAmount.FindStringSubmatch(s)
+	if m == nil {
+		return ""
+	}
+	return strings.TrimSpace(m[1])
+}
+
+var balanceAmount = lazyre.New(`^\s*-?\d[\d,]*(?:\.\d+)?\s*[kKM]?\s+(\S.*)$`)
 
 // dryRun is a stretch in which one of an account's windows had nothing
 // left (#2010, NorethSea): from the last reading that still had some (zero
@@ -146,10 +193,10 @@ type dryRun struct {
 // and the Gemini rows said "not enough data" though the account has no
 // credits (tmr11235 on X). A window the card no longer has may have
 // counted any call.
-func (d dryRun) draws(ws []provider.QuotaWindow, model string) bool {
+func (d dryRun) draws(ws []provider.QuotaWindow, model string, own func(string) string) bool {
 	for _, w := range ws {
 		if w.Family == "" && w.LineName() == d.line {
-			return w.CountsIn(ws, model)
+			return w.CountsCall(ws, model, own)
 		}
 	}
 	return true
@@ -250,6 +297,13 @@ func windowHolds(qs []provider.SubscriptionQuota, now, first time.Time, priceOf 
 	why := map[slot]string{} // a window not reckoned, and why
 	byAccount := map[string][]slot{}
 	cards := map[string][]provider.QuotaWindow{} // account → its card's windows
+	owns := map[string]func(string) string{}
+	ownOf := func(pid string) func(string) string {
+		if owns[pid] == nil {
+			owns[pid] = provider.OwnModelIDs(pid)
+		}
+		return owns[pid]
+	}
 	for i, q := range qs {
 		cards[q.Provider+"\x00"+strings.ToLower(q.User)] = q.Windows
 		at := readAtOf(q, now)
@@ -287,6 +341,7 @@ func windowHolds(qs []provider.SubscriptionQuota, now, first time.Time, priceOf 
 		}
 		// who answered, not who a merge shows it under (Renames.Own)
 		r.Provider = renamed.Own(r.Provider, r.Time)
+		own := ownOf(r.Provider)
 		// the call answers as the account it went out as, or, when it went
 		// on a key (which names no account, #557), as the key: a plan's
 		// card is on the key, named as the ledger names it (#3747)
@@ -300,7 +355,7 @@ func windowHolds(qs []provider.SubscriptionQuota, now, first time.Time, priceOf 
 		}
 		var runs []runKey
 		for i, d := range dry[acct] {
-			if !d.holds(r.Time) || !d.draws(cards[acct], r.Model) {
+			if !d.holds(r.Time) || !d.draws(cards[acct], r.Model, own) {
 				continue
 			}
 			k := runKey{acct, i}
@@ -311,7 +366,7 @@ func windowHolds(qs []provider.SubscriptionQuota, now, first time.Time, priceOf 
 		}
 		for _, s := range byAccount[acct] {
 			b := want[s]
-			if r.Time.Before(b.start) || r.Time.After(b.end) || !qs[s.q].Windows[s.w].CountsIn(qs[s.q].Windows, r.Model) {
+			if r.Time.Before(b.start) || r.Time.After(b.end) || !qs[s.q].Windows[s.w].CountsCall(qs[s.q].Windows, r.Model, own) {
 				continue
 			}
 			inRun[s] = append(inRun[s], runs...)

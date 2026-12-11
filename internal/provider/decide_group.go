@@ -29,8 +29,10 @@ func decidingMember(id string) bool {
 	if !ok || model == "" {
 		return false
 	}
-	p, err := Find(pid)
-	return err == nil && p.DecidesModel(model)
+	// only read: the provider as All gives it, not Find's copy of it, made
+	// for each member of each group on every load of the Routing page
+	p := lookIn(sharedAll(), pid)
+	return p != nil && p.DecidesModel(model)
 }
 
 // chattingMember reports whether a group's member names a decision model
@@ -43,8 +45,8 @@ func chattingMember(id string) bool {
 	if !ok || model == "" {
 		return false
 	}
-	p, err := Find(pid)
-	return err == nil && p.ChatsToo(model)
+	p := lookIn(sharedAll(), pid) // only read, as decidingMember's
+	return p != nil && p.ChatsToo(model)
 }
 
 // Decides reports whether g is a decision group: every model it names is
@@ -99,7 +101,7 @@ func cleanDecisionGroup(g *Group, all []Group) error {
 		return fmt.Errorf("%s is of decision models: it takes them by name, not by a pattern", g.Name)
 	case len(g.Rules) > 0, g.Classifier != "", g.Effort != "":
 		return fmt.Errorf("%s is of decision models, asked at /v1/systemone: it has no conversation for rules, a classifier or an effort to pick for", g.Name)
-	case len(g.Levels) > 0, len(g.Fast) > 0:
+	case len(g.Levels) > 0, len(g.Fast) > 0, g.Speed != "":
 		return fmt.Errorf("%s is of decision models: they take no reasoning level or fast mode", g.Name)
 	}
 	for _, m := range g.Members {

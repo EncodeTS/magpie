@@ -11,7 +11,14 @@ package agent
 //	                                 models, kept as given, are the ones Alma offers; a model's
 //	                                 capabilityOverrides, when sent, take the place of the ones it had
 //	GET  /api/settings, PUT it back  the whole settings; chat.defaultModel is "<providerId>:<model>",
-//	                                 imageGen.model the same ("" for Auto)
+//	                                 imageGen.model the same ("" for Auto), memory.embeddingModel
+//	                                 too ("" or none for Alma's own); keys left out keep their value
+//	GET  /api/providers/:id/models   {"models":[{"id","name","capabilities"},…]}: every one of
+//	                                 availableModels, with its capabilityOverrides laid over; Settings ›
+//	                                 Memory's embedding model picker lists those whose capabilities say
+//	                                 "embedding": true (or whose id reads as one), and an openai
+//	                                 provider with none of them OpenAI's three names in their place
+//	                                 (EmbeddingModelSelector.tsx; settings_memory_embed.go natively)
 //
 // magpie is one provider there, named magpie, of type openai at the
 // gateway's /v1, under the id of Alma's own Magpie preset (almaPresetID);
@@ -55,7 +62,7 @@ var almaAPI = func() string {
 
 // almaClient gives up quickly: a local app that doesn't answer at once isn't
 // running, or is stuck.
-var almaClient = &http.Client{Timeout: 1500 * time.Millisecond}
+var almaClient = &http.Client{Timeout: 1500 * time.Millisecond, Transport: liveTransport(nil)}
 
 // errAlmaDown is Alma not answering.
 var errAlmaDown = errors.New("Alma isn't running — open Alma and try again")
@@ -216,7 +223,7 @@ func almaSend(method, path string, body any, recent bool) ([]byte, error) {
 		return nil, errAlmaDown
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	b := almaBody(resp)
 	if resp.StatusCode/100 != 2 {
 		msg := strings.TrimSpace(string(b))
 		var e struct {
@@ -240,6 +247,20 @@ func almaSend(method, path string, body any, recent bool) ([]byte, error) {
 	return b, nil
 }
 
+// almaBody is an answer's body, up to 16 MB, read into one buffer of the
+// length Alma says it is: io.ReadAll grew its buffer a dozen times over
+// for the 311 KB of providers, and copied it at each.
+func almaBody(resp *http.Response) []byte {
+	r := io.LimitReader(resp.Body, 16<<20)
+	if n := resp.ContentLength; n > 0 && n <= 16<<20 {
+		b := make([]byte, n)
+		got, _ := io.ReadFull(r, b)
+		return b[:got]
+	}
+	b, _ := io.ReadAll(r)
+	return b
+}
+
 // almaProviders lists Alma's providers; seen, as almaLook has them.
 func almaProviders() ([]almaProvider, error) {
 	var ps []almaProvider
@@ -251,7 +272,9 @@ func almaProviders() ([]almaProvider, error) {
 // per answer: the answer is kept 5s (almaReadFor), and the Agents page's
 // model field, its check and the options each decoded it again, all of
 // Alma's providers with their models, 390MB in 37 minutes of a live
-// magpie. What it gives is shared, only for reading.
+// magpie. What it gives is shared, only for reading, and holds each
+// provider's id, name, type, baseURL and enabled only: no models and no
+// key, which almaProviders reads for a change.
 func almaProvidersSeen() ([]almaProvider, error) {
 	if almaAPI == "" {
 		return nil, errAlmaDown
@@ -268,14 +291,32 @@ func almaProvidersSeen() ([]almaProvider, error) {
 	if len(b) > 0 && len(b) == len(almaSeen.body) && (&b[0] == &almaSeen.body[0] || bytes.Equal(b, almaSeen.body)) {
 		return almaSeen.ps, nil
 	}
-	var ps []almaProvider
+	// only what a look reads: Alma's answer changes every few seconds
+	// (its plugin providers' timestamps), and decoding each provider's
+	// models and availableModels with it was 37 MB of a live magpie's 452 MB
+	// in five minutes, from a 311 KB answer
+	var seen []almaSeenProvider
 	if len(bytes.TrimSpace(b)) > 0 {
-		if err := json.Unmarshal(b, &ps); err != nil {
+		if err := json.Unmarshal(b, &seen); err != nil {
 			return nil, err
 		}
 	}
+	ps := make([]almaProvider, len(seen))
+	for i, p := range seen {
+		ps[i] = almaProvider{ID: p.ID, Name: p.Name, Type: p.Type, BaseURL: p.BaseURL, Enabled: p.Enabled}
+	}
 	almaSeen.body, almaSeen.ps = b, ps
 	return ps, nil
+}
+
+// almaSeenProvider is what a look at Alma's providers reads of each
+// (almaMagpie, its check): never its models, its key or what it offers.
+type almaSeenProvider struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Type    string `json:"type"`
+	BaseURL string `json:"baseURL"`
+	Enabled bool   `json:"enabled"`
 }
 
 // almaSeen is the answer almaProvidersSeen decoded last, by its bytes.
@@ -346,7 +387,26 @@ func almaModels() (ids []string, known []map[string]any) {
 			known = append(known, map[string]any{"id": d, "name": name, "capabilityOverrides": map[string]any{"imageOutput": true}})
 		}
 	}
-	return ids, known
+	return ids, append(known, almaEmbedders(ids, known)...)
+}
+
+// almaEmbedders are the embedding models magpie serves on /v1/embeddings
+// (gateway.EmbeddingModelsFor), as Alma's provider lists them: in
+// availableModels alone, said to embed, so Settings › Memory offers them
+// and no chat picker does. Alma's picker found none on magpie's provider
+// and offered OpenAI's three names in their place, which magpie doesn't
+// serve (南京最清纯 on Discord). Alma sends the model picked to the
+// provider's baseURL + /embeddings, the gateway's. One already listed
+// (ids or known) isn't listed twice.
+func almaEmbedders(ids []string, known []map[string]any) []map[string]any {
+	var out []map[string]any
+	for _, m := range gateway.EmbeddingModelsFor("alma") {
+		if slices.Contains(ids, m.ID) || slices.ContainsFunc(known, func(k map[string]any) bool { return k["id"] == m.ID }) {
+			continue
+		}
+		out = append(out, map[string]any{"id": m.ID, "name": m.Name, "capabilityOverrides": map[string]any{"embedding": true}})
+	}
+	return out
 }
 
 // almaLevels are the reasoning levels Alma knows, in its order: its own
@@ -401,9 +461,9 @@ func almaCaps(m catalog.Model) map[string]any {
 
 // almaUserFirst are the overrides whose value a model already has in Alma
 // is kept over magpie's: magpie never wrote them before saying so, so one
-// there is the user's own (Model Options › Tool Calling), and magpie only
-// fills it in where it is missing.
-var almaUserFirst = []string{"functionCalling"}
+// there is the user's own (Model Options › Tool Calling, Embedding), and
+// magpie only fills it in where it is missing.
+var almaUserFirst = []string{"functionCalling", "embedding"}
 
 // almaWithOverrides is known with each model's overrides laid over the ones
 // it has in Alma: the overrides sent take the place of a model's, so one
@@ -599,6 +659,59 @@ func almaDefault(s map[string]any) string {
 	return v
 }
 
+// almaDefaultSeen is almaDefault of the settings Alma last answered
+// (almaSettingsSeen), the one member read and an answer of the same bytes
+// read once: every Drift poll decoded all of Alma's settings into maps
+// for it, 2.8 GB in 4.5 hours of a live magpie with Alma on.
+func almaDefaultSeen() (string, error) {
+	if almaAPI == "" {
+		return "", errAlmaDown
+	}
+	b, err := almaSend("GET", "/api/settings", nil, true)
+	if err != nil {
+		return "", err
+	}
+	almaDefaultRead.Lock()
+	defer almaDefaultRead.Unlock()
+	if r := almaDefaultRead.body; len(b) > 0 && len(b) == len(r) && (&b[0] == &r[0] || bytes.Equal(b, r)) {
+		return almaDefaultRead.v, nil
+	}
+	v, err := almaDefaultOf(b)
+	if err != nil {
+		return "", err
+	}
+	almaDefaultRead.body, almaDefaultRead.v = b, v
+	return v, nil
+}
+
+// almaDefaultRead is the answer almaDefaultSeen last read, and its model.
+var almaDefaultRead struct {
+	sync.Mutex
+	body []byte
+	v    string
+}
+
+// almaDefaultOf is almaDefault of settings b, as almaSettingsOf would
+// decode them: an empty answer is none, one that isn't an object an error.
+func almaDefaultOf(b []byte) (string, error) {
+	if len(bytes.TrimSpace(b)) == 0 {
+		return "", nil
+	}
+	var s map[string]json.RawMessage
+	if err := json.Unmarshal(b, &s); err != nil {
+		return "", err
+	}
+	var chat map[string]json.RawMessage
+	if json.Unmarshal(s["chat"], &chat) != nil {
+		return "", nil
+	}
+	var v string
+	if json.Unmarshal(chat["defaultModel"], &v) != nil {
+		return "", nil
+	}
+	return v, nil
+}
+
 // almaSetDefault sets chat.defaultModel, putting the rest of the settings
 // back as they were: Alma takes only the whole object.
 func almaSetDefault(v string) error {
@@ -660,6 +773,30 @@ func almaSetImage(pid string, fill bool) error {
 	return almaPutImage(s, want)
 }
 
+// almaEmbed is Alma's memory embedding model, "" for Alma's own.
+func almaEmbed(s map[string]any) string {
+	mem, _ := s["memory"].(map[string]any)
+	v, _ := mem["embeddingModel"].(string)
+	return v
+}
+
+// almaUnsetEmbed puts Alma's memory embedding model back to its own when
+// it is one of provider pid's, the rest of the settings as they were.
+// "" is how Alma's own picker says its default (saveEmbeddingModel); a
+// key left out of the PUT keeps its value there. With the provider gone
+// or off, Alma would send the model's id to another provider of its own.
+func almaUnsetEmbed(pid string) error {
+	s, err := almaSettings()
+	if err != nil {
+		return err
+	}
+	if p, _, _ := strings.Cut(almaEmbed(s), ":"); p != pid {
+		return nil
+	}
+	s["memory"].(map[string]any)["embeddingModel"] = ""
+	return almaDo("PUT", "/api/settings", s, nil)
+}
+
 // almaPutImage sets imageGen.model to v, the rest of the settings put
 // back as they were.
 func almaPutImage(s map[string]any, v string) error {
@@ -676,14 +813,13 @@ func almaPutImage(s map[string]any, v string) error {
 // Alma not running it is what magpie last set there, so that isn't taken
 // for something else having changed it.
 func almaGet() string {
-	s, err := almaSettingsSeen()
+	v, err := almaDefaultSeen()
 	if err != nil {
 		if stashShared()[almaTakeOut] != "" {
 			return ""
 		}
 		return appliedOf("alma").Fields["model"]
 	}
-	v := almaDefault(s)
 	pid, model, ok := strings.Cut(v, ":")
 	if !ok {
 		return v
@@ -745,14 +881,22 @@ func almaSet(v string) (err error) {
 		if !almaMade(p) {
 			// the user's own Magpie in Alma (its preset, set up there
 			// first): Alma no longer starts on it, and it stays, as it
-			// was before magpie used it
+			// was before magpie used it, with an embedding model on it
+			// left as the user picked it while it stays on
 			if stashShared()[almaWasOff] == p.ID {
+				if err := almaUnsetEmbed(p.ID); err != nil {
+					return err
+				}
 				if err := almaDo("PUT", "/api/providers/"+p.ID, map[string]any{"enabled": false}, nil); err != nil {
 					return err
 				}
 				forget(almaWasOff)
 			}
 			return nil
+		}
+		// a memory embedding model of magpie's goes back to Alma's own
+		if err := almaUnsetEmbed(p.ID); err != nil {
+			return err
 		}
 		return almaDo("DELETE", "/api/providers/"+p.ID, nil, nil)
 	}
@@ -852,7 +996,7 @@ func alma() *Agent {
 			return almaSet("")
 		},
 		Check: func() string {
-			s, err := almaSettingsSeen()
+			def, err := almaDefaultSeen()
 			if err != nil {
 				return ""
 			}
@@ -864,7 +1008,7 @@ func alma() *Agent {
 			if p == nil {
 				return ""
 			}
-			if pid, _, _ := strings.Cut(almaDefault(s), ":"); pid != p.ID {
+			if pid, _, _ := strings.Cut(def, ":"); pid != p.ID {
 				return ""
 			}
 			if !p.Enabled {

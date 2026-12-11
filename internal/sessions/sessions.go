@@ -122,7 +122,7 @@ type Session struct {
 	// Gateway: seen only through magpie's gateway, with no file of the
 	// agent's on this computer (external.go)
 	Gateway       bool          `json:"gateway,omitempty"`
-	Agent         string        `json:"agent"` // magpie agent id: claude, codex, opencode, pi, omp, zcode, dsh, cline, qoder, qoder-cn, grok, workbuddy, workbuddy-ai, codebuddy, droid, cursor, hermes, alma, openmausbot, catpaw, liveagent, kimi, agy, dim, devin
+	Agent         string        `json:"agent"` // magpie agent id: claude, codex, opencode, pi, omp, zcode, dsh, cline, qoder, qoder-cn, grok, workbuddy, workbuddy-ai, codebuddy, droid, cursor, hermes, alma, openmausbot, catpaw, liveagent, kimi, minimax-code, agy, dim, devin
 	ID            string        `json:"id"`
 	Cwd           string        `json:"cwd"`
 	Title         string        `json:"title"` // the name it was given, else the agent's own title, else the first prompt
@@ -333,6 +333,8 @@ type StateMore struct {
 	// WorkBuddy: the time of the reply Msg counted, to take back its
 	// share in peak hours with it (useAt)
 	MsgAt time.Time `json:"msg_at,omitzero"`
+	// Antigravity: the response ids and usage that other databases may copy.
+	AntigravityCalls []agAppUsage `json:"antigravity_calls,omitempty"`
 }
 
 // noMore is what more gives for a state with none: read, never written.
@@ -369,7 +371,8 @@ func (m *StateMore) zero() bool {
 		len(m.CodexAgentConflicts) == 0 && m.Named == "" && m.Custom == "" && m.First == "" && m.Task == "" && !m.TaskRead && m.SubMeta == nil && !m.ForkHead &&
 		len(m.Convs) == 0 && len(m.ResponseIDs) == 0 && len(m.SeedConvs) == 0 && len(m.TurnConvs) == 0 &&
 		m.Root == "" && m.Leaf == "" && len(m.Compacts) == 0 && m.Since.IsZero() &&
-		m.Grok == nil && m.Droid == nil && m.Kimi == nil && m.Agy == nil && m.Dsh == nil && m.Cline == nil && m.MsgAt.IsZero()
+		m.Grok == nil && m.Droid == nil && m.Kimi == nil && m.Agy == nil && m.Dsh == nil && m.Cline == nil && m.MsgAt.IsZero() &&
+		len(m.AntigravityCalls) == 0
 }
 
 // day is one local date's share of a file: tokens by model, and the time
@@ -459,11 +462,47 @@ func routedSkill(path string) string {
 const idleGap = 5 * time.Minute
 
 // dateOf is the local date of a time (in Local), "" for none.
+type cachedDay struct {
+	loc   *time.Location
+	start int64
+	end   int64
+	day   string
+}
+
+var lastDate atomic.Pointer[cachedDay]
+
 func dateOf(t time.Time) string {
 	if t.IsZero() {
 		return ""
 	}
-	return t.In(Local()).Format(time.DateOnly)
+	loc := Local()
+	u := t.Unix()
+	if c := lastDate.Load(); c != nil && c.loc == loc && u >= c.start && u < c.end {
+		return c.day
+	}
+	lt := t.In(loc)
+	y, m, d := lt.Date()
+	if y < 0 || y > 9999 {
+		return lt.Format(time.DateOnly)
+	}
+	var buf [10]byte
+	buf[0] = byte('0' + (y/1000)%10)
+	buf[1] = byte('0' + (y/100)%10)
+	buf[2] = byte('0' + (y/10)%10)
+	buf[3] = byte('0' + y%10)
+	buf[4] = '-'
+	buf[5] = byte('0' + m/10)
+	buf[6] = byte('0' + m%10)
+	buf[7] = '-'
+	buf[8] = byte('0' + d/10)
+	buf[9] = byte('0' + d%10)
+	day := string(buf[:])
+	start := time.Date(y, m, d, 0, 0, 0, 0, loc).Unix()
+	end := time.Date(y, m, d+1, 0, 0, 0, 0, loc).Unix()
+	if u >= start && u < end && end > start && time.Unix(start-1, 0).In(loc).Day() != d {
+		lastDate.Store(&cachedDay{loc: loc, start: start, end: end, day: day})
+	}
+	return day
 }
 
 // local is Settings' time zone as zone last read it: own is nil when none
@@ -560,6 +599,7 @@ func (s *state) clone() *state {
 		cm.ResponseIDs = slices.Clone(m.ResponseIDs)
 		cm.SeedConvs = slices.Clone(m.SeedConvs)
 		cm.TurnConvs = slices.Clone(m.TurnConvs)
+		cm.AntigravityCalls = slices.Clone(m.AntigravityCalls)
 		cm.CodexSpawnNames = maps.Clone(m.CodexSpawnNames)
 		cm.CodexSpawnConflicts = maps.Clone(m.CodexSpawnConflicts)
 		cm.CodexAgentIDs = maps.Clone(m.CodexAgentIDs)
@@ -652,8 +692,10 @@ type fileMore struct {
 	dim    *dimSession
 	rev    string
 	// agy: what conversation_summaries.db says of the conversation
-	agy    *agySummary
-	editor *cursorEditorMeta
+	agy *agySummary
+	// Antigravity: the usage attributed to this database for this listing.
+	antigravityUsage *state
+	editor           *cursorEditorMeta
 	// loose: a Cursor editor transcript whose chat Cursor's editor keeps
 	// no longer, read from a store that could be read (or none)
 	loose bool
@@ -1082,7 +1124,7 @@ func allFilesWith(kept *filesKept, zcode func() []file) []file {
 	lists := callFileLists(codexFiles())
 	lists = append(lists, openCodeFiles(), piFiles(), raftFiles(), cindyFiles(), stepcodeFiles(), agyFold(wslFiles("pi", "raft", "omp", "stepcode", "kimi", "antigravity", "agy")), zcode())
 	lists = append(lists, dshFiles(), clineFiles(), ccFiles("qoder", QoderDir("qoder")), ccFiles("qoder-cn", QoderDir("qoder-cn")),
-		grokFiles(), workbuddyFiles(), workbuddyAIFiles(), codebuddyFiles(), droidFiles(), ompFiles(), cursorFiles(), hermesFiles(), almaFiles(), openmausbotFiles(), catpawFiles(), dimFiles(), liveagentFiles(), kimiFiles(), agyFiles(),
+		grokFiles(), workbuddyFiles(), workbuddyAIFiles(), codebuddyFiles(), droidFiles(), ompFiles(), cursorFiles(), hermesFiles(), almaFiles(), openmausbotFiles(), catpawFiles(), dimFiles(), liveagentFiles(), kimiFiles(), minimaxFiles(), agyFiles(),
 		antigravityFiles(), // #2190
 		devinFiles())       // cryingLiu on X
 	// each lister asked Reads already; a file listed under another
@@ -1613,7 +1655,8 @@ func readsVersion(v int) bool { return v == cacheVersion || v == cacheBeforePeak
 // claude 1: a fork subagent's copy of its parent's reply (ForkHead).
 // dim 1: the id the gateway keys its requests by, from its first prompt
 // (Convs, DimConv).
-var parseVersions = map[string]int{"codex": 3, "zcode": 1, "dsh": 3, "antigravity": 3, "agy": 2, "pi": 1, "raft": 1, "cindy": 1, "workbuddy": 1, "workbuddy-ai": 1, "codebuddy": 1, "claude": 1, "dim": 1}
+// antigravity 4: the calls named by a response id, for listing-wide de-duplication.
+var parseVersions = map[string]int{"codex": 3, "zcode": 1, "dsh": 3, "antigravity": 4, "agy": 2, "pi": 1, "raft": 1, "cindy": 1, "workbuddy": 1, "workbuddy-ai": 1, "codebuddy": 1, "claude": 1, "dim": 1}
 
 type cacheFile struct {
 	Version int    `json:"version"`
@@ -2134,12 +2177,26 @@ func pricer() func(string) *catalog.Price {
 }
 
 // Reset forgets the kept parses, in memory only, and closes the index of
-// what was said, so a test's HOME can go.
+// what was said, so a test's HOME can go. It is a change to what the
+// reads see, so it waits for the readings running and holds new ones off
+// (storeMu): most of what it forgets has a lock of its own, not mu, and a
+// Reset that came while a listing ran (gateway mode turned off, whose
+// forget also runs late, from ownTurned) emptied the folders and kept
+// reads under it, so that listing had none of this computer's sessions.
 func Reset() {
+	// these wait for reads that take storeMu themselves: the index's
+	// refresh (saidSessions) and readBehind
 	ForgetSaid()
+	forgetBehind()
+	storeMu.Lock()
+	defer storeMu.Unlock()
 	desktopTitles.Lock()
 	desktopTitles.names, desktopTitles.last = nil, nil
 	desktopTitles.Unlock()
+	orcaTitles.Lock()
+	orcaTitles.names, orcaTitles.stamp, orcaTitles.path, orcaTitles.mask, orcaTitles.asked = nil, "", "", 0, 0
+	orcaTitles.gen++
+	orcaTitles.Unlock()
 	directoryCache.Lock()
 	directoryCache.entries = map[string]directoryEntry{}
 	directoryCache.Unlock()
@@ -2151,7 +2208,9 @@ func Reset() {
 	wslReset()
 	forgetHermesPrints()
 	forgetAgySummaries()
-	forgetBehind()
+	forgetThere()
+	forgetPIDesktopTitles()
+	gatewayIdentityTitles.Clear()
 	mu.Lock()
 	defer mu.Unlock()
 	saved()
@@ -2221,6 +2280,7 @@ func listing(limit, made int) ([]Session, int, bool) {
 		return slices.Clone(out), keptList.made, false
 	}
 	price, titles = keepListing(files, limit, price, titles)
+	files = antigravityUsage(files)
 	groups := byKey(files, nil)
 	latest := make(map[string]time.Time, len(groups))
 	for _, f := range files {
@@ -2347,10 +2407,13 @@ func assembleListed(fs []file, price func(string) *catalog.Price, codexTitle fun
 	s.ID = sessionID(fs)
 	s.Subs = subIDs(fs, s.ID)
 	var custom, named, first string
+	var sharedUsage bool
 	models := map[string]*Model{}
 	var peaks map[string]Tokens
 	for _, f := range fs {
-		st := cache[f.path]
+		adjusted := f.m().antigravityUsage
+		sharedUsage = sharedUsage || adjusted != nil
+		st := cmp.Or(adjusted, cache[f.path])
 		if st == nil {
 			continue
 		}
@@ -2404,14 +2467,19 @@ func assembleListed(fs []file, price func(string) *catalog.Price, codexTitle fun
 			}
 		}
 	}
-	// the name the session goes by in its agent: one the user gave it, else
-	// Codex's thread name (session_index.jsonl), else the title the agent
-	// made, else the first prompt, else the first message
+	// the name the session goes by in its agent: one the user gave it,
+	// else Codex's thread name (session_index.jsonl), else the title the
+	// agent made, else the first prompt, else the first message. For a
+	// session Orca runs, a name the user gave it in Orca comes first, and
+	// one Orca made comes after the user's own (orcaName.over).
 	if s.Agent == "codex" && s.WSL == "" && custom == "" {
 		custom = codexTitle(s.ID)
 	}
 	if s.Agent == "claude-desktop" && s.WSL == "" {
 		custom = cmp.Or(DesktopTitles([]string{s.ID})[s.ID], custom)
+	}
+	if s.WSL == "" && (s.Agent == "claude" || s.Agent == "codex") {
+		custom = orcaTitle(s.Agent, s.ID).over(custom)
 	}
 	s.Title = cmp.Or(custom, named, s.Title, first)
 	// in the models' order: summed in the map's, the cost came out a last
@@ -2440,7 +2508,7 @@ func assembleListed(fs []file, price func(string) *catalog.Price, codexTitle fun
 	if s.Last.IsZero() {
 		s.Last = fs[0].mod.Time()
 	}
-	if s.Title == "" && s.Tokens.zero() {
+	if s.Title == "" && s.Tokens.zero() && !sharedUsage {
 		return s, false // nothing was said in it
 	}
 	return s, true
@@ -2483,6 +2551,8 @@ func parserFor(agent string) sessionParser {
 		return sessionParser{grow: parseGrok}
 	case "kimi":
 		return sessionParser{grow: parseKimi}
+	case "minimax-code":
+		return sessionParser{whole: parseMiniMax}
 	case "droid":
 		return sessionParser{grow: parseDroid}
 	case "agy":
@@ -3171,6 +3241,11 @@ func priceOf(s settings.Settings, model string) (catalog.Price, bool) {
 			return pr.Times(provider.GrokFastTimes), true
 		}
 	}
+	// the model the user said it is priced like from any provider (Usage's
+	// Set price…, Kelen_Yc on X), last, as the ledger reads it
+	if like := provider.PriceLikeIn(s, bare); like != "" {
+		return provider.MakerPrice(like)
+	}
 	return catalog.Price{}, false
 }
 
@@ -3314,10 +3389,10 @@ func findListed(agent, id string) (Session, bool) {
 // Titles is the title of each session named by key (agent:id, as Get takes
 // it) that has its files on this computer: the name it was given, else the
 // agent's own title, else its first prompt. A key with no files, or a
-// session with no title, is left out. Desktop's local metadata can name a
-// session without its CLI transcript. The Routing page uses this too (#1293).
-// A ZCode request names its session without the sess_ prefix its database
-// gives it, so that id names the session too.
+// session with no title, is left out. Desktop's local metadata and Orca's
+// own store can name a session without its CLI transcript. The Routing
+// page uses this too (#1293). A ZCode request names its session without the
+// sess_ prefix its database gives it, so that id names the session too.
 func Titles(keys []string) map[string]string {
 	out := map[string]string{}
 	if len(keys) == 0 {
@@ -3334,6 +3409,16 @@ func Titles(keys []string) map[string]string {
 				if t, ok := zcodeTaskOf("sess_" + zcodeBareID(id)); ok && title(t.title) != "" && !ocDefaultTitle(title(t.title)) {
 					out[k] = t.title
 				}
+			}
+		}
+	}()
+	// A chat of Orca's goes by the name Orca gives it even when the CLI's
+	// own transcript is gone; one that is here was named by assembleListed,
+	// Orca's name beside the CLI's.
+	defer func() {
+		for k, n := range orcaTitlesFor(keys) {
+			if out[k] == "" {
+				out[k] = n.name
 			}
 		}
 	}()
@@ -3501,6 +3586,15 @@ func get(key string) (s Session, ok, found bool) {
 		refresh(codexFiles, files)
 		identities = codexIdentitySnapshot(codexFiles)
 		taskTitles = codexSubagentTaskTitles(codexFiles)
+	} else if fs[0].agent == "antigravity" {
+		var databases []file
+		for _, f := range files {
+			if f.agent == "antigravity" {
+				databases = append(databases, f)
+			}
+		}
+		refresh(databases, files)
+		fs = slices.DeleteFunc(antigravityUsage(databases), func(f file) bool { return f.key != key })
 	} else {
 		refresh(fs, files)
 	}

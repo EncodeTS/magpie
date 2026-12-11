@@ -46,6 +46,9 @@ func TestCombinedOutputOwnAnswersForItself(t *testing.T) {
 	if self == 0 {
 		t.Skip("macOS doesn't say who is responsible for this process")
 	}
+	if !ChildrenAnswerToStarter() {
+		t.Skip("what this process starts answers for itself however it is started (no responsible process to pass on, as under nohup after its ssh session ended, #4795)")
+	}
 	// started the plain way, what is left running is this process's
 	// responsibility
 	if got := Responsible(startsLeft(t, (*exec.Cmd).CombinedOutput)); got != self {
@@ -75,8 +78,15 @@ func TestCombinedOutputOwnRuns(t *testing.T) {
 	if err == nil || err.Error() != "exit status 3" {
 		t.Errorf("err %v, want exit status 3", err)
 	}
-	real, _ := os.Readlink(dir)
-	lines := strings.Fields(string(out))
+	// pwd gives the folder with every link on its way followed (a temp
+	// folder behind one), and a path can hold a space, so the output is
+	// read by line (#9375); the suffix is for a temp folder named
+	// otherwise than pwd names it (macOS's /var, a relative one)
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
 	if len(lines) != 4 || (lines[0] != dir && lines[0] != real && !strings.HasSuffix(lines[0], dir)) || lines[1] != "v" || lines[2] != "err" || lines[3] != "other" {
 		t.Errorf("output %q", out)
 	}

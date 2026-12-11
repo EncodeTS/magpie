@@ -115,7 +115,7 @@ func pricedRoutes(routes []gateway.Route) []routeJSON {
 			ids = append(ids, id)
 		}
 	}
-	titles := sessions.CodexTitles(ids)
+	titles := sessions.CodexNames(ids)
 	var loose []string
 	need, now := false, time.Now()
 	for _, r := range routes {
@@ -124,6 +124,11 @@ func pricedRoutes(routes []gateway.Route) []routeJSON {
 	}
 	owners := routeSessions(need, loose)
 	pub := publicRefs()
+	// the agent each is drawn under: a client the user counts as an agent
+	// on the Usage page (Count as an agent…) is that agent here too, by the
+	// same reader. Set last: the titles and owners above go by the
+	// client's own name, as the gateway does
+	reported := usage.ReportingAs()
 	for _, r := range routes {
 		r = publicRoute(r, pub)
 		if looseRoute(r) {
@@ -155,6 +160,7 @@ func pricedRoutes(routes []gateway.Route) []routeJSON {
 		if priced {
 			alone = routeAlone(r.Model, recs, sum.Unpriced)
 		}
+		r.Agent = reported(r.Agent)
 		out = append(out, routeJSON{Route: r, SessionTitle: name, Cost: sum.Cost, Priced: priced, Unpriced: sum.Unpriced, Alone: alone})
 	}
 	return out
@@ -500,12 +506,13 @@ func withGatewayTitles(out map[string]string, keys []string) map[string]string {
 	return out
 }
 
-// codexReadableTitles is each Codex thread's name from Codex's index, else
-// the title its own files give (its first prompt, as the Sessions page
-// heads it), else the first words recorded through the gateway: a thread
-// never named was headed by its folder and id alone.
+// codexReadableTitles is each Codex thread's name from Codex's index or
+// Orca's store (CodexNames), else the title its own files give (its first
+// prompt, as the Sessions page heads it), else the first words recorded
+// through the gateway: a thread never named was headed by its folder and
+// id alone.
 func codexReadableTitles(ids []string) map[string]string {
-	out := sessions.CodexTitles(ids)
+	out := sessions.CodexNames(ids)
 	var keys []string
 	for _, id := range ids {
 		if id != "" && out[id] == "" {
@@ -550,7 +557,7 @@ func traceRoutes(mux *http.ServeMux) {
 			return
 		}
 		if !in.Groups {
-			writeJSON(rw, sessions.CodexTitles(in.IDs))
+			writeJSON(rw, sessions.CodexNames(in.IDs))
 			return
 		}
 		var rows []gateway.Route

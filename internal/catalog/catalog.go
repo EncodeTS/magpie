@@ -1632,11 +1632,12 @@ func NameOf(id string) string {
 	if n, ok := found(b, names); ok {
 		return n
 	}
-	if s, ok := normalFor(b); ok && !snapshotted(b) {
+	if s, ok := normalFor(b); ok && !snapshotted(b) && SameModel(s) == SameModel(b) {
 		// another spelling of a model it names: Claude Code's
 		// claude-mythos-5-2 is the claude-mythos-5.2 a router lists.
-		// A snapshot's dated id (Ark's kimi-k3-1-pro-261024) is not
-		// the model's name: it keeps its id
+		// A snapshot's dated id (Ark's kimi-k3-1-pro-261024, or
+		// OpenAI's gpt-6.1-sol-2026-09-29, which normalFor reads
+		// without its date) is not the model's name: it keeps its id
 		if n, ok := found(s, names); ok {
 			return n
 		}
@@ -1675,7 +1676,14 @@ func Spelling(id string) string {
 // list's own, or the id.
 // Already named models in reserved count toward collisions but stay as given.
 func Named(ms []Model, reserved ...Model) []Model {
-	out := slices.Clone(ms)
+	return NamedOwned(slices.Clone(ms), reserved...)
+}
+
+// NamedOwned is Named for a list the caller owns, named where it lies: a
+// provider's list fresh from Decorate was copied again whole for its
+// names, 1.2 GB of what a live magpie allocated in two hours.
+func NamedOwned(ms []Model, reserved ...Model) []Model {
+	out := ms
 	fallback := make([]string, len(ms))
 	for i, m := range ms {
 		if m.Name == "" || m.Name == m.ID {
@@ -1694,13 +1702,18 @@ func Named(ms []Model, reserved ...Model) []Model {
 // name. The ids are reserved too, so falling back to one cannot collide
 // with another model's supplemented name. The caller owns ms.
 func fillNames(ms []Model, fallback []string, reserved ...Model) {
-	owners := make(map[string]string)
-	collisions := make(map[string]bool)
+	// each model claims its id and its name: sized for them at once, not
+	// grown by doubling on every list
+	owners := make(map[string]string, 2*(len(ms)+len(reserved)))
+	var collisions map[string]bool
 	claim := func(name, id string) {
 		if name == "" {
 			return
 		}
 		if owner, ok := owners[name]; ok && owner != id {
+			if collisions == nil {
+				collisions = map[string]bool{}
+			}
 			collisions[name] = true
 		}
 		owners[name] = id
@@ -2106,9 +2119,17 @@ func untagged(b string) (string, bool) {
 // dot or dash ("kimi-k3.1-pro", "kimi-k3-1-pro"), case and gaps, and a
 // snapshot date (Ark's six digits, "-261024"; "-20260801") don't keep
 // them apart, while a variant does (-pro-max is not -pro, -mini not the
-// model, k3.1 not k3). False for an id it knows as given, or none.
+// model, k3.1 not k3). And last OpenAI's dashed date (undated), which
+// SameModel keeps: a relay's gpt-6.1-sol-2026-09-29 has gpt-6.1-sol's
+// window (#5643), while a snapshot listed as given, or under another
+// spelling, keeps its own (gpt-4o-2024-05-13's reply limit is 4096,
+// gpt-4o's 16384). False for an id it knows as given, or none.
 func normalFor(b string) (string, bool) {
-	n, ok := normal[SameModel(b)]
+	k := SameModel(b)
+	n, ok := normal[k]
+	if u, dated := undated(k); !ok && dated {
+		n, ok = normal[u]
+	}
 	if !ok || n == b {
 		return "", false
 	}
@@ -2673,7 +2694,7 @@ func ImagesAPI(id string) bool {
 	if m := bareID(id); m == "z-image" || strings.HasPrefix(m, "z-image-") {
 		return true
 	}
-	for _, w := range []string{"gpt-image", "chatgpt-image", "dall-e", "imagen", "imagine", "qwen-image", "wanx", "wan2", "seedream", "cogview", "flux", "stable-diffusion", "sdxl", "kolors", "hidream", "sensenova-u1", "hy-image", "h3-image"} {
+	for _, w := range []string{"gpt-image", "chatgpt-image", "dall-e", "imagen", "imagine", "muse-image", "qwen-image", "wanx", "wan2", "seedream", "cogview", "flux", "stable-diffusion", "sdxl", "kolors", "hidream", "sensenova-u1", "hy-image", "h3-image"} {
 		if strings.Contains(id, w) {
 			return true
 		}
@@ -2704,8 +2725,41 @@ func FilmsID(id string) bool {
 // the user marks them Video, unless the list says their kind
 // (xaiFilms for xAI's own). A word, not a substring: cogvideox stays.
 func namesVideo(id string) bool {
-	words := strings.FieldsFunc(strings.ToLower(id), func(r rune) bool { return (r < 'a' || r > 'z') && (r < '0' || r > '9') })
-	return slices.ContainsFunc(words, func(w string) bool { return w == "video" || w == "t2v" || w == "i2v" })
+	n := len(id)
+	for i := range n {
+		if id[i] >= 0x80 {
+			words := strings.FieldsFunc(strings.ToLower(id), func(r rune) bool { return (r < 'a' || r > 'z') && (r < '0' || r > '9') })
+			return slices.ContainsFunc(words, func(w string) bool { return w == "video" || w == "t2v" || w == "i2v" })
+		}
+	}
+	for i := 0; i < n; {
+		for i < n {
+			c := id[i]
+			if ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') {
+				break
+			}
+			i++
+		}
+		start := i
+		for i < n {
+			c := id[i]
+			if !(('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9')) {
+				break
+			}
+			i++
+		}
+		switch i - start {
+		case 3:
+			if strings.EqualFold(id[start:i], "t2v") || strings.EqualFold(id[start:i], "i2v") {
+				return true
+			}
+		case 5:
+			if strings.EqualFold(id[start:i], "video") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // PointsToImagesAPI is whether a vendor's refusal of a chat request names

@@ -161,7 +161,7 @@ type Route struct {
 	// counts: streamed replies only (#196)
 	TTFT      int64 `json:"ttft,omitempty"`
 	FirstText int64 `json:"firstText,omitempty"`
-	// FirstReasoning: ms to the reply's first sign of reasoning, streamed or sealed (a reasoning delta, a reasoning item's or thinking block's start), or to its request going out when the stream didn't show the reasoning being written (firstToken.reasonedFrom); 0 for none.
+	// FirstReasoning: ms to the reply's first sign of reasoning, streamed or sealed (a reasoning delta, a reasoning item's or thinking block's start, or a sealed one's start once its reasoning streamed), or to its request going out when the stream didn't show the reasoning being written (firstToken.reasonedFrom); 0 for none.
 	FirstReasoning  int64 `json:"firstReasoning,omitempty"`
 	ReasoningHidden bool  `json:"reasoningHidden,omitempty"`
 	// Flow: the ms its content took to come (Call.Flow)
@@ -276,7 +276,7 @@ type GroupRef struct {
 	Affinity string   `json:"affinity"`
 	Auto     bool     `json:"auto,omitempty"`
 	Sink     bool     `json:"sink,omitempty"` // provider.Group.Sink, as it applies
-	Members  []string `json:"members"`        // those ready, as provider/model[:effort fixed on it]
+	Members  []string `json:"members"`        // those ready, as provider/model[:effort][#account]
 	// Subs: the groups in the group, at any depth, outermost first
 	Subs []SubGroup `json:"subs,omitempty"`
 	// Via: for each of Members, the groups in the group it is of, as
@@ -312,7 +312,12 @@ func groupRef(g provider.Group, ms []provider.Member) *GroupRef {
 	// Shared places keep groups with no model unique to them in the trace
 	places := slices.Clone(ms)
 	for _, m := range ms {
-		ref.Members = append(ref.Members, m.Spelled())
+		member := m.Spelled()
+		if m.Account != "" {
+			_, account, _ := strings.Cut(m.Account, "/")
+			member = provider.WithMemberAccount(member, account)
+		}
+		ref.Members = append(ref.Members, member)
 		if m.Fast {
 			ref.Fast = append(ref.Fast, ref.Members[len(ref.Members)-1])
 		}
@@ -446,8 +451,13 @@ type Weighed struct {
 	// Capped: left out as held at the usage cap the user set on the
 	// account, this cap in percent; Used is then its fullest window's
 	// share, CapBack when the last window at or past it renews
-	Capped  int        `json:"capped,omitempty"`
-	CapBack *time.Time `json:"capBack,omitempty"`
+	Capped int `json:"capped,omitempty"`
+	// CapShare: Capped with its decimal, where the cap has one (99.9,
+	// dzxx on Discord); Capped is then its whole percent, rounded down
+	// and never below 1, as routing history an older magpie reads keeps
+	// it a whole number (traceCap)
+	CapShare float64    `json:"capShare,omitempty"`
+	CapBack  *time.Time `json:"capBack,omitempty"`
 	// CapTurn: held short of Capped, as its next turn is taken to spend
 	// this many points (nearCapHeld)
 	CapTurn float64 `json:"capTurn,omitempty"`
@@ -540,6 +550,16 @@ type Weighed struct {
 	// back of an order that sinks (sink.go); nil when it didn't, or the
 	// order doesn't sink
 	Sunk *time.Time `json:"sunk,omitempty"`
+	// AccountID is the stable account or key id a group member can pin,
+	// kept apart from Who's current name so same-model members stay distinct.
+	AccountID string `json:"accountId,omitempty"`
+	// barredAccount: a Barred row's provider and account or key id
+	// (barredOf), for a group's 403 to tell those it may use
+	// (groupBarredError, #8603); not in the trace
+	barredAccount [2]string
+	// groupMay: a Barred row that passed a routing group's hold
+	// (planLevel), so one the group may use (groupsHeldError, #8603)
+	groupMay bool
 }
 
 // Try is one candidate trying the request.
@@ -580,7 +600,7 @@ type Try struct {
 	// (claude_entry.go). "" for a try that ran no Claude Code.
 	Entry    string `json:"entry,omitempty"`
 	EntryWhy string `json:"entryWhy,omitempty"`
-	// FirstReasoning: ms to the reply's first sign of reasoning, streamed or sealed (a reasoning delta, a reasoning item's or thinking block's start), or to its request going out when the stream didn't show the reasoning being written (firstToken.reasonedFrom); 0 for none.
+	// FirstReasoning: ms to the reply's first sign of reasoning, streamed or sealed (a reasoning delta, a reasoning item's or thinking block's start, or a sealed one's start once its reasoning streamed), or to its request going out when the stream didn't show the reasoning being written (firstToken.reasonedFrom); 0 for none.
 	FirstReasoning  int64 `json:"firstReasoning,omitempty"`
 	ReasoningHidden bool  `json:"reasoningHidden,omitempty"`
 	// Flow: the ms its content took to come (Call.Flow)
@@ -729,6 +749,9 @@ func weighed(c candidate, p provider.Provider, wg weighing, fallback bool, from 
 		w.Fit, w.Speaks = keyFit(c.p, c.model, from), c.p.KeyProtocol
 	default:
 		w.Kind = "provider"
+	}
+	if c.p.Account != nil || c.p.Key != "" {
+		w.AccountID = c.p.AccountID()
 	}
 	if l, ok := wg.lefts[c.allowanceKey()]; ok {
 		w.Known, w.Used, w.Renews, w.Pace, w.Credits, w.CreditsFirst = true, l.used, l.renews, l.pace, l.credits, l.first
@@ -1371,4 +1394,35 @@ func routeUsage(id, model, keyID string, u Usage, tier, served string) []RouteUs
 	return append(out, RouteUsage{Provider: id, ProviderKeyID: keyID, Model: model, Input: u.Input, Output: u.Output,
 		CacheRead: u.CacheRead, CacheWrite: u.CacheWrite, Reasoning: u.Reasoning,
 		CacheUnknown: u.cacheNotCounted(), Credits: u.Credits, Tier: tier, TierServed: served})
+}
+
+// traceCap is a cap as Weighed keeps it: its whole percent (Capped), and
+// itself where it has a decimal (CapShare).
+func traceCap(share float64) (int, float64) {
+	if share <= 0 {
+		return 0, 0
+	}
+	whole := max(int(share), 1)
+	if float64(whole) == share {
+		return whole, 0
+	}
+	return whole, share
+}
+
+// capShare is the cap w was held at, in percent, with its decimal.
+func (w Weighed) capShare() float64 {
+	if w.CapShare > 0 {
+		return w.CapShare
+	}
+	return float64(w.Capped)
+}
+
+// capUsedText is a share used as said beside a cap: whole, unless the cap
+// has a decimal, when it is cut to a tenth, never rounded past what was
+// used (99.95 of a 99.9 cap is "99.9", not "100").
+func capUsedText(used, cap float64) string {
+	if cap == math.Trunc(cap) {
+		return strconv.FormatFloat(used, 'f', 0, 64)
+	}
+	return strconv.FormatFloat(math.Floor(used*10)/10, 'f', -1, 64)
 }

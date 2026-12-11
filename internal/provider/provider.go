@@ -23,12 +23,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/lastgood"
-	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/settings"
@@ -206,6 +207,11 @@ type Provider struct {
 	// Code's own sign-in, which magpie still moves: the gateway serves no
 	// request on them (KeptToAgent; myduso on Discord).
 	SwitchOnly bool `json:"switchOnly,omitempty"`
+	// Isolated, on Claude's subscription, keeps every account in magpie's
+	// own config directories and Claude Code's own sign-in out of magpie's
+	// reach: never read, written or switched (claude_isolated.go, #9811).
+	// It is this computer's own, as SwitchOnly is.
+	Isolated bool `json:"isolated,omitempty"`
 	// RestartApp, on Codex's subscription, has magpie restart the Codex
 	// app's own app-server for a change it makes by itself that the app
 	// works without: the switch back once the account it moved off has
@@ -236,7 +242,12 @@ type Provider struct {
 	// ThisDevice keeps the provider on this computer: sync never sends it
 	// out, and what another computer's sync brings neither replaces nor
 	// removes it. For a local model that exists only here (treydtw on X).
+	// A provider served on this computer's loopback is kept here without
+	// it, unless SyncLocal (OnThisDevice).
 	ThisDevice bool `json:"thisDevice,omitempty"`
+	// SyncLocal syncs a provider served on loopback all the same: the user
+	// turned Only on this device off for it (OnThisDevice).
+	SyncLocal bool `json:"syncLocal,omitempty"`
 
 	// MaxConcurrency is how many requests may be out at the vendor at once
 	// on each of its keys or accounts (Discord, Lemon: a Codex account is
@@ -396,6 +407,13 @@ type Provider struct {
 	// by its file id (gateway's deepseek_files.go, #5407).
 	ImageFilesOff bool `json:"imageFilesOff,omitempty"`
 
+	// NativeFetch, `native-fetch=on`, lets DeepSeek's own Anthropic API
+	// read pages in search turns: client-tool-free thinking turns swap
+	// web_search* for DeepSeek's native web tools, and turns with client
+	// tools or thinking off offer web_fetch backed solely by DeepSeek's
+	// Fetch API. Off by default.
+	NativeFetch bool `json:"nativeFetch,omitempty"`
+
 	// Flex, `flex=on`, asks Volcengine Ark's pay as you go at its Flex
 	// tier (在线推理（低优）, ArkFlexTier): service_tier "flex" goes in
 	// every Chat, Responses and Messages request a key of it sends to
@@ -486,10 +504,11 @@ type Provider struct {
 	// Discord): SocketAuto tries it and falls back to HTTP, and leaves the
 	// host to HTTP for a while once it refuses the handshake, as
 	// chatgpt.com is; SocketOn tries it every time and falls back without
-	// that; SocketOff is HTTP alone. "", the default, is auto on OpenAI's
-	// own API and HTTP alone elsewhere (SocketMode). Only a provider of a
-	// key with a Responses URL takes it (TakesSocket). Set with `magpie
-	// provider set <id> socket=`.
+	// that; SocketOff is HTTP alone. "", the default, is auto for ChatGPT
+	// and a key's provider at an https Responses URL, HTTP alone elsewhere
+	// (SocketMode). ChatGPT and a provider of a key with a Responses URL
+	// take it (TakesSocket), and a Copilot account takes off (#9074). Set
+	// with `magpie provider set <id> socket=`.
 	Socket string `json:"socket,omitempty"`
 
 	// NativeCompaction has Codex's compaction_trigger go to the provider
@@ -596,12 +615,16 @@ type Provider struct {
 	// TakesResolve is; a plugin's requests are made by its host, which has
 	// no way to be told. See netproxy.WithResolve and CheckResolve.
 	Resolve map[string][]string `json:"resolve,omitempty"`
-	// Addresses are a Remote magpie's other addresses: the same
-	// computer's magpie reached another way (evjohnicu on X: at home its
-	// LAN address, from outside through Tailscale or EasyTier). A request
-	// goes to the one that last answered first, and to the next when it
-	// takes no connection; an answer, a refusal too, is the remote's own.
-	// Each is a root as the base URL is (remoteMagpieEndpoints). See
+	// Addresses are the provider's other addresses: a Remote magpie's,
+	// the same computer's magpie reached another way (evjohnicu on X: at
+	// home its LAN address, from outside through Tailscale or EasyTier),
+	// and those of one the user added with a base URL of their own, its
+	// backup base URLs (acezan on Discord). A request goes to the one that
+	// last answered first, and to the next when it takes no connection; an
+	// answer, a refusal or a 5xx too, is the provider's own. A Remote
+	// magpie's are each a root as the base URL is (remoteMagpieEndpoints);
+	// a custom provider's are kept as typed and mapped onto its URLs when
+	// asked (customRoots). Taken where TakesAddresses is. See
 	// netproxy.WithFailover.
 	Addresses []string `json:"addresses,omitempty"`
 
@@ -637,13 +660,24 @@ type Provider struct {
 	// windows each account the user capped is used to at most, by its name
 	// in lower case: past it, routing takes the account for used up until
 	// the window renews (see account_caps.go). One not in it has no cap.
+	// A share with a decimal keeps its whole percent here, rounded down,
+	// and itself in AccountCapsPermille: read them by AccountCap.
 	AccountCaps map[string]int `json:"accountCaps,omitempty"`
+	// AccountCapsPermille is, by account as AccountCaps, a cap with a
+	// decimal (99.9) in tenths of a percent (999), only where it has one
+	// (dzxx on Discord). An older magpie leaves it out and reads the whole
+	// percent beside it (account_caps.go).
+	AccountCapsPermille map[string]int `json:"accountCapsPermille,omitempty"`
 	// AccountWindowCaps is, for a subscription, the share of each usage
 	// window an account is used to at most where the user set one for that
 	// window apart (willz on Discord), by the account's name in lower case
 	// and then the window's WindowCapID: 1–99, or 100 for none on it. A
-	// window not in it takes the account's AccountCaps.
+	// window not in it takes the account's AccountCaps. A share with a
+	// decimal is kept as AccountCaps keeps one.
 	AccountWindowCaps map[string]map[string]int `json:"accountWindowCaps,omitempty"`
+	// AccountWindowCapsPermille is AccountCapsPermille of the windows' own
+	// shares, by account and window as AccountWindowCaps.
+	AccountWindowCapsPermille map[string]map[string]int `json:"accountWindowCapsPermille,omitempty"`
 	// AccountWindowAmounts is, for a subscription, the fixed amount of a
 	// window's own unit (credits, requests, tokens) an account is used to
 	// at most where the user set one in place of a share (9won_25273 on
@@ -725,6 +759,9 @@ type Provider struct {
 	// zeroRate marks a PriceRate of 0 that is a rate, a free group's, not
 	// the price as listed; set by atKeyRate alone
 	zeroRate bool
+	// keyPeak is the peak hours read with the key's rate (#7286), set by
+	// atKeyRate alone when it prices at that rate
+	keyPeak *keyRatePeak
 
 	// BalanceURL, when set, is where the vendor tells what is left on a
 	// key, asked with the key the way a chat request carries it; BalancePath
@@ -868,11 +905,25 @@ type Provider struct {
 	// magpie's, /v1/models' ?kind=video) and of Automatic's choice. A
 	// request that names one still makes its video.
 	HiddenVideomakers []string `json:"hiddenVideomakers,omitempty"`
+	// HiddenAPIModels are its embedding, rerank, speech-to-text and
+	// text-to-speech models unticked in its editor, as HiddenDrawers are
+	// its image models (南京最清纯 on Discord: Qwen (China)'s embedding
+	// models looked unticked and couldn't be ticked): left out of what
+	// lists them to pick from (/v1/models' ?kind=embedding, rerank,
+	// speech and transcription, another magpie's, Settings › Models ›
+	// Speech) and of Speech's Automatic. A request that names one is
+	// still served. One list for the four kinds: a model id is of one.
+	HiddenAPIModels []string `json:"hiddenApiModels,omitempty"`
 	// Off switches the provider off without removing it: its keys and
 	// settings stay, but agents aren't given its models, no request,
 	// routing group or fallback goes to it, and its balance isn't asked,
 	// until it is switched on again (#163) — for a key out of quota.
 	Off bool `json:"off,omitempty"`
+	// OffUntil is when a provider switched off for a while is on again by
+	// itself (RFC 3339, provider_off_until.go; KaCli Core H on Discord), as
+	// a key's or an account's timed stop: "" while it is on, or off until
+	// switched on by hand.
+	OffUntil string `json:"offUntil,omitempty"`
 	// Contexts is how long a request the user says a model takes, in
 	// tokens, over what the vendor or models.dev says: by model id, "*"
 	// for all the provider's models. Agents are told it.
@@ -933,6 +984,11 @@ type file struct {
 	// when asked that magpie had put on the list itself were taken off,
 	// once (dropQuietSearches); one the user adds after stays.
 	QuietSearchesDropped bool `json:"quietSearchesDropped,omitempty"`
+	// NativeFetchCarried: Settings' search fetch (settings.SearchFetch)
+	// was carried onto DeepSeek's NativeFetch, or had nothing to carry
+	// (CarryNativeFetch). Every write sets it, so a NativeFetch the user
+	// sets, or a provider added, after this magpie is never carried over.
+	NativeFetchCarried bool `json:"nativeFetchCarried,omitempty"`
 	// NoAutoGroups: the user turned off the groups magpie finds on its
 	// own (SetAutoGroups); the groups they made or changed stay.
 	NoAutoGroups bool `json:"noAutoGroups,omitempty"`
@@ -1105,6 +1161,8 @@ func store(f file) error {
 		f.Groups[i] = f.Groups[i].stored()
 	}
 	f.SearchesSet = f.SearchesSet || len(f.Searches) > 0
+	// whatever this magpie writes is from after the carry (CarryNativeFetch)
+	f.NativeFetchCarried = true
 	b, err := json.MarshalIndent(f, "", "  ")
 	if err != nil {
 		return err
@@ -1194,6 +1252,7 @@ func (p Provider) clone() Provider {
 	p.PassHeaders = slices.Clone(p.PassHeaders)
 	p.AccountProxies = maps.Clone(p.AccountProxies)
 	p.AccountCaps = maps.Clone(p.AccountCaps)
+	p.AccountCapsPermille = maps.Clone(p.AccountCapsPermille)
 	p.AccountNames = maps.Clone(p.AccountNames)
 	p.KeySpendCaps = maps.Clone(p.KeySpendCaps)
 	p.Budgets = slices.Clone(p.Budgets)
@@ -1206,11 +1265,10 @@ func (p Provider) clone() Provider {
 	p.QuotaGroups = cloneQuotaGroups(p.QuotaGroups)
 	p.AgentAccounts = maps.Clone(p.AgentAccounts)
 	if p.AccountWindowCaps != nil {
-		m := make(map[string]map[string]int, len(p.AccountWindowCaps))
-		for k, v := range p.AccountWindowCaps {
-			m[k] = maps.Clone(v)
-		}
-		p.AccountWindowCaps = m
+		p.AccountWindowCaps = cloneNested(p.AccountWindowCaps)
+	}
+	if p.AccountWindowCapsPermille != nil {
+		p.AccountWindowCapsPermille = cloneNested(p.AccountWindowCapsPermille)
 	}
 	if p.AccountWindowAmounts != nil {
 		m := make(map[string]map[string]float64, len(p.AccountWindowAmounts))
@@ -1242,6 +1300,7 @@ func (p Provider) clone() Provider {
 	p.Addresses = slices.Clone(p.Addresses)
 	p.HiddenDrawers = slices.Clone(p.HiddenDrawers)
 	p.HiddenVideomakers = slices.Clone(p.HiddenVideomakers)
+	p.HiddenAPIModels = slices.Clone(p.HiddenAPIModels)
 	if p.Resolve != nil {
 		m := make(map[string][]string, len(p.Resolve))
 		for k, v := range p.Resolve {
@@ -1304,6 +1363,11 @@ func allProviders() []Provider {
 		a = withFormerPicks(a)
 		out = append(out, a)
 	}
+	if own.timed {
+		// and a provider's, its own or a signed-in account's picks
+		// (provider_off_until.go)
+		wakeProvidersDue(out, offClock())
+	}
 	return ordered(out, own.order)
 }
 
@@ -1313,8 +1377,8 @@ type ownFile struct {
 	own   []Provider
 	picks map[string]Provider
 	order []string
-	// timed: a key of own is off for a while (keysTimed), so a build
-	// looks for one whose time is up
+	// timed: a key of own, or a provider, is off for a while (keysTimed,
+	// providersTimed), so a build looks for one whose time is up
 	timed bool
 }
 
@@ -1330,7 +1394,7 @@ func ownStored() ownFile {
 	if err != nil {
 		f := load()
 		own, picks := ownOf(f)
-		return ownFile{own, picks, f.Order, keysTimed(own)}
+		return ownFile{own, picks, f.Order, keysTimed(own) || providersTimed(own, picks)}
 	}
 	return f
 }
@@ -1341,7 +1405,7 @@ func parseOwn(b []byte) (ownFile, error) {
 		return ownFile{}, err
 	}
 	own, picks := ownOf(f)
-	return ownFile{own, picks, f.Order, keysTimed(own)}, nil
+	return ownFile{own, picks, f.Order, keysTimed(own) || providersTimed(own, picks)}, nil
 }
 
 // ownOf is f's providers of the user's own, and the model picks it keeps
@@ -1380,9 +1444,13 @@ func withPicks(a, pk Provider) Provider {
 func accountSettings(a, pk Provider) Provider {
 	a.PickedFrom, a.Delisted, a.DelistedAt = pk.PickedFrom, pk.Delisted, pk.DelistedAt
 	a.Models, a.Unlisted, a.Off, a.Fallback, a.Routing, a.Affinity, a.KeepLogin, a.KeepLoginAs, a.Contexts, a.Family = pk.Models, pk.Unlisted, pk.Off, pk.Fallback, pk.Routing, pk.Affinity, pk.KeepLogin, pk.KeepLoginAs, pk.Contexts, pk.Family
+	a.OffUntil = pk.OffUntil // a timed stop (provider_off_until.go)
 	a.SwitchOnly, a.RestartApp, a.AutoSwitch, a.AutoSwitchSet = pk.SwitchOnly, pk.RestartApp, pk.AutoSwitch, pk.AutoSwitchSet
+	a.Isolated = pk.Isolated
 	a.Sink, a.NoModels, a.BestInFamily, a.FreeOnly = pk.Sink, pk.NoModels, pk.BestInFamily, pk.FreeOnly
 	a.NativeCompaction = pk.NativeCompaction
+	// ChatGPT's socket=, and a Copilot account's socket=off (#9074)
+	a.Socket = pk.Socket
 	a.PromptAsWritten = pk.PromptAsWritten
 	// a deferred tool a tool search loaded goes where it was loaded, set
 	// with `magpie provider set <id> additional-tools=on` (#2660, #4738)
@@ -1392,6 +1460,7 @@ func accountSettings(a, pk Provider) Provider {
 	a.Unredacted = pk.Unredacted
 	a.Proxy, a.AccountProxies, a.AccountModels, a.AccountModelsAll, a.AccountModelsSeen = pk.Proxy, pk.AccountProxies, pk.AccountModels, pk.AccountModelsAll, pk.AccountModelsSeen
 	a.AccountCaps, a.AccountWindowCaps, a.AccountWindowAmounts = pk.AccountCaps, pk.AccountWindowCaps, pk.AccountWindowAmounts
+	a.AccountCapsPermille, a.AccountWindowCapsPermille = pk.AccountCapsPermille, pk.AccountWindowCapsPermille
 	a.CapStop, a.CapCareful = pk.CapStop, pk.CapCareful
 	a.UseFirst = pk.UseFirst
 	a.NoStandIn = pk.NoStandIn
@@ -1427,6 +1496,7 @@ func accountSettings(a, pk Provider) Provider {
 	// the image models unticked in its editor (HiddenDrawers)
 	a.HiddenDrawers = pk.HiddenDrawers
 	a.HiddenVideomakers = pk.HiddenVideomakers
+	a.HiddenAPIModels = pk.HiddenAPIModels
 	// and the headers of its replies passed on (#4145)
 	a.ReplyHeaders = pk.ReplyHeaders
 	// and the headers of the agent's requests passed on
@@ -1493,17 +1563,37 @@ func lookIn(all []Provider, id string) *Provider {
 	if i := slices.IndexFunc(all, func(p Provider) bool { return p.ID == q }); i >= 0 {
 		return &all[i]
 	}
-	for _, p := range all {
-		if strings.ToLower(p.Name) == q {
+	// by index, and copied only when found: ranged by value and returned
+	// by address, every provider looked at was copied to the heap, some
+	// 8 MB of what 16 GUI polls allocated in a sandbox
+	for i := range all {
+		if lowerIs(all[i].Name, q) {
+			p := all[i]
 			return &p
 		}
 	}
-	for _, p := range all {
-		if slices.Contains(p.Was, q) {
+	for i := range all {
+		if slices.Contains(all[i].Was, q) {
+			p := all[i]
 			return &p
 		}
 	}
 	return nil
+}
+
+// lowerIs is strings.ToLower(s) == lower without making the lowered
+// string, which lookIn made for every provider it looked at by name. Each
+// of s's runes lowered as ToLower lowers it (an invalid byte read as
+// U+FFFD, as ToLower writes it) is the next rune of lower.
+func lowerIs(s, lower string) bool {
+	for _, r := range s {
+		got, n := utf8.DecodeRuneInString(lower)
+		if n == 0 || got == utf8.RuneError && n == 1 || got != unicode.ToLower(r) {
+			return false
+		}
+		lower = lower[n:]
+	}
+	return lower == ""
 }
 
 // readElsewhere says, for a provider not found, that this magpie reads its
@@ -1518,11 +1608,76 @@ func readElsewhere() string {
 	return fmt.Sprintf("\n  this magpie reads its files from %s, as XDG_CONFIG_HOME says; the app opened from the Dock or Start menu keeps them in %s. Run it with XDG_CONFIG_HOME unset (env -u XDG_CONFIG_HOME magpie …) to use those", appdir.Config(), def)
 }
 
-var idRe = lazyre.New(`[^a-z0-9]+`)
-
 // Slug derives an id from a name: "My Relay" → "my-relay".
 func Slug(name string) string {
-	return strings.Trim(idRe.ReplaceAllString(strings.ToLower(name), "-"), "-")
+	// Fast check: already a canonical lowercase [a-z0-9-] slug with no
+	// leading, trailing, or consecutive '-'.
+	n := len(name)
+	if n == 0 {
+		return ""
+	}
+	nonASCII := false
+	clean := name[0] != '-' && name[n-1] != '-'
+	prevDash := false
+	for i := range n {
+		c := name[i]
+		if c >= 0x80 {
+			nonASCII = true
+			clean = false
+			break
+		}
+		if ('a' <= c && c <= 'z') || ('0' <= c && c <= '9') {
+			prevDash = false
+		} else if c == '-' && !prevDash {
+			prevDash = true
+		} else {
+			clean = false
+		}
+	}
+	if clean {
+		return name
+	}
+	var stack [64]byte
+	var b []byte
+	if !nonASCII {
+		if n <= len(stack) {
+			b = stack[:0]
+		} else {
+			b = make([]byte, 0, n)
+		}
+		pending := false
+		for i := range n {
+			c := name[i]
+			if 'A' <= c && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if ('a' <= c && c <= 'z') || ('0' <= c && c <= '9') {
+				if pending {
+					b = append(b, '-')
+					pending = false
+				}
+				b = append(b, c)
+			} else if len(b) > 0 {
+				pending = true
+			}
+		}
+		return string(b)
+	}
+	low := strings.ToLower(name)
+	b = make([]byte, 0, len(low))
+	pending := false
+	for _, r := range low {
+		if ('a' <= r && r <= 'z') || ('0' <= r && r <= '9') {
+			if pending {
+				b = append(b, '-')
+				pending = false
+			}
+			b = append(b, byte(r))
+		} else if len(b) > 0 {
+			pending = true
+		}
+	}
+	return string(b)
 }
 
 // Save adds or replaces a provider.
@@ -1552,6 +1707,9 @@ func save(p Provider, picked bool) error {
 	}
 	p = normalize(p)
 	p.IconURL = "" // import-only: never stored
+	if !p.Off {
+		p.OffUntil = "" // a time is only an off provider's
+	}
 	// where a picture came from goes only with that picture
 	if p.IconFrom = strings.TrimSpace(p.IconFrom); !strings.HasPrefix(p.Icon, iconPrefix) {
 		p.IconFrom = ""
@@ -2034,7 +2192,11 @@ func AddCopy(p Provider, from string) (string, error) {
 	if p.HiddenVideomakers == nil {
 		p.HiddenVideomakers = slices.Clone(src.HiddenVideomakers)
 	}
+	if p.HiddenAPIModels == nil {
+		p.HiddenAPIModels = slices.Clone(src.HiddenAPIModels)
+	}
 	p.Searches = p.Searches || src.Searches
+	p.NativeFetch = p.NativeFetch || src.NativeFetch
 	p.Unredacted = p.Unredacted || src.Unredacted
 	p.NoStandIn = p.NoStandIn || src.NoStandIn
 	p.CountFree = p.CountFree || src.CountFree
@@ -2103,7 +2265,7 @@ func freeName(name string) string {
 var accountIDs = []string{"antigravity", "claude", "codex", CommandCodePlanID, "copilot", "cursor", "devin", "factory", "gemini", "grok", "kiro", MiMoID, ChatGPTAPIID, "qoder", QoderCNID, "workbuddy", WorkBuddyAIID, "zcode", "zed"}
 
 func stored(id string) bool {
-	for _, p := range load().Providers {
+	for _, p := range storedFile().Providers {
 		if p.ID == id {
 			return true
 		}
@@ -2112,7 +2274,7 @@ func stored(id string) bool {
 }
 
 func hiddenAccount(id string) bool {
-	for _, p := range load().Providers {
+	for _, p := range storedFile().Providers {
 		if p.ID == id {
 			return p.Hidden
 		}
@@ -2121,7 +2283,7 @@ func hiddenAccount(id string) bool {
 }
 
 func quietAccount(id string) bool {
-	for _, p := range load().Providers {
+	for _, p := range storedFile().Providers {
 		if p.ID == id {
 			return p.Quiet
 		}
@@ -2130,7 +2292,7 @@ func quietAccount(id string) bool {
 }
 
 func tuckedAccount(id string) bool {
-	for _, p := range load().Providers {
+	for _, p := range storedFile().Providers {
 		if p.ID == id {
 			return p.Tucked
 		}
@@ -2405,6 +2567,8 @@ func normalize(p Provider) Provider {
 	p.AccountModelsSeen = normalModelsSeen(p.AccountModelsSeen, p.AccountModels)
 	p.AccountCaps = normalAccountCaps(p.AccountCaps)
 	p.AccountWindowCaps = normalWindowCaps(p.AccountWindowCaps)
+	p.AccountCapsPermille = normalCapsPermille(p.AccountCapsPermille, p.AccountCaps)
+	p.AccountWindowCapsPermille = normalWindowCapsPermille(p.AccountWindowCapsPermille, p.AccountWindowCaps)
 	p.AccountWindowAmounts = normalWindowAmounts(p.AccountWindowAmounts)
 	p.AccountNames = normalAccountNames(p.AccountNames)
 	p.KeySpendCaps = normalKeySpendCaps(p.KeySpendCaps)
@@ -2472,6 +2636,9 @@ func normalize(p Provider) Provider {
 	// a pick whose URL is gone (cleared from the CLI) is no pick
 	if p.BaseAPI != "" && p.baseOf(p.BaseAPI) == "" {
 		p.BaseAPI = ""
+	}
+	if !p.IsRemoteMagpie() {
+		p.customAddresses() // against its base URL as written above
 	}
 	p.Models = cleanList(p.Models)
 	if p.ID == "devin" {
@@ -3259,7 +3426,8 @@ func SetOff(id string, off bool) error {
 	if err != nil {
 		return err
 	}
-	p.Off = off
+	// by hand: on, or off until switched on again, keeps no time
+	p.Off, p.OffUntil = off, ""
 	return Save(*p)
 }
 

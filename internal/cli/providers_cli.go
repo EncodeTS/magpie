@@ -30,6 +30,7 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/stats"
+	"github.com/yetone/magpie/internal/termsafe"
 )
 
 var amber = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#B45309", Dark: "#F2B544"})
@@ -78,13 +79,17 @@ const providerUsage = `usage:
                                           image-files=off sends DeepSeek's API an agent's images inline on every
                                           turn; image-files=on, the default, uploads each once (for a day)
                                           and names it by its file id
+                                          native-fetch=on lets DeepSeek's own Anthropic API read pages in search
+                                          turns with DeepSeek's own web tools and Fetch API; native-fetch=off,
+                                          the default, runs plain web search only
                                           flex=on asks Volcengine Ark's pay as you go at its Flex tier
                                           (service_tier flex, 在线推理（低优）) where a request names no tier;
                                           flex=off, the default, at Ark's default
                                           addresses=<url>[,<url>…], on a Remote magpie, its other addresses (the same
-                                          computer through Tailscale, EasyTier…): a request goes to the one that
-                                          last answered, and on to the next when it takes no connection;
-                                          addresses= clears them
+                                          computer through Tailscale, EasyTier…), and on a provider added with its
+                                          own base URL, its backup base URLs, typed as the base URL is: a request
+                                          goes to the one that last answered, and on to the next only when it
+                                          takes no connection (an error or a 5xx answer stays); addresses= clears them
                                           upstream-providers=on, on a Remote magpie, names its models by the
                                           provider serving each there (Claude · Office › RelayA); off, the
                                           default, as that magpie's own list names them
@@ -206,6 +211,7 @@ const providerUsage = `usage:
                                           yes: kept on this computer; sync neither sends it out nor lets
                                           another computer's copy replace or remove it
   magpie provider off|on <id>             switch it off (kept, but no agent or request uses it), or on again
+  magpie provider off <id> --for 1h       switch it off for a while (1h, 1d, 7d, 30d), then on again by itself
   magpie provider test <id> [--as codex|claude-code] [model…]
                                           send a tiny request through each endpoint, or to each model;
                                           --as asks it as that agent does, for a relay that serves only it
@@ -245,6 +251,9 @@ const providerUsage = `usage:
        magpie provider set office addresses=http://100.101.2.3:3425,http://10.144.0.2:3425
                                    (Advanced › Other addresses: the office magpie through Tailscale and
                                     EasyTier, asked when its own address takes no connection)
+       magpie provider set my-relay addresses=https://backup.relay.example.com/v1
+                                   (Advanced › Other addresses: the relay's backup, asked at the same paths
+                                    when its base URL takes no connection)
        magpie provider set my-relay search=yes
                                    (the relay answers Claude Code's WebSearch and Codex's web search itself, web_search
                                     and web.run's /alpha/search: those go to it as sent, not through magpie's search)
@@ -878,20 +887,41 @@ func providerCmd(args []string) error {
 		return nil
 	case "off", "on":
 		// off: kept with its keys, but agents are given none of its
-		// models and no request goes to it
-		if len(rest) != 1 {
-			return fmt.Errorf("magpie provider %s <id>", verb)
+		// models and no request goes to it; with --for, for that long,
+		// then on again by itself (KaCli Core H on Discord)
+		const offUsage = "magpie provider off <id> [--for 1h|1d|7d|30d], or magpie provider on <id>"
+		var offFor time.Duration
+		var err error
+		switch {
+		case len(rest) == 1:
+		case verb == "off" && len(rest) == 3 && rest[1] == "--for":
+			if offFor, err = parseOffFor(rest[2], offUsage); err != nil {
+				return err
+			}
+		case verb == "off" && len(rest) == 2 && strings.HasPrefix(rest[1], "--for="):
+			if offFor, err = parseOffFor(strings.TrimPrefix(rest[1], "--for="), offUsage); err != nil {
+				return err
+			}
+		default:
+			return errors.New(offUsage)
 		}
 		p, err := provider.Find(rest[0])
 		if err != nil {
 			return err
 		}
-		moved, err := agent.Reseat(func() error { return provider.SetOff(p.ID, verb == "off") })
+		moved, err := agent.Reseat(func() error {
+			if offFor > 0 {
+				return provider.SetOffFor(p.ID, time.Now().Add(offFor))
+			}
+			return provider.SetOff(p.ID, verb == "off")
+		})
 		if err != nil {
 			return err
 		}
 		defer printMoved(moved)
-		if verb == "off" {
+		if offFor > 0 {
+			fmt.Println(green.Render("✓"), p.Name, muted.Render("is switched off until "+time.Now().Add(offFor).Format("Jan 2 15:04")+", then on again by itself"))
+		} else if verb == "off" {
 			fmt.Println(green.Render("✓"), p.Name, muted.Render("is switched off: agents are given none of its models"))
 		} else {
 			fmt.Println(green.Render("✓"), p.Name, muted.Render("is switched on"))
@@ -940,7 +970,8 @@ func providerCmd(args []string) error {
 		before, had := p.ListedIDs()
 		ms, dropped, taken, err := p.RefetchTaking(ctx)
 		if err != nil {
-			return err
+			// a Remote magpie not connected to: what to check there
+			return provider.WithRemoteReachHint(*p, err)
 		}
 		// and how the list differs from the one before (chen on Discord)
 		said := []any{green.Render("✓"), len(ms), "models from", fetchedFrom(*p)}
@@ -1085,8 +1116,10 @@ func announce(id string) error {
 	} else if ms, err := saved.Fetch(ctx); err == nil {
 		fmt.Println(green.Render("✓"), len(ms), "models from", fetchedFrom(*saved))
 	} else if !saved.DecideOnly() {
-		// the URLs asked and what they said; the base stays as given
-		fmt.Println(amber.Render("!"), muted.Render(err.Error()))
+		// the URLs asked and what they said; the base stays as given,
+		// and a Remote magpie not connected to says what to check on
+		// its computer (provider's remote_reach.go)
+		fmt.Println(amber.Render("!"), muted.Render(provider.WithRemoteReachHint(*saved, err).Error()))
 	}
 	if saved.IsRemoteMagpie() {
 		addedRemote(saved.ID)
@@ -1136,7 +1169,9 @@ func showProviderAsking(p provider.Provider, ask bool) error {
 	kv := func(k, v string) {
 		// a plugin's provider is reached through the plugin, not a URL
 		if v != "" && !strings.HasPrefix(v, "plugin://") {
-			fmt.Printf("  %s %s\n", muted.Render(pad(k, 10)), v)
+			// v may hold a vendor's or plugin's words (the account's
+			// plan): it can't drive the terminal
+			fmt.Printf("  %s %s\n", muted.Render(pad(k, 10)), termsafe.Frame(v))
 		}
 	}
 	name := bold.Render(p.Name) + muted.Render("  "+p.ID)
@@ -1150,6 +1185,9 @@ func showProviderAsking(p provider.Provider, ask bool) error {
 	kv("gemini", p.Gemini)
 	if p.Searches {
 		kv("search", "by itself"+muted.Render("  a client's web search goes to it as sent"))
+	}
+	if p.NativeFetch {
+		kv("native-fetch", "on"+muted.Render("  DeepSeek search turns read pages with DeepSeek's own web tools and Fetch API"))
 	}
 	if p.PassesErrors() {
 		kv("errors", "pass"+muted.Render("  sent to the agent as the vendor sent them, asked once"))
@@ -1540,6 +1578,17 @@ func applyPairs(p *provider.Provider, pairs []string) error {
 			default:
 				return fmt.Errorf("image-files=on|off, not %q", v)
 			}
+		case "native-fetch":
+			// on: DeepSeek's own Anthropic API reads pages in search turns
+			// with DeepSeek's own web tools and Fetch API
+			switch strings.ToLower(v) {
+			case "on", "yes":
+				p.NativeFetch = true
+			case "off", "no", "default":
+				p.NativeFetch = false
+			default:
+				return fmt.Errorf("native-fetch=on|off, not %q", v)
+			}
 		case "flex":
 			// on: Ark's pay as you go asked at its Flex tier (ark_flex.go)
 			switch strings.ToLower(v) {
@@ -1552,9 +1601,12 @@ func applyPairs(p *provider.Provider, pairs []string) error {
 			}
 		case "addresses":
 			// a Remote magpie's other addresses (Provider.Addresses,
-			// evjohnicu on X); empty clears them
-			if !p.IsRemoteMagpie() {
-				return fmt.Errorf("addresses are a Remote magpie's; %s is not one", p.ID)
+			// evjohnicu on X), or the backup base URLs of a provider added
+			// with a base URL of the user's own (acezan on Discord); empty
+			// clears them. A preset's, a subscription's and a plugin's
+			// address is its vendor's.
+			if p.Account != nil || p.IsVertex() || p.Preset != "" && !p.IsRemoteMagpie() {
+				return fmt.Errorf("addresses are a Remote magpie's or a provider's added with its own base URL; %s is neither", p.ID)
 			}
 			p.Addresses = strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ' ' || r == '\n' })
 		case "upstream-providers":
@@ -1844,10 +1896,13 @@ func applyPairs(p *provider.Provider, pairs []string) error {
 		}
 	}
 	if p.Socket != "" && p.Socket != provider.SocketOff && !p.TakesSocket() {
-		return fmt.Errorf("socket=%s: %s has no Responses API of its own to speak a WebSocket to; only a provider with responses= and a key can", p.Socket, p.Name)
+		return fmt.Errorf("socket=%s: %s has no Responses API of its own to speak a WebSocket to; only ChatGPT or a provider with responses= and a key can", p.Socket, p.Name)
 	}
 	if p.NativeCompaction && !p.CarriesCompaction() {
 		return fmt.Errorf("compaction=native: %s can't carry Codex's own compaction; only a provider with a Responses API (responses=), a ChatGPT account or GitHub Copilot can", p.Name)
+	}
+	if p.NativeFetch && !p.TakesNativeFetch() {
+		return fmt.Errorf("native-fetch=on: %s isn't DeepSeek's own Anthropic API", p.Name)
 	}
 	if workspace != "" {
 		// Bailian's decision model is asked at the workspace's own host
@@ -2492,17 +2547,17 @@ func accountCapCmd(rest []string) error {
 		name := cmp.Or(label[r], r)
 		caps := p.CapsOf(r)
 		if caps.All > 0 {
-			fmt.Printf("%s · capped at %d%% of each usage window\n", name, caps.All)
+			fmt.Printf("%s · capped at %s%% of each usage window\n", name, provider.FormatCap(caps.All))
 		} else if len(caps.Windows) > 0 || len(caps.Amounts) > 0 {
 			fmt.Println(name, muted.Render("· no cap on its other windows: used to 100%"))
 		} else {
 			fmt.Println(name, muted.Render("· no cap: used to 100%"))
 		}
 		for _, w := range slices.Sorted(maps.Keys(caps.Windows)) {
-			if c := caps.Windows[w]; c >= 100 {
+			if c := caps.Window(w); c >= 100 {
 				fmt.Printf("  %s · no cap on this window\n", w)
 			} else {
-				fmt.Printf("  %s · capped at %d%%\n", w, c)
+				fmt.Printf("  %s · capped at %s%%\n", w, provider.FormatCap(c))
 			}
 		}
 		for _, w := range slices.Sorted(maps.Keys(caps.Amounts)) {
@@ -2527,9 +2582,9 @@ func parseWindowAmount(s string) (float64, error) {
 }
 
 // parseWindowCap reads a window's own share as the CLI takes it: "50",
-// "50%", none (off, 100) for no cap on that window, default (-) to follow
-// the account's cap.
-func parseWindowCap(s string) (int, error) {
+// "50%", "99.9", none (off, 100) for no cap on that window, default (-) to
+// follow the account's cap.
+func parseWindowCap(s string) (float64, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "default", "account", "-", "0":
 		return 0, nil
@@ -2538,7 +2593,7 @@ func parseWindowCap(s string) (int, error) {
 	}
 	n, err := provider.ParseCap(s)
 	if err != nil {
-		return 0, fmt.Errorf("a window's cap is a share from %d to %d (percent), none for no cap on it, or default to follow the account's cap, not %q", provider.MinCap, provider.MaxCap, s)
+		return 0, fmt.Errorf("a window's cap is a share from %s to %s (percent), with one decimal place at most, none for no cap on it, or default to follow the account's cap, not %q", provider.FormatCap(provider.MinCap), provider.FormatCap(provider.MaxCap), s)
 	}
 	return n, nil
 }

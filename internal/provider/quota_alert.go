@@ -51,10 +51,12 @@ type QuotaAlert struct {
 
 // alertMark is what was said of one window or balance: when, and for a
 // window the reset it was said before, which is how a new run of the window
-// is told from the same one read again.
+// is told from the same one read again. For an account told of as signed
+// out, Usable is since when it has read usable again (signInSettles).
 type alertMark struct {
-	At    time.Time  `json:"at"`
-	Until *time.Time `json:"until,omitempty"`
+	At     time.Time  `json:"at"`
+	Until  *time.Time `json:"until,omitempty"`
+	Usable *time.Time `json:"usable,omitempty"`
 }
 
 // alertSameRun is how far apart two readings of a window's reset may be and
@@ -311,7 +313,9 @@ func WatchQuotas(ctx context.Context, wake <-chan struct{}, send func(QuotaAlert
 		}
 		if s := settings.Load(); s.UsageAlert > 0 || s.BalanceAlert > 0 || s.ResetReminder > 0 || QuotaGroupAlerts() {
 			cx, cancel := context.WithTimeout(ctx, time.Minute)
-			qs := Quotas(cx)
+			// what the menu bar or the background refresh read in this
+			// while stands (quota_clock.go)
+			qs := Quotas(ReadEvery(cx, quotaAlertEvery))
 			cancel()
 			lead := time.Duration(s.ResetReminder) * time.Hour
 			for _, a := range checkAlerts(quotaAlertPath(), qs, s.UsageAlert, s.BalanceAlert, lead, time.Now()) {

@@ -69,7 +69,7 @@ async function downloadArchive(name, b) {
   const q = `date=${encodeURIComponent(date)}&id=${encodeURIComponent(aid)}`;
   if (web) {
     const a = el("a");
-    a.href = "/api/archive/file?" + q;
+    a.href = "api/archive/file?" + q;
     a.download = "";
     a.click();
     return;
@@ -741,6 +741,8 @@ function balanceRepeated(q, ws = q.windows) {
   const n = Number(m[2].replace(/,/g, "") + "." + (m[3] || 0)), near = 0.5 / 10 ** (m[3]?.length || 0) + 1e-9;
   const cur = SIGN_UNIT[(m[1] + m[4]).trim()], money = Object.values(SIGN_UNIT);
   return (ws || []).some((w) => {
+    // requests left are never money (OpenRouter's free models, #4599)
+    if (cur && w.unit === "requests") return false;
     const left = w.balance ?? (w.limit > 0 && !w.text && !w.unlimited ? w.limit - (w.amount || 0) : NaN);
     return Math.abs(left - n) <= near && (!cur || !money.includes(w.unit) || w.unit === cur);
   });
@@ -1218,7 +1220,7 @@ function usageSum(groups) {
       if (typeof v === "number") s[k] = (s[k] || 0) + v;
       else if (k === "own" && v) s.own = add(s.own || {}, v);
       // the speeds' histograms too: Other's speed is the median of all its
-      // replies, as the speed ranking's Other is (#8806)
+      // replies, not of their medians (#8806)
       else if (k === "rates" && v) s.rates = ledRatesPlus(s.rates, v);
     }
     return s;
@@ -1559,16 +1561,20 @@ async function setModelPrice(model) {
   });
   const bad = el("p", "hint price-ask-bad");
   bad.hidden = true;
-  ed.append(box, bad);
-  const send = async (price, said) => {
+  const send = async (price, said, like) => {
     try {
-      await api("model-price", { model, price });
+      await api("model-price", like === undefined ? { model, price } : { model, like });
       closeConfirmAsk();
       status(said, "ok");
       ledger = null;
       loadUsage();
     } catch (e) { bad.textContent = e.message; bad.hidden = false; }
   };
+  // a model no list prices, often a relay's renaming of a known one
+  // (Kelen_Yc on X: gemini-4-neon-cc-format), can be counted at a known
+  // model's price: the likeliest one offered, any other searched for
+  const likeRow = priceLikeRow(model, now, shown, (like) => send(undefined, t("{model} is counted at the price of {like}", { model, like }), like));
+  ed.append(...(likeRow ? [likeRow] : []), box, bad);
   const go = el("button", "text primary", t("Save"));
   go.onclick = (e) => {
     e.stopPropagation();
@@ -1588,7 +1594,7 @@ async function setModelPrice(model) {
   };
   for (const i of cells) i.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter") go.click(); else if (e.key === "Escape") closeConfirmAsk(); };
   const bar = el("div", "bar");
-  if (now.price) {
+  if (now.price || now.like) {
     const back = el("button", "text", t("Restore default"));
     back.onclick = (e) => { e.stopPropagation(); send(null, t("{model} is counted at its list price again", { model })); };
     bar.append(back);
@@ -1601,6 +1607,45 @@ async function setModelPrice(model) {
   openModal(ed);
   $("#modal").classList.add("lib");
   cells[0].focus(NO_SCROLL);
+}
+
+// priceLikeRow: the Set price sheet's way to count a model at a known
+// model's price (provider.SetPriceLike): the model it is priced like now,
+// or, while it has no price at all, the one it most likely is, a click
+// away; Other model… searches every model its maker prices. null when the
+// model has a price of its own or a list's.
+let pricedModels = null;
+function priceLikeRow(model, now, shown, link) {
+  if (!now.like && (now.price || now.maker)) return null;
+  const per = (p) => p ? "$" + shown(p.input) + " / $" + shown(p.output) : "";
+  const row = el("div", "price-like");
+  if (now.like) {
+    row.append(el("span", "price-like-now", t("Counted at the price of {model}", { model: now.like.model })), el("span", "price-like-per", per(now.like.price)));
+  } else if (now.likely) {
+    const use = el("button", "text price-like-use", t("Use the price of {model}", { model: now.likely.model }));
+    use.type = "button";
+    use.append(el("span", "price-like-per", per(now.likely.price)));
+    use.onclick = (e) => { e.stopPropagation(); link(now.likely.model); };
+    row.append(use);
+  }
+  const other = el("button", "text price-like-other", t("Other model…"));
+  other.type = "button";
+  other.setAttribute("aria-haspopup", "menu");
+  other.onclick = async (e) => {
+    e.stopPropagation();
+    if (other.classList.contains("open")) return closeProtoMenu();
+    if (!pricedModels) {
+      try {
+        const got = await api("model-price/models");
+        if (Array.isArray(got) && got.length) pricedModels = got;
+      } catch {}
+    }
+    if (!pricedModels) return status(t("models.dev's list could not be read"), "warn");
+    openProtoMenu(other, pricedModels.map((m) => ({ v: m.model, name: m.model, literalName: true, note: per(m.price), find: m.name || "" })),
+      now.like?.model || "", (v) => link(v), "Count it at the price of", "sess-menu price-like-menu", "left", false, "Search models");
+  };
+  row.append(el("span", "grow"), other);
+  return row;
 }
 
 // unpricedPick: the "N models unpriced" under a cost, a way to price them
@@ -1635,6 +1680,94 @@ function unpricedPick(b, models) {
 const COUNT_AS = "M3 3v3.5A3.5 3.5 0 0 0 6.5 10H13M10 7l3 3-3 3";
 function countable(id) {
   return !!id && id !== "other" && !/^magpie/i.test(id) && !(state.clients || []).some((a) => a.id === id);
+}
+// nameable is whether a request's caller can be given a name and an icon
+// (settings.clientLooks): a client magpie doesn't know, "other" too (every
+// caller magpie couldn't tell apart, TJHHHH on Discord), not one counted
+// as an agent (r.client), whose agent's name stands
+const nameable = (r) => !r.client && r.source !== "log" && (r.agent === "other" || countable(r.agent));
+// lookEditor is the Agent row of a request's details while its caller is
+// named: its icon, which opens the ways to pick one, its name, and Save.
+// An empty name gives the caller back its own; Escape leaves it as it was.
+function lookEditor(r, done) {
+  const look = state.settings?.clientLooks?.[r.agent] || {};
+  let pic = look.icon || "";
+  const box = el("span", "who-edit");
+  const face = el("button", "who-face");
+  face.type = "button";
+  face.title = t("Icon");
+  face.setAttribute("aria-label", t("Icon"));
+  const draw = () => face.replaceChildren(icon(pic || "generic"));
+  draw();
+  const name = el("input", "words");
+  name.value = look.name || "";
+  name.placeholder = r.agent;
+  name.maxLength = 48;
+  name.setAttribute("aria-label", t("Name"));
+  const file = el("input");
+  file.type = "file";
+  file.accept = "image/png,image/jpeg,image/gif,image/webp,image/x-icon,image/svg+xml,.ico,.svg";
+  file.hidden = true;
+  file.onchange = async () => {
+    const f = file.files[0];
+    if (!f) return;
+    try {
+      // as base64 in JSON: the app's web view drops a File sent as the body
+      const bytes = new Uint8Array(await f.arrayBuffer());
+      let bin = "";
+      for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      pic = (await api("icons", { data: btoa(bin) })).icon;
+      draw();
+    } catch (e) {
+      status(e.message, "err");
+    }
+  };
+  face.onclick = (e) => {
+    e.stopPropagation();
+    openProtoMenu(face, [
+      { v: "letter", name: "Letter icon", note: "The name's first letters on a coloured tile" },
+      { v: "file", name: "Choose a picture…", note: "" },
+      { v: "", name: "Default", note: "" },
+    ], pic ? "\x01" : "", async (v) => {
+      if (v === "file") return file.click();
+      if (v !== "letter") return (pic = "", draw());
+      try {
+        pic = (await api("icons/url", { url: "", name: name.value.trim() || r.agent, base: "" })).icon;
+        draw();
+      } catch (err) {
+        status(err.message, "err");
+      }
+    }, "Icon");
+  };
+  const save = el("button", "text action", t("Save"));
+  save.type = "button";
+  save.onclick = async (e) => {
+    e?.stopPropagation();
+    save.disabled = true;
+    try {
+      const s = await api("usage/arrange", { look: { client: r.agent, name: name.value, icon: pic } });
+      state.settings = { ...state.settings, clientLooks: s.clientLooks || {} };
+      const now = s.clientLooks?.[r.agent];
+      r.agentName = now?.name || r.agent;
+      r.icon = now?.icon || "generic";
+      renderLedReq();
+      loadUsage();
+    } catch (err) {
+      save.disabled = false;
+      status(err.message, "err");
+    }
+  };
+  name.onkeydown = (e) => {
+    if (e.key === "Enter" && !e.isComposing) save.onclick(e);
+    else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      done();
+    }
+  };
+  box.append(face, name, save, file);
+  requestAnimationFrame(() => name.focus());
+  return box;
 }
 // pickCountAs opens the agents a client can be counted as, under its menu
 // button.
@@ -2808,6 +2941,19 @@ function ledDetail(r) {
     const who = el("span", "who");
     who.append(icon(r.icon || "generic"), callerLine(r, at));
     add("Agent", who);
+    // a caller magpie doesn't know is given a name and an icon here
+    // (TJHHHH on Discord: an Edge extension's and an app's calls were
+    // "other"), which Usage, Requests, Sessions and Routing then show
+    if (nameable(r)) {
+      const dd = dl.lastElementChild;
+      const go = el("button", "text led-name", t("Rename…"));
+      go.type = "button";
+      go.onclick = (e) => {
+        e.stopPropagation();
+        dd.replaceChildren(lookEditor(r, () => dd.replaceChildren(who, " ", go)));
+      };
+      dd.append(" ", go);
+    }
   }
   // where it came from: kept by the gateway since this version; a row from
   // before, or one read from a session file or reported, has none
@@ -4774,7 +4920,7 @@ function renderLedger() {
     // in a browser the file comes to it; in the app it goes to Downloads
     if (web) {
       const a = el("a");
-      a.href = "/api/usage/requests.csv?" + ledParams();
+      a.href = "api/usage/requests.csv?" + ledParams();
       a.download = "";
       a.click();
       return;

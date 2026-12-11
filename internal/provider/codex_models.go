@@ -439,7 +439,7 @@ func (a *Account) listLags(model string, listing []AccountOn) bool {
 		return false // their lists are of another kind (pluginLists, claudeLists)
 	}
 	key := accountModels(a.Agent, a.User)
-	_, fetched, ok := catalog.Live(key)
+	_, fetched, ok := catalog.LiveShared(key)
 	if !ok {
 		return false
 	}
@@ -639,7 +639,7 @@ func codexFetchSaved(ctx context.Context) {
 			continue
 		}
 		key := accountModels("codex", l.User)
-		_, at, ok := catalog.Live(key)
+		_, at, ok := catalog.LiveShared(key)
 		if !ok {
 			fresh = append(fresh, due{l.User, at})
 			continue
@@ -736,7 +736,11 @@ func CodexNativeHidden() map[string]bool {
 	}
 	off := ModelOff("codex")
 	out := map[string]bool{}
-	for _, e := range catalogOf("codex") {
+	// read where catalogOf("codex") copies them from: it keeps every one
+	// of the accounts' own (CodexOwn) and no group is one, and its copy of
+	// the whole catalog was 9 MB of what 16 GUI polls allocated in a
+	// sandbox, and on every Codex request for its models
+	for _, e := range providerEntries() {
 		if CodexOwn(e) && off(e.ID) {
 			out[e.Model] = true
 		}
@@ -942,14 +946,19 @@ func CodexNativePicked() (map[string]bool, bool) {
 // — unless restore, for an entry not fresh from the backend: Codex's
 // models_cache.json keeps what magpie last handed it, a window since taken
 // away among it, so such an entry takes the account's own list's again.
-func CodexNativeWindow(restore bool) func(slug string, backendWindow int) (n, most int, ok bool) {
+// Under Full window (settings.FullWindowChosen) a model the user set none
+// for is handed the most its entry says it takes, backendMost (the
+// backend's max_context_window, 872K over GPT-6.2 Astra's 272K), as
+// magpie's own entries are (withFullWindows).
+func CodexNativeWindow(restore bool) func(slug string, backendWindow, backendMost int) (n, most int, ok bool) {
 	p, _ := find(All(), "codex")
 	live, _, _ := catalog.Live("codex")
 	capped := settings.Shared()
-	return func(slug string, backendWindow int) (int, int, bool) {
-		n, most, ok := 0, 0, false
+	full := capped.FullWindowChosen("codex")
+	return func(slug string, backendWindow, backendMost int) (int, int, bool) {
+		n, most, ok, typed := 0, 0, false, false
 		if own := p.ContextOf(slug); own > 0 {
-			n, ok = capped.CappedOwn(own), true
+			n, ok, typed = capped.CappedOwn(own), true, true
 		} else if restore {
 			for _, m := range live {
 				if m.ID == slug && m.Context > 0 {
@@ -957,6 +966,10 @@ func CodexNativeWindow(restore bool) func(slug string, backendWindow int) (n, mo
 					// it) leaves the cache's own; Window still raises it
 					// to the window when it's below
 					n, most, ok = capped.Capped(m.Context), capped.Capped(m.MaxContext), true
+					// what Codex's cache has is what magpie handed it,
+					// the raised window among it: the list's own max is
+					// the one Full window goes by
+					backendMost = m.MaxContext
 					break
 				}
 			}
@@ -964,9 +977,14 @@ func CodexNativeWindow(restore bool) func(slug string, backendWindow int) (n, mo
 		if ok {
 			backendWindow = n
 		}
-		e := Entry{Provider: &p, ID: "codex/" + slug, Model: slug, Context: backendWindow}
+		e := Entry{Provider: &p, ID: "codex/" + slug, Model: slug, Context: backendWindow, MaxContext: backendMost}
 		if override, set := agentWindow(capped.AgentContexts["codex"], e); set {
 			return capped.CappedOwn(override), 0, true
+		}
+		if full && !typed && backendWindow > 0 {
+			if w := capped.Capped(backendMost); w > backendWindow {
+				return w, most, true
+			}
 		}
 		return n, most, ok
 	}
@@ -1007,12 +1025,32 @@ func CodexWindow(user, slug string) int {
 	return 0
 }
 
-// codexWindowsTag is the windows the user set on the codex provider, for
-// the ETag of Codex's list: setting one, or taking it away, has Codex ask
-// for the list again.
+// CodexNativeCompact is where Codex compacts one of the ChatGPT account's
+// own models, by the backend's slug: the threshold the user set on it on
+// the codex provider, else the one for all of its models (compactOf), at
+// the percent picked for Codex, as magpie's own entries take it. 0 when
+// none is set: Codex then compacts at its own share of the window.
+// ssuuuuooo on X set the codex provider to a 1M window with Compact at
+// 272K: the window reached Codex's own entries (CodexNativeWindow), the
+// threshold didn't, and a conversation ran past 744K without compacting.
+func CodexNativeCompact() func(slug string) int {
+	s := settings.Shared()
+	pct := s.CompactPercent("codex")
+	return func(slug string) int { return settings.AtPercent(compactOf(s, "codex", slug), pct) }
+}
+
+// codexWindowsTag is the windows and thresholds the user set on the codex
+// provider, for the ETag of Codex's list: setting one, or taking it away,
+// has Codex ask for the list again.
 func codexWindowsTag() []catalog.Model {
 	p, _ := find(All(), "codex")
 	var out []catalog.Model
+	for k, n := range settings.Shared().ModelCompacts {
+		if model, ok := strings.CutPrefix(k, "codex/"); ok {
+			out = append(out, catalog.Model{ID: "~compact-at:" + model, Context: n})
+		}
+	}
+	slices.SortFunc(out, func(a, b catalog.Model) int { return strings.Compare(a.ID, b.ID) })
 	if n := settings.Shared().ContextCap; n > 0 {
 		id := "~cap"
 		if settings.Shared().ContextCapAll {

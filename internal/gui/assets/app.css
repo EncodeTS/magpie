@@ -724,6 +724,10 @@ body.side-nav .crumb { display: flex; align-items: baseline; gap: 7px; min-width
 .crumb > span { color: var(--muted); }
 .crumb > i { font-style: normal; color: var(--faint); }
 .crumb > b { font-weight: calc(600 + var(--ui-shift, 0)); color: var(--fg); overflow: hidden; text-overflow: ellipsis; }
+/* the tab a sub-page is under (app.js renderCrumb): back to it, a click
+   away however far the page is scrolled */
+.crumb > .crumb-up { padding: 0; color: var(--muted); cursor: pointer; transition: color .15s ease; --wails-draggable: no-drag; }
+@media (hover: hover) and (pointer: fine) { .crumb > .crumb-up:hover { color: var(--fg); } }
 body.side-nav :is(#usageTab, #view-library .lib-tabs, #view-plugins .lib-tabs, #setTabs) { display: none !important; }
 /* the sidebar's button (app.js toggleSideNav), in the title bar where a Mac
    app has it: the drawing's left pane filled while the sidebar shows */
@@ -1364,6 +1368,9 @@ body.panel .row.pref.flash { border-radius: 10px; }
    The meter keeps its size; the tick is laid over it */
 .quota-track.elapsed, .acc .aq-track.elapsed { position: relative; overflow: visible; }
 .q-elapsed { position: absolute; top: -2px; bottom: -2px; left: calc(var(--e) * 1%); width: 1px; margin-left: -.5px; background: var(--muted); pointer-events: none; }
+/* a position the window's plugin marks on it (#9314): a firmer, wider line than the elapsed tick */
+.quota-track.marked, .acc .aq-track.marked { position: relative; overflow: visible; }
+.q-marker { position: absolute; top: -2px; bottom: -2px; left: calc(var(--m) * 1%); width: 2px; margin-left: -1px; border-radius: 1px; background: var(--fg); pointer-events: none; }
 /* a provider's accounts together (CryptoSarom on X): a quiet inset under
    the card's head, each window's figure over a thin bar, side by side
    while they fit, the accounts as they were below it */
@@ -1383,7 +1390,7 @@ body.panel .row.pref.flash { border-radius: 10px; }
 .quota-all.pq-all { margin: 0; padding: 7px 12px 8px; border-radius: 10px; font-size: 11px; }
 .subscription-error { font-size: 11px; color: var(--muted); }
 /* the way to the provider's settings, on a plan card that needs its access key (#1821) */
-.subscription-error .quota-fix { font: inherit; color: var(--accent); padding: 0; background: none; border: 0; cursor: pointer; }
+.subscription-error .quota-fix, .quota-reset .quota-fix { font: inherit; color: var(--accent); padding: 0; background: none; border: 0; cursor: pointer; }
 /* WorkBuddy's credits a day (#568): the period's sum over a bar a day; a
    day before counting began is an empty slot, not a zero */
 .credit-days { margin-top: 10px; }
@@ -1884,9 +1891,6 @@ body.masked :hover > .acct-eye, body.masked .pq-card:hover .acct-eye, body.maske
 .led-rank .rk { display: block; width: 100%; padding: 6px 8px 7px; border: 0; border-radius: 8px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .led-rank .rk:hover { background: var(--pill); }
 .led-rank .rk.on { background: var(--accent-soft); }
-.led-rank .rk-nm > .chev { display: inline-flex; flex: none; align-self: center; margin-left: 2px; color: var(--muted); transition: transform .15s cubic-bezier(.23, 1, .32, 1); }
-.led-rank .rk-other[aria-expanded="true"] .chev { transform: rotate(90deg); }
-@media (prefers-reduced-motion: reduce) { .led-rank .rk-nm > .chev { transition: none; } }
 /* a name keeps its model whole beside the figure, " · provider" cut first;
    a model too long for both keeps the line, and the figure goes under it
    (tmr11235 on X: the model was cut to "claud…"). The provider's part is
@@ -2125,6 +2129,11 @@ body.masked :hover > .acct-eye, body.masked .pq-card:hover .acct-eye, body.maske
 .led-dl dd.said { color: var(--fg); white-space: pre-wrap; }
 .led-dl dd.muted { color: var(--muted); }
 .led-dl .led-route-link { padding: 0; font: inherit; text-decoration: underline; text-decoration-style: dotted; text-underline-offset: 3px; }
+.led-dl .led-name { margin-left: 6px; padding: 0; font: inherit; color: var(--muted); text-decoration: underline; text-decoration-style: dotted; text-underline-offset: 3px; }
+.led-dl .who-edit { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.led-dl .who-edit .who-face { flex: none; width: 28px; height: 28px; display: grid; place-items: center; padding: 0; border: 1px solid var(--line); border-radius: 7px; background: var(--card); }
+.led-dl .who-edit .who-face .ic { width: 16px; height: 16px; }
+.led-dl .who-edit input.words { flex: 1 1 160px; width: auto; min-width: 0; }
 /* what was said in a request, in its details */
 .led-cx { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line-2); }
 .cx-sec + .cx-sec { margin-top: 10px; }
@@ -2603,6 +2612,7 @@ body.panel .profiles #save { height: 25px; } /* the field's: the line keeps its 
    share of a turn */
 .pq-dial { position: relative; }
 .pq-dial > .q-elapsed { top: -1px; bottom: auto; left: 50%; height: 5px; transform-origin: 50% 18px; transform: rotate(calc(var(--e) * 3.6deg)); }
+.pq-dial > .q-marker { top: -1px; bottom: auto; left: 50%; height: 5px; transform-origin: 50% 18px; transform: rotate(calc(var(--m) * 3.6deg)); }
 .pq-dial b { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; background: var(--card); font-size: 9.5px; font-weight: calc(600 + var(--ui-shift, 0)); color: var(--fg-2); font-variant-numeric: tabular-nums; }
 .pq-ring.full .pq-dial { background: conic-gradient(var(--amber) calc(var(--p) * 1%), color-mix(in srgb, var(--amber) 18%, transparent) 0); }
 .pq-ring.full b { color: var(--fg); }
@@ -3170,7 +3180,7 @@ body.window .ag-sk-icon { width: 22px; height: 22px; border-radius: 6px; }
 /* the providers in no group under an Ungrouped header among the groups
    (pv-gnone, chen on Discord). A group's grip, in the margin before its
    name, is drawn as a row's is, with the pointer on the header (always on
-   a touch screen); held, the header stays under the pointer with its rows
+   a touch screen); it or the name (from a mouse) held, the header stays under the pointer with its rows
    tucked away, and a row can be taken into another group or onto a folded
    one's header (pv-drop) */
 #view-providers .pv-ghead { position: relative; }
@@ -3181,7 +3191,7 @@ body.window .ag-sk-icon { width: 22px; height: 22px; border-radius: 6px; }
 }
 #view-providers.pv-picking .pv-ggrip { display: none; }
 #view-providers .pv-ghead.dragging { border-radius: 6px; background: var(--card); box-shadow: 0 0 0 6px var(--card), 0 0 0 7px var(--line), 0 8px 20px 4px rgba(20, 22, 30, .12); }
-#view-providers.pv-lifting, #view-providers.pv-lifting .pv-ggrip { cursor: var(--grabbing); user-select: none; -webkit-user-select: none; }
+#view-providers.pv-lifting, #view-providers.pv-lifting :is(.pv-ggrip, .pv-ghead .fold) { cursor: var(--grabbing); user-select: none; -webkit-user-select: none; }
 #view-providers.pv-lifting .list { overflow: visible; }
 #view-providers.pv-lifting .list:not(:has(> :not(.dragging, [hidden]))) { border-color: transparent; background: none; }
 #view-providers.pv-lifting :is(#pvGroups > *, #providers, #offHead, #offProviders, .list > .row.provider) { transition: transform .2s cubic-bezier(.23, 1, .32, 1); }
@@ -3228,6 +3238,7 @@ body.window .ag-sk-icon { width: 22px; height: 22px; border-radius: 6px; }
 .copy, .key-edit { width: 22px; height: 22px; border-radius: 5px; display: inline-flex; align-items: center; justify-content: center; color: var(--muted); flex: none; transition: background .12s, color .12s; }
 .copy:hover, .key-edit:hover { background: var(--pill-hover); color: var(--fg); }
 .copy.done { color: var(--green); background: var(--green-soft); animation: copy-pop .26s var(--ease-out); }
+.copy.done.held { animation: none; }
 @keyframes copy-pop { 0% { transform: scale(.55); } 55% { transform: scale(1.16); } 100% { transform: scale(1); } }
 /* the snippet's language, and beside it the shell it is for (#1514);
    a narrow window puts the shell on a row of its own */
@@ -3443,6 +3454,10 @@ body.window .ag-sk-icon { width: 22px; height: 22px; border-radius: 6px; }
 .accts { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 10px; background: var(--card); overflow: hidden; }
 .acc { display: flex; align-items: center; gap: 9px; min-height: 38px; padding: 5px 8px 5px 11px; font-size: 12.5px; text-align: left; }
 .acc + .acc, .accts .signing { border-top: 1px solid var(--line-2); }
+/* a list box with nothing in it says so muted and inset, as Recent calls
+   says it has none: every box, not one page's (the gateway keys' line got
+   it on 10-25, the account groups editor's still ran into its border) */
+.accts > .none { padding: 13px 14px; color: var(--muted); font-size: 11.5px; line-height: 1.45; }
 /* every row of the box ruled off from the one above it, a setting's too
    (the owner, 10-29: Add another sat unruled under Only switch) */
 .accts > :is(.auto-switch, .switch-only, .restart-app, .pool-ends) + .acc { border-top: 1px solid var(--line-2); }
@@ -4002,6 +4017,10 @@ body.window .ag-sk-icon { width: 22px; height: 22px; border-radius: 6px; }
    buttons go on a row of their own under the words, at its end */
 .signing.choose { flex-wrap: wrap; justify-content: flex-end; row-gap: 8px; }
 .signing.choose .tt { flex-basis: calc(100% - 40px); }
+/* a failed card's buttons go under its reason when the row is too narrow
+   for both, instead of squeezing the reason to a letter a line */
+.signing.failed { flex-wrap: wrap; justify-content: flex-end; row-gap: 8px; }
+.signing.failed .tt { flex: 1 1 min(220px, calc(100% - 27px)); }
 .signing.choose > .text { margin: 0; max-width: 100%; white-space: normal; height: auto; min-height: 26px; line-height: 1.3; }
 .signing .acts { display: flex; flex-wrap: wrap; gap: 2px; margin: 2px 0 0 -4px; min-width: 0; }
 .signing .acts .link { color: var(--fg-2); }
@@ -4164,8 +4183,6 @@ body.window .ag-sk-icon { width: 22px; height: 22px; border-radius: 6px; }
 .sheet .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 1px 12px; }
 .sheet .none { padding: 14px 2px; color: var(--muted); font-size: 12px; }
 #gwModels .none { padding: 16px; color: var(--muted); font-size: 12px; text-align: center; }
-/* no gateway key yet: said in its card as Recent calls says it has none */
-#gatewayKeys .none { padding: 13px 14px; color: var(--muted); font-size: 11.5px; line-height: 1.45; }
 #view-gateway .row-head .find { margin-right: 8px; flex: 0 1 160px; min-width: 64px; }
 /* a row of the add sheet: an icon and a name, no frame; a row already
    added has a small green dot after its name rather than fading */
@@ -4654,6 +4671,10 @@ body:not(.side-nav) #addSheet > .row-head.stuck::before { opacity: 1; box-shadow
 }
 .mchip:hover { color: var(--fg); border-color: var(--muted); }
 .mchips.still .mchip:hover { color: var(--muted); border-color: var(--line); }
+/* listed only (the add form's Fetch models): no pointer and no press, so
+   they don't read as something to tick */
+.mchips.still .mchip { cursor: default; }
+.mchips.still .mchip:active { transform: none; }
 .mchip.on { color: var(--accent); background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 45%, transparent); font-weight: calc(500 + var(--ui-shift, 0)); }
 .mchip.on::before { content: "✓"; font-size: 10px; }
 /* a chip a click picks and unpicks keeps its size either way (frankdeng on
@@ -4785,6 +4806,9 @@ body:is(.mac, .web) .msheet { --msheet-pad: 24px; }
 .price-ask-parts .mpart { display: flex; flex-direction: column; align-items: stretch; gap: 3px; font-size: 12px; color: var(--muted); }
 .price-ask-parts .mpart input { width: 100%; min-width: 0; }
 .price-ask-bad { color: var(--red); margin: 0 0 6px; }
+.price-like { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; margin: 0 0 10px; font-size: 13px; min-width: 0; }
+.price-like-now, .price-like-use { min-width: 0; overflow-wrap: anywhere; text-align: start; }
+.price-like-per { color: var(--muted); font-size: 12px; margin-inline-start: 6px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .mname .mtier { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; flex: 1 1 100%; min-width: 0; }
 .mname .mtier[hidden], .mname .mtier-add[hidden] { display: none; }
 .mname .mtier-add { font-size: 11.5px; padding: 0; }
@@ -5448,6 +5472,20 @@ body.window.mac .modal-grip { top: calc(-1 * var(--grip-h)); }
 .whatsnew .wn-notes ul { margin: 2px 0; padding-left: 18px; }
 .whatsnew .wn-notes li + li { margin-top: 2px; }
 .whatsnew .wn-notes p { margin: 4px 0; }
+/* a table in the notes: hairlines between rows, aligned as its delimiter
+   row says, a value never broken across lines (the first column wraps),
+   scrolled sideways inside the dialog when wider than it */
+.whatsnew .wn-tbl { max-width: 100%; margin: 6px 0 8px; overflow-x: auto; overscroll-behavior-x: contain; }
+.whatsnew .wn-tbl table { border-collapse: collapse; font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; overflow-wrap: normal; word-break: normal; }
+.whatsnew .wn-tbl :is(th, td) { padding: 4px 10px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line-2); }
+.whatsnew .wn-tbl :is(th, td):first-child { padding-left: 0; min-width: 9em; }
+.whatsnew .wn-tbl :is(th, td):not(:first-child) { white-space: nowrap; }
+.whatsnew .wn-tbl :is(th, td):last-child { padding-right: 0; }
+.whatsnew .wn-tbl th { font-weight: calc(600 + var(--ui-shift, 0)); color: var(--fg); border-bottom-color: var(--line); }
+.whatsnew .wn-tbl tbody tr:last-child > td { border-bottom: 0; }
+.whatsnew .wn-tbl .wn-al-right { text-align: right; }
+.whatsnew .wn-tbl .wn-al-center { text-align: center; }
+.whatsnew .wn-merged li.wn-tli { list-style: none; }
 .whatsnew .wn-span { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .whatsnew .wn-merged .wn-h { display: flex; align-items: baseline; gap: 6px; margin-top: 14px; }
 .whatsnew .wn-merged .wn-n { font-size: 11px; font-weight: calc(500 + var(--ui-shift, 0)); color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -5655,7 +5693,8 @@ body.panel .modal { padding: 16px 12px; }
 .editor.importapps { grid-template-columns: minmax(0, 1fr); }
 .editor.importapps .appnote { font-size: 12px; color: var(--muted); line-height: 1.5; }
 .editor.importapps .applist { display: flex; flex-direction: column; gap: 14px; max-height: min(56vh, 460px); overflow-y: auto; margin: 0 -4px; padding: 0 4px; }
-.editor.importapps .apptabs { display: flex; gap: 4px; padding: 3px; border-radius: 10px; background: var(--pill); overflow-x: auto; scrollbar-width: none; }
+/* Keep the scrollbar available to a mouse when the app sources overflow (#9078) */
+.editor.importapps .apptabs { display: flex; gap: 4px; padding: 3px; border-radius: 10px; background: var(--pill); overflow-x: auto; }
 .editor.importapps .apptab { flex: 1 1 0; min-width: max-content; display: flex; align-items: center; justify-content: center; gap: 7px; padding: 6px 12px; border-radius: 7px; font-size: 12.5px; font-weight: calc(500 + var(--ui-shift, 0)); color: var(--muted); white-space: nowrap; }
 .editor.importapps .apptab:hover { color: var(--fg); }
 .editor.importapps .apptab.on { background: var(--mark-fill, var(--seg-thumb)); color: var(--mark); box-shadow: var(--seg-edge); }
@@ -6124,7 +6163,7 @@ body.window .row + .row.agent.conn > .who { min-height: 41px; } /* the line abov
 .ag-conn-gap { flex: none; width: 32px; margin-left: 10px; }
 .row.agent.conn.unplugged .ag-handle .ic { opacity: .7; }
 /* opened: the settings as named lines on the row's quieter ground */
-.ag-exp { flex: 0 0 calc(100% + 26px); margin: 7px -12px -7px -14px; padding: 4px 16px 14px 50px; border-top: 1px solid var(--line-2); background: var(--card-2); cursor: default; }
+.ag-exp { flex: 0 0 calc(100% + 26px); min-width: 0; margin: 7px -12px -7px -14px; padding: 4px 16px 14px 50px; border-top: 1px solid var(--line-2); background: var(--card-2); cursor: default; }
 /* the labels and values in one grid, the label column as wide as its longest
    label (#1169); the space between the columns is the label's own padding,
    so each line over a row runs unbroken across both */
@@ -6214,9 +6253,9 @@ details.adv-fold { display: block; }
 .ag-vl .field.ag-eff:disabled, .ag-vl .field.ag-eff:disabled:hover { background: var(--pill); opacity: .5; cursor: default; }
 .ag-vl .field.ag-pick .v { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
 .ag-exp .extras-cell { justify-content: flex-start; }
-.ag-chip { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border-radius: 6px; background: var(--card); box-shadow: inset 0 0 0 1px var(--line); font-size: 12px; color: var(--fg-2); }
+.ag-chip { display: inline-flex; align-items: center; gap: 5px; min-height: 22px; padding: 0 8px; border-radius: 6px; background: var(--card); box-shadow: inset 0 0 0 1px var(--line); font-size: 12px; color: var(--fg-2); overflow-wrap: anywhere; }
 .ag-chip .ic { width: 13px !important; height: 13px !important; }
-.ag-chip .n { color: var(--muted); font-variant-numeric: tabular-nums; }
+.ag-chip .n { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
 .ag-foot { display: flex; align-items: center; gap: 8px; margin-top: 2px; padding-top: 12px; border-top: 1px solid var(--line-2); font-size: 12px; color: var(--muted); }
 .ag-files { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ag-path { color: var(--fg-2); }
@@ -6265,7 +6304,7 @@ details.adv-fold { display: block; }
   body.window .row.agent.conn { display: flex; }
   /* the name beside its logo; the link and the switch wrap under it when short of room */
   body.window .row.agent.conn > .who { width: auto; flex: 1 1 160px; min-width: 0; }
-  .ag-exp { padding-left: 16px; min-width: 0; }
+  .ag-exp { padding-left: 16px; }
   .ag-settings { display: block; }
   .ag-kv { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 11px 0; border-top: 1px solid var(--line-2); }
   .ag-kv:first-child { border-top: 0; }
@@ -6355,6 +6394,11 @@ body .row.agent .ag-prefs .row.pref .who { display: block; }
 :is(.ag-prefs, .agent-prefs) .row.pref { flex-wrap: wrap; row-gap: 8px; }
 :is(.ag-prefs, .agent-prefs) .row.pref .who { flex: 1 1 240px; min-width: 0; }
 :is(.ag-prefs, .agent-prefs) .compact-at { flex: 0 1 auto; min-width: 0; flex-wrap: wrap; row-gap: 6px; }
+/* Long conversations' size goes under its options, so they are as wide
+   with it as without and don't move when it comes and goes; narrow, the
+   three options wrap */
+:is(.ag-prefs, .agent-prefs) .compact-at.window-at { display: grid; justify-items: start; }
+:is(.ag-prefs, .agent-prefs) .compact-at.window-at .segs { max-width: 100%; flex-wrap: wrap; }
 /* a subscription's warm-ups, check-in and resets (PROV_PREFS): fields of
    its provider's editor under Advanced, drawn as the editor's own rows
    (a name, its line as a hint, the control at the end), not Settings'
@@ -6479,3 +6523,8 @@ body.linux .action-confirm::backdrop { -webkit-backdrop-filter: none; backdrop-f
 :where(html[data-fonts]) .relay-line.mono { font-style: var(--code-style, inherit); font-weight: var(--code-weight, inherit); font-stretch: var(--code-stretch, 100%); }
 .relay-line.err, .relay-part.err { color: var(--red); }
 .relay-wait { font-size: 12px; }
+/* Add another Claude Code: the name after the folder's fixed start (claudefolder.js) */
+.claude-folder-ask .lib-confirm { grid-column: 1 / -1; margin: 0; font-size: 12.5px; line-height: 1.45; color: var(--fg-2); }
+.claude-folder-name { display: flex; align-items: center; gap: 3px; min-width: 0; }
+.claude-folder-name > input { flex: 1; min-width: 0; }
+.claude-folder-name > span { flex: none; font: 12px var(--code-font, var(--code)); color: var(--muted); }

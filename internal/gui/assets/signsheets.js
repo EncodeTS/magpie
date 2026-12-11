@@ -189,7 +189,8 @@ function signInThrough(sub, v) {
     signing = { ...f, picked: v, proxy: v, askProxy: false };
     return renderProviders();
   }
-  const o = { user: f?.forUser, proxy: v };
+  // one for another computer stays one (YaCo on Discord)
+  const o = { user: f?.forUser, proxy: v, linkOnly: f?.linkAsked };
   if (!sub.plugin) return startSignIn(sub.agent, true, f?.site, o); // which ends this one
   if (f?.id && signingOpen()) api("signin/" + f.id + "/cancel", {}).catch(() => {});
   startPluginSignIn(sub, f?.method, f?.inputs || {}, o);
@@ -286,7 +287,8 @@ function signTestBtn(sub) {
     let out;
     try {
       await import("./proxies.js");
-      out = await api("proxies/test", { choice: run.v });
+      // a built-in's sign-in hosts are asked through it too
+      out = await api("proxies/test", { choice: run.v, ...(sub.plugin ? {} : { agent: sub.agent, site: signing?.site || "" }) });
     } catch (err) { out = { ok: false, error: t(err.message) }; }
     if (signTest !== run) return;
     signTest = { agent: run.agent, v: run.v, out };

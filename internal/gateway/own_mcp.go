@@ -157,6 +157,59 @@ type OwnMCPServer struct {
 	Tools []string `json:"tools"`
 }
 
+// OwnToolDead is whether tool, at magpie's own route (SearchMCPPath,
+// VisionMCPPath, ImageMCPPath), can only answer now with how to set it
+// up: web_search while nothing here searches, analyze_image while no
+// model sees, generate_image while none draws. One the user turned off
+// (Plugins › Built-in, Settings › Models › Images) is not: it says it
+// is off, as they chose. The other tools of the same servers (web_fetch,
+// the video tools) answer either way. The hub gives a Remote magpie's
+// copy of a dead one in its place (library/bridge_mcp.go): Norcleeh's
+// agents took the local web_search over the copy of the magpie in their
+// container that searches.
+func OwnToolDead(route, tool string) bool {
+	switch {
+	case route == SearchMCPPath && tool == searchMCPTool:
+		return searchServed() && !canSearch()
+	case route == VisionMCPPath && tool == visionMCPTool:
+		_, ok := seer()
+		return !ok && provider.HeldSettings().Vision != "off"
+	case route == ImageMCPPath && tool == GenerateImageTool:
+		_, ok := drawer()
+		return !ok && settings.Shared().ImageGen != "off"
+	}
+	return false
+}
+
+// ownDeadable are the route and tool of each one OwnToolDead can find
+// dead.
+var ownDeadable = [][2]string{{SearchMCPPath, searchMCPTool}, {VisionMCPPath, visionMCPTool}, {ImageMCPPath, GenerateImageTool}}
+
+// OwnDeadTools are the tools at magpie's own route that OwnToolDead
+// finds dead now, for the Library's page to say a Remote magpie's router
+// gives its copy of them.
+func OwnDeadTools(route string) []string {
+	var out []string
+	for _, rt := range ownDeadable {
+		if rt[0] == route && OwnToolDead(rt[0], rt[1]) {
+			out = append(out, rt[1])
+		}
+	}
+	return out
+}
+
+// OwnDeadState is which of OwnToolDead's tools are dead now, for the
+// hub's Version: a change gives its clients the list again.
+func OwnDeadState() string {
+	b := []byte("000")
+	for i, rt := range ownDeadable {
+		if OwnToolDead(rt[0], rt[1]) {
+			b[i] = '1'
+		}
+	}
+	return string(b)
+}
+
 // OwnUnready is why magpie's own server name (Magpie Web Search, Magpie
 // Image Recognition, Magpie Image) can't answer yet, in English for the
 // Library's Discover to say on its row: "" while ownMCP lists it, and for

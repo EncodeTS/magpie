@@ -79,6 +79,12 @@ type QuotaWindow struct {
 	// (Allowance.Pace, Renewal; yegetables, plugins#1731). Zero when all
 	// of it is lost there.
 	Outlasts float64 `json:"outlasts,omitempty"`
+	// Free: what is left in the window was given for nothing, a daily
+	// check-in's credits or a monthly free grant, on whatever plan the
+	// account is (Trae CN's packs charged 0, MiniMax's check-in batches).
+	// Routing that spends free quota first counts an account with any of
+	// it left as free (Allowance.FreeLeft), as it counts a free plan.
+	Free bool `json:"free,omitempty"`
 	// Balance is how much is left of the window in Unit, when the vendor
 	// tells only that: a prepaid wallet, with no total to take a share of
 	// (SuperMagic's points, #3950). Used is then no reading (0); the GUI
@@ -88,6 +94,17 @@ type QuotaWindow struct {
 	// usage cap, Amount of Limit and Used are what the wallet spent in the
 	// cap's period instead (wallet_spend.go, #5770), for the cap to hold.
 	Balance *float64 `json:"balance,omitempty"`
+	// BalanceText is what a wallet's window says in place of "6,291 积分
+	// left" (BalanceText), when the plugin words the figure itself: a
+	// vendor that tells a balance and no total, whose name already says
+	// what is left (MusicBuddy's 积分, #9532). The window is still a
+	// wallet's: routing goes by Balance, and one at 0 is used up.
+	BalanceText string `json:"balanceText,omitempty"`
+	// Marker is a share used, 0 to 100, the window's meter draws a line
+	// at: a position its plugin names on the allowance, beside the fill
+	// or, with no share told, alone on an empty track (#9314). Display
+	// only; routing never reads it.
+	Marker *float64 `json:"marker,omitempty"`
 	// Spent is, on a wallet's window (Balance), how much of it magpie saw
 	// go since SpentSince, the first reading of the period a cap counts it
 	// over: the window's own until its reset, else the local day
@@ -149,6 +166,15 @@ type QuotaWindow struct {
 	// CapID is, beside Capped, how the window is known to a cap of its
 	// own (WindowCapID), for the GUI to set and show one.
 	CapID string `json:"capId,omitempty"`
+	// Plugin is the OpenCode provider id of a community plugin that
+	// serves what the window tells of in another way, and PluginSays the
+	// words of the GUI's link to it on the window's second line: it opens
+	// the plugin on the Plugins page, or its sign-in once it is installed,
+	// and is gone once the plugin is signed in. A Mistral Vibe key's row
+	// on magpie's own requests names the Mistral Vibe plugin, which spends
+	// the Vibe month (dalek on Discord asked how to use it).
+	Plugin     string `json:"plugin,omitempty"`
+	PluginSays string `json:"pluginSays,omitempty"`
 	// OwnCap is set beside Capped on a window set aside: only a cap the
 	// user set on it itself holds the account there (WindowCaps.own),
 	// never the account's, and the GUI offers none new.
@@ -161,8 +187,9 @@ type QuotaWindow struct {
 	// HoldsWhy is, where Holds is nil on a window of an account's own card
 	// that runs out and starts again, why its whole isn't told (#2045):
 	// HoldsLow, HoldsNoClock, HoldsNoSpan, HoldsBeforeLog,
-	// HoldsNoneRouted or HoldsCredits. Empty where no whole is ever told (a pool, a family,
-	// money aside, another magpie's card).
+	// HoldsNoneRouted, HoldsCredits or HoldsBalance (which the Usage page
+	// doesn't list). Empty where no whole is ever told (a pool, a family,
+	// a wallet, another magpie's card).
 	HoldsWhy string `json:"holdsWhy,omitempty"`
 	// Spend is the window's whole in money, from magpie's spend against
 	// the share's fall (usage.WithWindowHolds), where Holds isn't told and
@@ -326,6 +353,11 @@ type SubscriptionQuota struct {
 	// CheckinKey is such an account's entry in its vendor's check-in, the
 	// key Check in now presses it by (CheckInAccount).
 	CheckinKey string `json:"checkinKey,omitempty"`
+	// Off is set on the card of an account its provider's list has turned
+	// off or paused (WithAccountsOff): the tray panel leaves it out, and no
+	// "All N accounts" strip counts it. Never cached, added as the page
+	// asks.
+	Off bool `json:"off,omitempty"`
 	// Kind is the card's kind as another magpie is told it (CachedCards):
 	// subscription, plan or balance; "" here.
 	Kind string `json:"kind,omitempty"`
@@ -394,6 +426,9 @@ type SubscriptionQuota struct {
 	// glmPlan marks a key's quota read from the GLM Coding Plan endpoint,
 	// including custom providers. Only these can share ZCode's allowance.
 	glmPlan bool
+	// notRead marks a plugin usage reply that made no request (agy-cli's
+	// usageCmdOnly when its agy has no `agy usage`).
+	notRead bool
 }
 
 var subscriptionUsageCache struct {
@@ -445,7 +480,7 @@ func SubscriptionUsage(ctx context.Context) []SubscriptionQuota {
 	c := &subscriptionUsageCache
 	c.Lock()
 	have, fresh := c.data != nil, time.Since(c.at) < time.Minute
-	held := heldRead(ctx)
+	held := servedKept(ctx) // or kept only (KeptOnly)
 	if held && have {
 		// allowances read only when asked (#1518): the cards stand as
 		// they were last read till the user asks again

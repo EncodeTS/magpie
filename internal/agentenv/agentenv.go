@@ -98,6 +98,9 @@ var Vars = []string{
 	"OMB_DATA_DIR",
 	// Avibe's home (its config/config.json and its control socket), ~/.avibe without it
 	"AVIBE_HOME",
+	// context-mode's data folder (its projects/*/context.db), ~/.context-mode
+	// without it
+	"CONTEXT_MODE_DATA_DIR",
 	// Kun's data folder (its runtime.json and model-connections.v2.json),
 	// ~/.kun/data without it
 	"KUN_DATA_DIR",
@@ -155,6 +158,9 @@ var Vars = []string{
 	"ATOMCODE_HOME",
 	// Snow CLI's config folder, ~/.snow without it
 	"SNOW_CONFIG_DIR",
+	// Juggler's config folder, ~/.juggler (macOS, Windows) or
+	// $XDG_CONFIG_HOME/juggler without it
+	"JUGGLER_CONFIG_DIR",
 	// QwenPaw's working folder (~/.qwenpaw, or a legacy ~/.copaw, without
 	// it) and its secret folder, <working folder>.secret without it
 	"QWENPAW_WORKING_DIR", "QWENPAW_SECRET_DIR",

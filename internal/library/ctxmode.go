@@ -54,6 +54,18 @@ import (
 // what magpie and the user changed in those files since. Copilot CLI, Kiro
 // and VS Code have only setup's route, so they aren't offered here.
 //
+// An agent here by its folder whose command isn't (Claude Desktop's Code
+// tab, an editor's extension: ~/.claude with no claude CLI) is switched
+// with a Claude Code magpie downloads for it, as the Claude sign-in does
+// (claudecode.Install): Claude Code keeps plugins in its folder
+// (plugins/installed_plugins.json, settings.json's enabledPlugins), and
+// the desktop app's Code tab and the editors' extensions run on that
+// folder (Anthropic's docs: Desktop and the CLI read the same
+// configuration; a plugin in the Code tab itself not tried). Another agent without its command, and one in WSL, is listed
+// with why it can't take it from here, never left out: a page that said
+// none of the user's agents could take it hid Claude Code on Windows
+// (jtbbtnt54249 on X) while billion-context's listed it.
+//
 // Each route runs context-mode's server and hooks with node, which must be
 // CtxModeNode or newer: with an older one the server refuses to start
 // (NODE_TOO_OLD), so nothing is switched on until node is new enough.
@@ -84,6 +96,11 @@ type CtxModeView struct {
 	Restart []string `json:"restart,omitempty"`
 	// Backup is where the files a switch could change were kept first
 	Backup string `json:"backup,omitempty"`
+	// Stats are what context-mode kept out, from its own record
+	// (ctxmode_stats.go); StatsErr says why they can't be read, when they
+	// are unknown
+	Stats    *CtxModeStats `json:"stats,omitempty"`
+	StatsErr string        `json:"statsErr,omitempty"`
 }
 
 // CtxModeAgent is one agent: whether it has context-mode on.
@@ -95,6 +112,15 @@ type CtxModeAgent struct {
 	// Err says why magpie can't tell whether it has it: it isn't switched
 	// from here until it can
 	Err string `json:"err,omitempty"`
+	// WSL is the distro of an agent in WSL, which runs the distro's node
+	// and commands: listed, not switched from here
+	WSL string `json:"wsl,omitempty"`
+	// NoCLI: the agent's folder is here and the command context-mode is
+	// installed with isn't: listed, not switched until it is
+	NoCLI bool `json:"noCLI,omitempty"`
+	// Get: Claude Code with no claude command here; switching it on
+	// downloads Anthropic's build for magpie first (ctxGetClaude)
+	Get bool `json:"get,omitempty"`
 }
 
 // ctxLane is how one kind of agent has context-mode: whether a has it
@@ -171,21 +197,48 @@ var ctxNode = func() (path, version string) {
 	return path, strings.TrimPrefix(strings.TrimSpace(string(out)), "v")
 }
 
-// ctxAgents are the agents here context-mode can be given to: on this
-// computer (an agent in WSL runs the distro's node and CLIs, which magpie
-// doesn't run here), with a lane, and a command to run it with.
+// ctxAgents are the agents here with a lane: those that can't take
+// context-mode from here (ctxCant) included, so the page says why. An
+// agent whose folder an uninstall left (CLIMissing) is none.
 func ctxAgents() []*agent.Agent {
 	var out []*agent.Agent
 	for _, a := range detected() {
-		if _, ok := ctxLanes[ctxKind(a.ID)]; !ok || a.WSL != "" || a.CLIMissing() {
-			continue
+		if _, ok := ctxLanes[ctxKind(a.ID)]; ok && !a.CLIMissing() {
+			out = append(out, a)
 		}
-		if ctxBin(a) == "" && ctxKind(a.ID) != "pi" {
-			continue
-		}
-		out = append(out, a)
 	}
 	return out
+}
+
+// ctxCant is why a can't be switched from here: in WSL (it runs the
+// distro's node and CLIs, which magpie doesn't run here), or with no
+// command to install it with. Claude Code with none has one: the one
+// magpie downloads (ctxGetClaude); a Pi's packages are its own files.
+func ctxCant(a *agent.Agent) (wsl string, noCLI bool) {
+	if a.WSL != "" {
+		return a.WSL, false
+	}
+	switch ctxKind(a.ID) {
+	case "claude", "pi":
+		return "", false
+	}
+	return "", ctxBin(a) == ""
+}
+
+// ctxGetClaude downloads Anthropic's own build of Claude Code into
+// magpie's cache, as the Claude sign-in does for a machine with none, and
+// is its path. A var so tests never reach the network.
+var ctxGetClaude = func() (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	r, err := claudecode.Latest(ctx)
+	if err == nil {
+		var p string
+		if p, err = claudecode.Install(ctx, r, nil); err == nil {
+			return p, nil
+		}
+	}
+	return "", fmt.Errorf("context-mode is installed with Claude Code's own plugin command, and this computer has no claude command; downloading Claude Code for magpie failed: %w", err)
 }
 
 // ctxBin is the command of a's magpie runs to switch it: a Claude Code
@@ -220,12 +273,24 @@ func ReadCtxMode() *CtxModeView {
 	view := &CtxModeView{Node: v, NodeMin: CtxModeNode, NodeOK: v != "" && !agent.Newer(CtxModeNode, v), URL: CtxModeURL, Agents: []CtxModeAgent{}}
 	for _, a := range ctxAgents() {
 		x := CtxModeAgent{ID: a.ID, Name: a.Name, Icon: a.Icon}
+		if x.WSL, x.NoCLI = ctxCant(a); x.WSL != "" || x.NoCLI {
+			// not read: ZCode's and omp's state is asked of their command,
+			// and an agent in WSL's is the distro's
+			view.Agents = append(view.Agents, x)
+			continue
+		}
+		x.Get = ctxKind(a.ID) == "claude" && ctxBin(a) == ""
 		on, err := ctxLanes[ctxKind(a.ID)].on(a)
 		if err != nil {
 			x.Err = err.Error()
 		}
 		x.On = on
 		view.Agents = append(view.Agents, x)
+	}
+	if st, err := ReadCtxModeStats(); err != nil {
+		view.StatsErr = err.Error()
+	} else {
+		view.Stats = st
 	}
 	return view
 }
@@ -247,6 +312,11 @@ func SetCtxMode(id string, on bool) (*CtxModeView, error) {
 		return nil, fmt.Errorf("context-mode isn't offered for %s", id)
 	case a == nil:
 		return nil, fmt.Errorf("%s isn't installed", id)
+	}
+	if wsl, noCLI := ctxCant(a); wsl != "" {
+		return nil, fmt.Errorf("%s is in WSL %s, where it runs the distro's own Node.js and commands: magpie gives context-mode only to agents on this computer", a.Name, wsl)
+	} else if noCLI {
+		return nil, fmt.Errorf("context-mode is installed with %s's own command, which isn't on this computer: install %s's command line first", a.Name, a.Name)
 	}
 	if on {
 		if _, v := ctxNode(); v == "" || agent.Newer(CtxModeNode, v) {
@@ -363,12 +433,17 @@ func ctxClaudeMarket(a *agent.Agent) bool {
 
 func ctxClaudeSet(a *agent.Agent, on bool) error {
 	bin, env := ctxBin(a), ctxClaudeEnv(a)
-	if bin == "" {
-		return fmt.Errorf("%s isn't installed", a.Name)
-	}
 	installed, _, err := ctxClaudeState(a)
 	if err != nil {
 		return err
+	}
+	if bin == "" {
+		// Claude Code here by its folder alone (Claude Desktop's Code tab,
+		// an editor's extension): its plugins are that folder's, so the
+		// Claude Code magpie downloads installs them there for every one
+		if bin, err = ctxGetClaude(); err != nil {
+			return err
+		}
 	}
 	switch {
 	case !on:
@@ -393,8 +468,30 @@ func ctxClaudeSet(a *agent.Agent, on bool) error {
 func ctxCodexConfig(a *agent.Agent) string { return filepath.Join(a.Dir, "config.toml") }
 
 // ctxCodexRead is Codex's config.toml's marketplaces and plugins tables.
+//
+// The maps are kept for the file as it is, and given again until it
+// changes (ctxCodexRead's callers only read them): the MCP hub asks on
+// every call, and a config.toml Codex has added each trusted project to
+// is large (one of 1.5 MB, 11k tables, took most of magpie's CPU parsing
+// it again and again).
 func ctxCodexRead(a *agent.Agent) (markets, plugins map[string]any, err error) {
-	raw, err := os.ReadFile(ctxCodexConfig(a))
+	path := ctxCodexConfig(a)
+	// looked at before it is read: a change after this is read with the
+	// old look, which the next call doesn't match
+	fi, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	codexRead.mu.Lock()
+	r, ok := codexRead.of[path]
+	codexRead.mu.Unlock()
+	if ok && os.SameFile(r.fi, fi) && r.fi.Size() == fi.Size() && r.fi.ModTime().Equal(fi.ModTime()) {
+		return r.markets, r.plugins, nil
+	}
+	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil, nil
 	}
@@ -405,10 +502,36 @@ func ctxCodexRead(a *agent.Agent) (markets, plugins map[string]any, err error) {
 		Marketplaces map[string]any `toml:"marketplaces"`
 		Plugins      map[string]any `toml:"plugins"`
 	}
-	if err := edit.UnmarshalTOML(raw, &doc); err != nil {
+	// a failed parse (a file half written) is not kept: read again next
+	// time. The projects are cut first: thousands of tables, a sixth of a
+	// second to check against one another, none of them read here.
+	if err := edit.UnmarshalTOML(edit.TOMLWithout(raw, "projects"), &doc); err != nil {
 		return nil, nil, fmt.Errorf("config.toml: %w", err)
 	}
+	// kept only when changed a while ago: a file written again within its
+	// clock's tick, as long as before, would look the same
+	if time.Since(fi.ModTime()) > codexReadSettled {
+		codexRead.mu.Lock()
+		if codexRead.of == nil {
+			codexRead.of = map[string]codexReadOf{}
+		}
+		codexRead.of[path] = codexReadOf{fi, doc.Marketplaces, doc.Plugins}
+		codexRead.mu.Unlock()
+	}
 	return doc.Marketplaces, doc.Plugins, nil
+}
+
+const codexReadSettled = 2 * time.Second
+
+// codexRead is ctxCodexRead's last read of each config.toml.
+var codexRead struct {
+	mu sync.Mutex
+	of map[string]codexReadOf
+}
+
+type codexReadOf struct {
+	fi               os.FileInfo
+	markets, plugins map[string]any
 }
 
 // ctxCodexOn: config.toml has [plugins."context-mode@context-mode"], not

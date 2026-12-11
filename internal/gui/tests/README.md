@@ -12,6 +12,42 @@ languages at 1100px and 420px on Chromium and WebKit; `MAGPIE_ASSETS`
 selects older assets to see it fail, `BROWSER`, `LANGS`, `WIDTHS` and
 `THEME` narrow a run, and `ARTIFACT_DIR` keeps a screenshot of each.
 
+`library-found-tag.test.cjs` checks a row under "In your agents" whose
+server or skill differs in many agents (Hank on Discord: the tag named
+every agent and pushed Bring in out of the row). Its tag names two agents
+and counts the rest, its title names them all, a tag naming one or three
+reads as before, and at 980, 700, 560 and 420px the name stays whole and
+Bring in and the trash are inside the row with nothing over them, with no
+sideways scroll. MCP and Skills, every language, Chromium and WebKit;
+`MAGPIE_ASSETS` selects older assets to see it fail, `BROWSER`, `LANGS`
+and `WIDTHS` narrow a run.
+
+`library-mcp-health-late.test.cjs` checks that a server shown as not
+working is asked about again (李飞 on Discord: a local server another app
+starts after magpie stayed "connection refused" until a restart). While
+the MCP tab is open the page asks every 20s for the failed one alone, not
+fresh, and the row keeps what it shows meanwhile, never "checking…";
+coming back to the page or its MCP tab asks it fresh; once the server is
+up the row shows its tools, and a working server isn't asked again. In
+English and Chinese at 980px and 420px on Chromium and WebKit, with
+Playwright's clock; `MAGPIE_ASSETS` selects older assets to see it fail,
+`BROWSER`, `LANGS` and `WIDTHS` narrow a run.
+
+`routing-list-containment.test.cjs` checks Routing's requests and accounts
+have a layout boundary without paint clipping (#9157), and compares every
+box and the page's scroll range with that boundary disabled. Both stacked
+and side-by-side layouts still reach and stay at their foot (#1249), in
+all five languages on Chromium and WebKit. `MAGPIE_ASSETS` selects older
+assets to see the regression fail; `BROWSER`, `LANGS` and `WIDTHS` narrow a run.
+
+`routing-accounts-wide.test.cjs` checks that Routing's "Accounts and keys"
+is not forced into a narrow side column on a wide window (#9175): the
+accounts take a third of a wide page, the requests keep their one-line
+width and the model that answered whole, no metric is cut, and a narrower
+window still puts the accounts under the requests across the page's width.
+In English and Chinese on Chromium and WebKit; `MAGPIE_ASSETS` selects
+older assets to see the regression fail, `BROWSER` and `LANGS` narrow a run.
+
 `usage-range-pins.test.cjs` checks that the Usage page's Custom spans can be
 tabs (iXerol on X: why are This month and Last month only presets under
 Custom?). The pin at the end of the Custom menu's spans, or a right-click
@@ -111,6 +147,15 @@ five languages, wide and narrow, Chromium and WebKit. It also covers Claude
 Code and Grok Build, failed-read retry, a superseding agent click, navigation
 away and reduced motion. `MAGPIE_ASSETS` selects older assets for the failing
 regression comparison; `ARTIFACT_DIR` retains Chinese desktop screenshots.
+
+`agent-details-no-drift.test.cjs` opens and closes Nowledge Mem's Details
+three times (windy on Discord: each click said Mem was switched off outside
+magpie). Nothing that writes an agent's config is sent, the row stays
+connected through the next drift read, and a switch made in Mem itself is
+still told on the one after. The backend's half, the preview never reaching
+a running agent, is `TestPreviewLeavesARunningMem` in internal/agent. Every
+language, 1180px and 560px, Chromium and WebKit, with Playwright's clock;
+`BROWSER` and `LANGS` narrow a run, `MAGPIE_ASSETS` selects older assets.
 
 `modal-backdrop.test.cjs` checks the modal's computed backdrop filter using
 the real stylesheet and platform marker: Windows desktop windows and panels
@@ -553,6 +598,15 @@ leaving it off; Save posting each changed one by the plugin's provider id
 before the provider, and none switched back. Chromium and WebKit, 1100 and
 420 wide, every language.
 
+`plugin-option-fetch.test.cjs` checks that Fetch models lists by a
+plugin's switches as the editor's form holds them (withtee on X: with
+WorkBuddy's "Free models only" saved on, turning it off and fetching
+listed the free models alone until a Save). The fetch sends the switches
+changed in the form, by key, and none put back as saved; the switch stays
+as the user left it after the redraw; nothing is posted as an option until
+Save. A WorkBuddy moved onto its plugin, Chromium and WebKit, 1100 and 420
+wide, every language.
+
 `plugin-option-words.test.cjs` checks a plugin option in the reader's
 language (plugins#590): its `labels`, `descriptions` and `confirms` by the
 window's language, zh-TW falling back to zh and the rest to the plain
@@ -868,6 +922,17 @@ beside its reasoning and one without none, toggling moves nothing on the page,
 a member whose reasoning changes stays fast under its new id, one taken out
 leaves it, and the save sends the members sent fast as fast.
 
+`group-speed.test.cjs` gives a group a speed of its own (connor_yang on
+Discord: a group of GPT models from several providers was set fast one member
+at a time). Under Advanced, beside Levels, Speed is the agent's, Fast or
+Ultrafast; a group with no model that has a fast mode has no such row. A
+member that follows it says "Group's speed", unlit, and one of its own or held
+at the usual speed is lit; with a group speed the member's menu has Follow the
+group and Standard speed apart, without one it is as it was. The card says
+"· fast" of a member the group's speed sends fast, not of one held, and the
+save sends `speed` and `standard`. In all five languages at 420px and 1100px
+on Chromium and WebKit.
+
 `group-member-name-room.test.cjs` draws the group editor with the fourteen
 members of onezion12344's screenshot on X (long names and providers, free,
 reasoning, images, context and Any account chips) and checks that no name or
@@ -1110,6 +1175,16 @@ panel-routing.test.cjs's requests at 380, 440 and 520px; the window's
 agent is still 2px from its stage's edge. Chromium and WebKit, in every
 language; `MAGPIE_ASSETS` selects older assets to see it fail.
 
+`panel-routing-hover.test.cjs` checks that the tray panel's Routing tab
+holds still under the pointer while a request is under way (windy on
+Discord: hovering the requests flickered). The trace answers every 120ms
+with the request's numbers moved, and then answered: the row under a still
+pointer, the list, the stage's places, the head and Open Routing stay the
+same nodes, the row stays hovered in every frame, and once answered that
+row says where it went and a click opens it. Chromium and WebKit, in
+English and Chinese; `MAGPIE_ASSETS` selects older assets to see it fail,
+`BROWSER` and `LANGS` narrow a run.
+
 `panel-routing-balance.test.cjs` checks that the tray panel's Routing
 stage gives its agents a column as wide as its widest agent, with magpie
 one gap past it as the providers are one gap past magpie (Will on Discord:
@@ -1154,6 +1229,17 @@ Tools tab of the contents lists only tools; nothing scrolls sideways — in
 Chromium and WebKit, in English, Chinese, Japanese and German, at 1100px and
 420px. With the state answering after the history, the cards drawn by the
 agents' ids take their names once it is in, though the history is the same.
+
+`context-upstream.test.cjs` draws supermc5657's request (Discord: Pi through
+the agy-cli plugin, 11.3K counted where Pi sent 1.5K): the legend shows Pi's
+system prompt at 651 and its tools at 812, and the 9.9K the vendor counted
+beyond them as Added upstream, in a plain grey that is no part's colour and
+not the free cells'; its grid cells, its map tile and its legend entry open
+no text, it is no tab of the contents, Pi's own parts still open, and the
+state's tip says what was added upstream; nothing scrolls sideways — in
+Chromium and WebKit, in all five languages, at 1100px and 420px.
+`MAGPIE_ASSETS` selects older assets to see it fail; `BROWSER`, `LANGS` and
+`WIDTHS` narrow a run, and `ARTIFACT_DIR` keeps a screenshot of each card.
 
 `sessions-context-line.test.cjs` opens a session's details on the Sessions
 page (liang_yongxiang on Discord): one the gateway sent calls of asks
@@ -1400,10 +1486,12 @@ login/forget once per account and the line goes; in English and Chinese.
 `codex-signout.test.cjs` opens Codex with one account (mamba on Discord: it
 couldn't be removed while Codex was signed in to it): its row has Sign out,
 asked in the app's own dialog; Cancel and Escape post nothing and go back to
-the editor, Sign out posts login/forget and says so. With another account
-saved the one in use has no Sign out but Remove, which posts login/forget
-(vincentzhang1_55530 on Discord: magpie signs Codex in to another account
-first), and a signed_in refusal is said in the reader's language. Claude Code
+the editor, Sign out posts login/forget and says so. The account's allowance
+read, held till the question is up and then answered, leaves the question up
+(#3943), and one Escape goes back to the editor with the allowance drawn in.
+With another account saved the one in use has no Sign out but Remove, which
+posts login/forget (vincentzhang1_55530 on Discord: magpie signs Codex in to
+another account first), and a signed_in refusal is said in the reader's language. Claude Code
 signed in to one of two accounts has Remove too (StringKe, #4532); signed in to
 its only account it can be signed in to (the other a setup token) it has neither
 Remove nor Sign out and says why in zh, zh-TW, ja and de, and a signed_in_only
@@ -1576,6 +1664,17 @@ tile counts them, and Sessions says how many models. From 360 to 1240 wide
 the count and the sum stay whole and the page never scrolls sideways; in
 Chromium and WebKit, in every language. `MAGPIE_ASSETS` pointed at older
 assets shows it failing.
+
+`usage-price-like.test.cjs` checks that a model a relay renamed
+(Kelen_Yc on X: gemini-4-neon-cc-format, unpriced) can be counted at a
+known model's price from its Set price… sheet: the likeliest model is
+offered with its price, one click POSTs `{model, like}`, Other model…
+searches the priced models (by id or name) in a menu over the sheet, the
+sheet opened again says which model it is counted at, Restore default
+takes the link away, and a model with a list price is offered none of it.
+At 420 and 1100 wide, in every language, Chromium and WebKit;
+`MAGPIE_ASSETS` selects older assets to see it fail, `BROWSER`, `LANGS`
+and `WIDTHS` narrow a run.
 
 `usage-loops.test.cjs` checks that Usage says, per model, how many of its
 replies magpie ended stuck in a loop (#1858): "2 looped" beside the model's
@@ -2615,11 +2714,25 @@ its readings as a line, the least-squares line since the last top-up dashed
 on to zero, "Runs out in 3d at this pace" and the spend a day, a click (or
 Enter) enlarging the plot and another taking it back without moving the
 page, no curve for a key of one reading, and the allowances' Off taking it
-away, in Chinese and English, light and dark. A balance read at zero or
+away, in Chinese and English, light and dark. A key's balance typed by
+hand (TonyRL on Discord) has the same curve, its title naming the balance
+typed less what was spent as well as the one read. A balance read at zero or
 below (nb5p on Discord: ¥-0.03 said to run out in 2 days) says "Used up"
 with its spend a day and no dashes past now, even with a runsOut sent, in
 all five languages at 900px and 380px; `MAGPIE_ASSETS` selects older
 assets to see it fail.
+
+`usage-accounts-off.test.cjs` checks that an account turned off or paused
+(a card marked `off`) is none of what a provider has left (蛋仔 on Discord:
+a ChatGPT Plus account in use and three Free ones turned off, and the tray
+panel listed all four as "All 4 accounts · 30 days · free"). In the tray
+panel's Usage tab the reporter's case shows the Plus card alone, with no
+count and no strip; with two Plus accounts in use and a Free one off, the
+panel lists the two, and its strip and the Usage page's are their 5 hours
+and 7 days, the Usage page's headed "2 accounts in use", and the Usage
+table's row of the provider's accounts is their mean alone. In all five languages, the panel at 320px
+and the Usage page at 1200px and 560px, on Chromium and WebKit, the API
+faked; `MAGPIE_ASSETS` selects older assets to see it fail.
 
 `segs-contrast.test.cjs` reads every Off / On control on Settings › Privacy
 (big_yooooo on X: in the dark theme the chosen side couldn't be told from

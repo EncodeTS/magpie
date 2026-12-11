@@ -42,18 +42,15 @@ var Prompt string
 // bundled is the instructions of each model in Codex's own bundled catalog
 // (rust-v0.172.0, models-manager/models.json: model_messages'
 // instructions_template), by slug, word for word; TestBundledIsCodexOwn
-// checks it against that file in testdata.
-//
-//go:embed codex_instructions.json
-var bundledJSON []byte
-
+// checks it against that file in testdata. Its JSON is bundledJSON's
+// (codex_instructions.json, gzipped in a release: bundled_packed.go).
 // It is read the first time a model asks, not at launch: ~0.5 MB a
 // launch that writes no Codex catalog (`magpie statusline`) never uses.
 var bundled = sync.OnceValue(func() map[string]string {
 	var b struct {
 		Instructions map[string]string `json:"instructions"`
 	}
-	if err := json.Unmarshal(bundledJSON, &b); err != nil {
+	if err := json.Unmarshal(bundledJSON(), &b); err != nil {
 		panic(err)
 	}
 	return b.Instructions
@@ -418,6 +415,9 @@ func entriesAt(ms []catalog.Model, after int, effort string) []any {
 			// else the account's list's — not the cache's, which is what
 			// magpie last handed Codex (#674)
 			Window(e, m.Context, 0)
+			// and where the user has Codex compact it, at the percent
+			// picked for Codex, as the entries magpie makes say it
+			Compacts(e, settings.AtPercent(m.Compact, work.CompactPercent("codex")), true)
 			if v1 {
 				Stamp(e)
 			}
@@ -1146,6 +1146,56 @@ func CacheEntries() map[string]map[string]any {
 	return out
 }
 
+// CacheListing is what models_cache.json says of one of Codex's own
+// models that a caller finds or lists it by.
+type CacheListing struct {
+	Name       string
+	Priority   int
+	Visibility string
+}
+
+// CacheListings is CacheEntries' slugs with only what finds or lists one,
+// parsed once while models_cache.json stays as it is (filememo). What it
+// gives is shared, only for reading. CacheEntries reads and decodes the
+// whole file (some 600 KB of it, every entry's instructions among them)
+// each time, and a Codex request with spawn_agent in its tools asked it
+// for every turn.
+func CacheListings() map[string]CacheListing {
+	out, _ := filememo.Read("codex cache listings", catalog.CodexModelsCache(), parseListings)
+	return out
+}
+
+func parseListings(b []byte) (map[string]CacheListing, error) {
+	var cache struct {
+		ETag string `json:"etag"`
+		// any, as CacheEntries reads them: a field of another type is
+		// that field missing, not the whole file unreadable
+		Models []struct {
+			Slug        any `json:"slug"`
+			Name        any `json:"display_name"`
+			Description any `json:"description"`
+			Priority    any `json:"priority"`
+			Visibility  any `json:"visibility"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(b, &cache); err != nil {
+		return nil, err
+	}
+	out := make(map[string]CacheListing, len(cache.Models))
+	for _, m := range cache.Models {
+		slug, _ := m.Slug.(string)
+		desc, _ := m.Description.(string)
+		if slug == "" || catalog.MagpieAdded(cache.ETag, slug, desc) {
+			continue
+		}
+		name, _ := m.Name.(string)
+		at, _ := m.Priority.(float64)
+		vis, _ := m.Visibility.(string)
+		out[slug] = CacheListing{name, int(at), vis}
+	}
+	return out, nil
+}
+
 // Codex picks a thread's multi-agent tools by its model's entry: its
 // multi_agent_version ("v1", "v2") unless features.multi_agent_v2 is on,
 // which makes it V2 whatever the entry says. In V2 OpenAI's server seals a
@@ -1489,6 +1539,28 @@ func Window(e map[string]any, n, most int) {
 		e["max_context_window"] = n
 	} else if cur, ok := e["max_context_window"].(int); ok && cur < n {
 		e["max_context_window"] = n
+	}
+}
+
+// Compacts has one of Codex's own entries compact at n tokens
+// (auto_compact_token_limit), the threshold the user set for it
+// (provider.CodexNativeCompact): Codex reads no threshold for these from
+// anywhere else, and compacts at its own share of the window, past 744K
+// on a 1M one. One at or past the window, or none, leaves the entry's own;
+// cached, an entry from Codex's cache, which keeps what magpie handed it
+// last, loses the one magpie handed it there.
+func Compacts(e map[string]any, n int, cached bool) {
+	c := 0
+	switch v := e["context_window"].(type) {
+	case float64:
+		c = int(v)
+	case int:
+		c = v
+	}
+	if n > 0 && (c <= 0 || n < c) {
+		e["auto_compact_token_limit"] = n
+	} else if cached {
+		delete(e, "auto_compact_token_limit")
 	}
 }
 

@@ -650,9 +650,10 @@ func TestSettingsNoSavingsPanel(t *testing.T) {
 // A group's saving line's Hide this line (chen, 12-07) hides the line
 // under each group's Tokens row alone (NoGroupSavings): Routing savings,
 // the small cards and the page's panel are kept. A save of the Settings
-// page keeps it, even one that sends it, and Routing savings turned On
-// leaves it, since Settings › General › Advanced has its own row; only
-// the savings route's {"groups"} changes it.
+// page keeps it, even one that sends it; the savings route's {"groups"}
+// changes it, and Routing savings turned On, by either route, clears it
+// with the panel and the cards: On shows everything Off hid (OnurBennm
+// on X, who turned it Off and On and the lines stayed away).
 func TestSettingsNoGroupSavings(t *testing.T) {
 	h := t.TempDir()
 	t.Setenv("HOME", h)
@@ -677,8 +678,11 @@ func TestSettingsNoGroupSavings(t *testing.T) {
 		{"/api/settings", `{"theme":"light","noGroupSavings":false}`, false, false, true},
 		{"/api/settings/savings", `{"panel":false}`, false, true, true},
 		{"/api/settings/savings", `{"on":false}`, true, true, true},
-		{"/api/settings/savings", `{"on":true}`, false, false, true},
-		{"/api/settings", `{"theme":"dark","noSavings":false}`, false, false, true},
+		{"/api/settings/savings", `{"on":true}`, false, false, false},
+		{"/api/settings/savings", `{"groups":false}`, false, false, true},
+		{"/api/settings", `{"theme":"dark","noSavings":true}`, true, false, true},
+		{"/api/settings", `{"theme":"dark","noSavings":false}`, false, false, false},
+		{"/api/settings/savings", `{"groups":false}`, false, false, true},
 		{"/api/settings/savings", `{"groups":true}`, false, false, false},
 		{"/api/settings", `{"theme":"dark","noGroupSavings":true}`, false, false, false},
 	} {
@@ -698,6 +702,60 @@ func TestSettingsNoGroupSavings(t *testing.T) {
 		if b := boot(); strings.Contains(b, `"noGroupSavings":true`) != tc.noGroups {
 			t.Fatalf("%s %s: boot.js = %s", tc.path, tc.body, b)
 		}
+	}
+}
+
+// A group's Tokens row's Hide this line (chen on Discord, 12-09) hides
+// every group's Tokens row (NoGroupTokens), in settings.json so another
+// window and a restart keep it, and Settings › General › Advanced brings
+// it back. A save of the Settings page keeps it, even one that sends it,
+// and so does Routing savings turned On, which is about the savings alone.
+func TestSettingsNoGroupTokens(t *testing.T) {
+	h := t.TempDir()
+	t.Setenv("HOME", h)
+	t.Setenv("USERPROFILE", h)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(h, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(h, ".cache"))
+	handler := Handler(nil, nil)
+	boot := func() string {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest("GET", "/boot.js", nil))
+		return rec.Body.String()
+	}
+	if b := boot(); strings.Contains(b, "noGroupTokens") {
+		t.Fatalf("shown by default, but boot.js = %s", b)
+	}
+	for _, tc := range []struct {
+		path, body string
+		off        bool
+	}{
+		{"/api/settings/group-tokens", `{"on":false}`, true},
+		{"/api/settings", `{"theme":"light"}`, true},
+		{"/api/settings", `{"theme":"light","noGroupTokens":false}`, true},
+		{"/api/settings/savings", `{"on":true}`, true},
+		{"/api/settings/group-tokens", `{"on":true}`, false},
+		{"/api/settings", `{"theme":"dark","noGroupTokens":true}`, false},
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest("POST", tc.path, strings.NewReader(tc.body)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s %s: %d %s", tc.path, tc.body, rec.Code, rec.Body)
+		}
+		if s := settings.Load(); s.NoGroupTokens != tc.off {
+			t.Fatalf("%s %s: NoGroupTokens %v, want %v", tc.path, tc.body, s.NoGroupTokens, tc.off)
+		}
+		if strings.Contains(rec.Body.String(), `"noGroupTokens":true`) != tc.off {
+			t.Fatalf("%s %s: answered %s, want noGroupTokens=%v", tc.path, tc.body, rec.Body, tc.off)
+		}
+		if b := boot(); strings.Contains(b, `"noGroupTokens":true`) != tc.off {
+			t.Fatalf("%s %s: boot.js = %s", tc.path, tc.body, b)
+		}
+	}
+	// a body without "on" changes nothing
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest("POST", "/api/settings/group-tokens", strings.NewReader(`{}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("{}: %d %s", rec.Code, rec.Body)
 	}
 }
 
@@ -726,6 +784,37 @@ func TestSettingsSearchAllSetOnItsOwn(t *testing.T) {
 	post("/api/settings/search-all", `{"on":false}`)
 	if settings.Load().SearchAll {
 		t.Fatal("search-all didn't turn it off")
+	}
+}
+
+// Fetch pages in search turns (Settings › Models › Web search, #9030) is
+// set on its own: the endpoint sets it, and a save of the rest of the page
+// keeps it.
+func TestSettingsSearchFetchSetOnItsOwn(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	h := Handler(nil, nil)
+	post := func(path, body string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("POST", path, strings.NewReader(body)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s %s: %d %s", path, body, rec.Code, rec.Body)
+		}
+	}
+	if settings.Load().SearchFetch {
+		t.Fatal("searchFetch should be off by default")
+	}
+	post("/api/settings/search-fetch", `{"on":true}`)
+	if !settings.Load().SearchFetch {
+		t.Fatal("search-fetch didn't set it")
+	}
+	post("/api/settings", `{"theme":"dark"}`)
+	if !settings.Load().SearchFetch {
+		t.Fatal("a save of the page dropped searchFetch")
+	}
+	post("/api/settings/search-fetch", `{"on":false}`)
+	if settings.Load().SearchFetch {
+		t.Fatal("search-fetch didn't turn it off")
 	}
 }
 

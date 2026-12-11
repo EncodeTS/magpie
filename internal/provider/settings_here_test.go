@@ -17,9 +17,10 @@ var (
 		"Hidden", "Quiet", "Tucked", "Forgot", "AccountNames",
 		"Key", "AccessKeyID", "SecretAccessKey", "SessionToken", "KeyAccessKeys", "KeyName", "Keys", "KeyProtocol", "KeyWeight", "KeyPlan",
 		"Chat", "Responses", "Anthropic", "Gemini", "GeminiFilled", "Decide", "BaseAPI", "ModelsURL", "MediaURL", "MediaAPI", "Addresses",
+		"SyncLocal", // goes with the URLs: whether a loopback provider syncs at all
 		"AuthHeader", "ClientCert", "ClientKey", "ServerCA", "ServerPin", "ZhipuTeam", "Vertex",
 	}
-	hereFields = []string{"KeepLogin", "KeepLoginAs", "SwitchOnly", "AutoSwitch", "AutoSwitchSet", "RestartApp", "KeepSelf", "ThisDevice", "Account", "CapsPassed"}
+	hereFields = []string{"KeepLogin", "KeepLoginAs", "SwitchOnly", "Isolated", "AutoSwitch", "AutoSwitchSet", "RestartApp", "KeepSelf", "ThisDevice", "Account", "CapsPassed"}
 )
 
 // Every field of Provider is either a setting, kept on each computer when

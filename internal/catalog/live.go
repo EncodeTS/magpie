@@ -61,6 +61,14 @@ type liveFile struct {
 	// the list each time cost 2,500 models' /v1/models seconds (K.Liu on
 	// Discord)
 	byID map[string][]Model
+	// chat is Chat(Models), made once a read, for the readers that only
+	// read it (LiveShared): Models itself, clipped, when no model of the
+	// list is left out, so a list with none to leave out holds nothing
+	// more
+	chat []Model
+	// drawers is the models that make images, made once a read
+	// (LiveDrawersShared)
+	drawers []Model
 	// key names what the file holds but for when it was fetched (LiveKey)
 	key string
 }
@@ -74,15 +82,24 @@ func readLive(provider string) (liveFile, error) {
 		f.key = liveKey(b, f.Since != nil)
 		// a list saved before Unique was: each model once from its first
 		// read, not from its next fetch
-		f.Models = Unique(f.Models)
+		f.Models = fitted(Unique(f.Models))
 		mendKinds(f.Models, f.Base)
 		for b, side := range f.Sides {
-			f.Sides[b] = Unique(side)
+			f.Sides[b] = fitted(Unique(side))
 			mendKinds(f.Sides[b], f.Base)
 		}
-		f.byID = map[string][]Model{}
-		for _, m := range Chat(f.Models) {
-			f.byID[m.ID] = append(f.byID[m.ID], m)
+		f.chat = chatOf(f.Models)
+		f.drawers = keptWhere(f.Models, func(m *Model) bool { return m.Draws })
+		// each id's models are its place in chat, not a copy of it: the
+		// copies were a third model list held for every list read
+		f.byID = make(map[string][]Model, len(f.chat))
+		for i := range f.chat {
+			id := f.chat[i].ID
+			if had, ok := f.byID[id]; ok {
+				f.byID[id] = append(had, f.chat[i])
+				continue
+			}
+			f.byID[id] = f.chat[i : i+1 : i+1]
 		}
 		return f, nil
 	})
@@ -181,6 +198,16 @@ func LiveByIDShared(provider, model string) []Model {
 	return slices.Clip(f.byID[model])
 }
 
+// LiveByIDs is LiveByIDShared for many models of one provider: its list
+// read once, not for each model asked about. Only for reading.
+func LiveByIDs(provider string) map[string][]Model {
+	f, err := readLive(provider)
+	if err != nil {
+		return nil
+	}
+	return f.byID
+}
+
 // LiveListed is whether Live lists any model, without the list copied.
 func LiveListed(provider string) bool {
 	f, err := readLive(provider)
@@ -194,11 +221,22 @@ func Live(provider string) (models []Model, fetched time.Time, ok bool) {
 	if err != nil {
 		return nil, time.Time{}, false
 	}
-	ms := Chat(f.Models)
-	if len(ms) == 0 {
+	if len(f.chat) == 0 {
 		return nil, time.Time{}, false
 	}
-	return ms, f.Fetched, true
+	return slices.Clone(f.chat), f.Fetched, true
+}
+
+// LiveShared is Live without the copy, for a caller that only reads it:
+// the list read, shared by every caller until the file changes. A
+// provider's models were built from a copy of its whole fetched list
+// each time, ~5 MB of what a working magpie allocated in two minutes.
+func LiveShared(provider string) (models []Model, fetched time.Time, ok bool) {
+	f, err := readLive(provider)
+	if err != nil || len(f.chat) == 0 {
+		return nil, time.Time{}, false
+	}
+	return f.chat, f.Fetched, true
 }
 
 // LiveAll is the whole model list last fetched from the provider, the
@@ -229,17 +267,18 @@ func LiveSplit(provider string) (sides map[string][]Model, all []Model, ok bool)
 // LiveDrawers are the models in the provider's fetched list that make
 // images, in the list's order.
 func LiveDrawers(provider string) []Model {
+	return slices.Clone(LiveDrawersShared(provider))
+}
+
+// LiveDrawersShared is LiveDrawers as read once and shared, read only:
+// the Routing page and each Providers poll copied the image models out
+// one by one for every provider, to copy them again.
+func LiveDrawersShared(provider string) []Model {
 	f, err := readLive(provider)
 	if err != nil {
 		return nil
 	}
-	var out []Model
-	for _, m := range f.Models {
-		if m.Draws {
-			out = append(out, m)
-		}
-	}
-	return out
+	return f.drawers
 }
 
 // LiveVideomakers are the models in the provider's fetched list that make
@@ -310,6 +349,49 @@ func Chat(ms []Model) []Model {
 			out = append(out, m)
 		}
 	}
+	return out
+}
+
+// chatOf is Chat(ms), clipped so an append to it copies it, never writes
+// into the room Chat leaves; ms itself when it has no model to leave out.
+func chatOf(ms []Model) []Model {
+	if !slices.ContainsFunc(ms, func(m Model) bool { return m.Draws || m.Films || m.Serves != "" }) {
+		return slices.Clip(ms)
+	}
+	return keptWhere(ms, func(m *Model) bool { return !m.Draws && !m.Films && m.Serves == "" })
+}
+
+// keptWhere is the models of ms that keep says to, in a slice of just
+// their number: Chat's room for every model of the list, and an append's
+// doubling, were kept with each list read for as long as it was.
+func keptWhere(ms []Model, keep func(*Model) bool) []Model {
+	n := 0
+	for i := range ms {
+		if keep(&ms[i]) {
+			n++
+		}
+	}
+	if n == 0 {
+		return nil
+	}
+	out := make([]Model, 0, n)
+	for i := range ms {
+		if keep(&ms[i]) {
+			out = append(out, ms[i])
+		}
+	}
+	return out
+}
+
+// fitted is ms in a slice of just its length: what json.Unmarshal leaves
+// is grown by doubling, up to twice the list, and a read list is kept
+// until its file changes.
+func fitted(ms []Model) []Model {
+	if cap(ms)-len(ms) <= len(ms)/16 {
+		return slices.Clip(ms)
+	}
+	out := make([]Model, len(ms))
+	copy(out, ms)
 	return out
 }
 
@@ -1080,6 +1162,15 @@ func fetchPage(ctx context.Context, url, key string, anthropic bool, headers map
 			(slices.Contains(outs, "embeddings") || slices.Contains(outs, "embedding")) {
 			serves = ServesEmbedding
 		}
+		// another magpie's row marked for one of those APIs
+		// (provider.ServingHeader): its TTS and ASR models, which no id
+		// rule here may know (Hank on Discord), as it serves them
+		if headers["X-Magpie-Drawers"] != "" {
+			switch r.Kind {
+			case ServesEmbedding, ServesRerank, ServesSpeech, ServesTranscription:
+				drawer, films, serves = false, false, r.Kind
+			}
+		}
 		switch strings.ToLower(r.Type) {
 		case "embedding", "embeddings":
 			drawer, films, serves = false, false, ServesEmbedding
@@ -1182,6 +1273,9 @@ func fetchPage(ctx context.Context, url, key string, anthropic bool, headers map
 			m.MaxContext = int(n)
 		}
 		kimiFacts(&m, r)
+		if images, ok := r.SupportsImages.(bool); ok && m.ImageInput == nil {
+			m.ImageInput, m.Images = &images, images
+		}
 		m.Free = m.Free || goFree(r.Go)
 		m.Via = slices.Clip(r.Via)
 		m.Local = localLogo(r.Local)
@@ -1266,6 +1360,9 @@ type liveModel struct {
 	// {"input_modalities":[…],"output_modalities":[…]}), or a flat string
 	// array (["text","image"]); any odd value mustn't lose the whole list
 	Modalities liveModalities `json:"modalities"`
+	// a boolean image input flag (WorkBuddy2API Panel's list has it),
+	// read only when no input kinds were listed
+	SupportsImages any `json:"supports_images"`
 	// what Volcengine Ark's list says a model is for: "LLM",
 	// "VideoGeneration", "ImageGeneration"…
 	Domain string `json:"domain"`
@@ -1524,31 +1621,40 @@ func targetAPIs(target string) []string {
 // Decorate fills in names and reasoning levels for live models from the
 // catalog's entry for the same id, keeping the live order.
 func Decorate(live []Model, known []Model) []Model {
-	byID := make(map[string]Model, len(known))
-	var bySame map[string]Model
-	for _, m := range known {
-		byID[m.ID] = m
+	// known's models by index, not copied whole into the maps: each list
+	// of hundreds copied every model twice, 640 MB of what a live magpie
+	// allocated in two hours
+	byID := make(map[string]int32, len(known))
+	var bySame map[string]int32
+	for i, m := range known {
+		byID[m.ID] = int32(i)
+	}
+	find := func(ix map[string]int32, id string) (Model, bool) {
+		if i, ok := ix[id]; ok {
+			return known[i], true
+		}
+		return Model{}, false
 	}
 	out := make([]Model, 0, len(live))
 	fallback := make([]string, len(live))
 	for i, m := range live {
-		k, ok := byID[m.ID]
+		k, ok := find(byID, m.ID)
 		if i := strings.LastIndexByte(m.ID, '/'); !ok && i >= 0 {
-			k, ok = byID[m.ID[i+1:]] // a gateway's "deepseek/deepseek-chat"
+			k, ok = find(byID, m.ID[i+1:]) // a gateway's "deepseek/deepseek-chat"
 		}
 		if !ok && len(known) > 0 {
 			// the same model under another spelling (SameModel): Ark's
 			// list says glm-5-3-flash-260828 where its plan's catalog
 			// says glm-5.3-flash. Of several, the first known.
 			if bySame == nil {
-				bySame = make(map[string]Model, len(known))
-				for _, x := range known {
+				bySame = make(map[string]int32, len(known))
+				for j, x := range known {
 					if _, dup := bySame[SameModel(x.ID)]; !dup {
-						bySame[SameModel(x.ID)] = x
+						bySame[SameModel(x.ID)] = int32(j)
 					}
 				}
 			}
-			k, ok = bySame[SameModel(m.ID)]
+			k, ok = find(bySame, SameModel(m.ID))
 		}
 		if ok {
 			if m.Name == "" || m.Name == m.ID {

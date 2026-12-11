@@ -195,21 +195,39 @@ Restore and the Restore's Undo do not (`TestProviderSettingsStayOnEachComputer`,
 `TestModelPicksStayOnEachComputer`, `TestProviderSettingsHereTurnedOnSendsNothing`,
 `TestWithSettingsOf`, `sync-provider-settings-here.test.cjs`).
 
-A provider can also be kept on one computer
-([`Provider.ThisDevice`](../../internal/provider/provider.go): the provider
-row's menu, `magpie provider this-device <id> yes|no`), for a local model that
-exists only there (treydtw on X). `collect` leaves it, and its place in the
-provider order, out of what sync sends, so changing it is no change to push
-and the other computers lose their copy of it at their next sync. When a
-bundle is brought in, `provider.Mirror` neither replaces nor removes a provider
+A provider can also be kept on one computer, for a local model that exists
+only there (treydtw and A11enChanne1 on X: a Mac that runs no local model
+and a Windows PC that runs Ollama, on one sync).
+[`Provider.OnThisDevice`](../../internal/provider/this_device.go) says which:
+one marked so (`ThisDevice`: the provider row's menu, Only on this device,
+or `magpie provider this-device <id> yes|no`), and one whose every URL is on
+this computer's loopback (`localhost`, `127.0.0.0/8`, `::1`, `0.0.0.0`: the
+Ollama, LM Studio, llama.cpp and other local presets at their own address),
+unless the user unticked Only on this device for it (`SyncLocal`), as for a
+server each computer runs alike. A local preset at a LAN address is
+reachable from the others and syncs. The row's menu shows the effective
+state.
+
+`collect` leaves a provider kept here, and its place in the provider order,
+out of what sync sends, so changing it is no change to push. When a bundle
+is brought in, `provider.Mirror` neither replaces nor removes a provider
 kept here, whatever the other computers have under its id, and takes in none
-that a bundle marks as kept on its computer
-(`TestProviderOnThisDeviceStaysOnIt`). It is off by default for every provider,
-local addresses included: a copy of a `127.0.0.1` provider on a computer that
-runs the same local server works, and turning it on by default would take the
-copies off the computers that have one. A file backup (`backup.Collect`) still
-carries the provider, with the mark, and a Restore keeps the mark a provider
-here has.
+that is kept on the computer that sent it (`TestProviderOnThisDeviceStaysOnIt`,
+`TestMirrorKeepsLoopbackProviders`); `MirrorOrder` leaves it in its place
+(`TestMirrorOrderKeepsKeptPlace`). Going up, the providers part puts back
+the server's providers this computer leaves alone (`keepTheirsOfHere`, with
+their icons and places): one under the id of a provider kept here, and one on
+the loopback of the computer that sent it, as a magpie before this one sent
+them. Without that, the Mac's push would take the PC's Ollama from the
+server, and an older magpie on the PC would then remove its own
+(`TestLoopbackProviderStaysOnItsComputer`, `TestServersLoopbackProvidersGoBackUp`).
+So marking a provider at one computer leaves the copies the others already
+have; each removes its own. The ids kept here are read from providers.json
+for each sync (`provider.KeptHere`); an unreadable file stops the sync. A
+group whose member names a provider kept elsewhere syncs as it is: the
+member shows as not ready on a computer without it. A file backup
+(`backup.Collect`) still carries the provider, with the mark, and a Restore
+keeps the mark a provider here has.
 
 Sharing turned on at one computer never turns it on or off at another
 (Lullaby on Discord). A backup restored onto a new computer leaves sharing as
@@ -219,6 +237,21 @@ set there. The default sharing key is different: it is in the gateway-key
 store, which rides the settings part with `LANKey` and `LANKeyID`, so every
 computer holds the same one, and sharing turned on at a second computer takes
 it up rather than making another (`TestLANSharingStaysOnItsComputer`).
+
+A file import (Settings' Import, `magpie restore`) keeps the gateway keys
+and account groups this computer holds that the file has never seen, by id
+or by value, beside the file's (`Parts.KeepKeysHere`, `keysHere` in
+[`backup.go`](../../internal/backup/backup.go)). A key made here may be
+the one another computer's remote-magpie provider sends: EKvan (Discord)
+imported a backup on the computer sharing magpie, and every model the
+other computer sent through it answered 401 for its key. This computer's
+default key stays the default when the file brings none, and is kept as an
+ordinary key when it brings its own. A store here that can't be read stops
+the import before anything is written. Undo and sync leave it off, since
+there a key missing from the store was taken away
+(`TestFileImportKeepsKeysHere`, `TestBackupImportKeepsGatewayKeysHere`,
+`TestRestoreCLIKeepsGatewayKeysHere`). A first sync join still drops this
+computer's default key for the folder's (`keepUnseenGatewayKeys`).
 
 ## Runtime and state
 
@@ -711,7 +744,70 @@ switch that anyone with the file and the passphrase can use those accounts.
   out one an older file carried, so a sync neither sends nor takes one
   and a Restore writes none. Each computer signs in to them itself
   (`TestCollectSignInsLeavesARotatingSignInOut`,
-  `TestKnownRotatingSignInsStayWithNoPluginListed`).
+  `TestKnownRotatingSignInsStayWithNoPluginListed`). The file names them
+  (`SignIns.Stay`, id → the plugin's name), and both ends say so:
+  Export's answer (`signInsStay`) and `magpie backup` list them, and
+  `RestoreSignIns` lists those not signed in here (`SignInsResult.Stay`,
+  a rotating one an older file carried included) for Import, Back up by
+  itself's restore and `magpie restore`. Before, a subscription served by
+  a plugin only showed up again once signed in, so they looked lost
+  (EKvan on Discord: WorkBuddy, Huawei Cloud, MiniMax and Qoder;
+  `TestImportNamesTheSignInsLeftOnTheOtherComputer`,
+  `TestRestoreSignInsNamesARotatingSignInItLeftOut`, `sync-signins.test.cjs`).
+  The lines say they are still signed in where the file was made and name
+  the move below as the way to bring them: the import's line used to ask
+  to sign in "again" (再登录一次), which EKvan read as the import having
+  signed those accounts out on the second computer.
+- **Moved, when picked:** Export's Advanced (shown while the sign-ins are
+  ticked, off by default), `moveSignIns` on `/api/backup/export` and
+  `magpie backup --move-sign-ins` move those sign-ins instead: the file
+  takes them and this computer lets them go (EKvan on Discord: dozens of
+  accounts, each signed in with someone else's SMS code).
+  [`provider.MoveSignIns`](../../internal/provider/signins_move.go) puts
+  them in `SignIns.Moved` (not `Stay`), read under each account's renewal
+  lock ([`plugin.StartMove`](../../internal/plugin/move.go), host.js
+  `lockRenew`'s file, held and kept fresh until `Done`), so nothing renews
+  one between the read and the let-go. Only once the file is written does
+  `Done(true)` list the tokens, as hashes, in `plugin-auth.moved.json`
+  (a value another sign-in here shares is left off) and then remove the
+  entries still as read; a seal or write that fails is `Done(false)`, which
+  changes nothing, and a removal that fails deletes the file written. Every
+  host's `fetch` turns away a request carrying a listed token
+  (`movedIn`): a request under way holds its sign-in in the plugin's
+  memory, and a plugin that renews inside it with nothing stored (WorkBuddy
+  under `client.auth.lock`) would spend it
+  (`TestMovedSignInNeverRenewedHere`, `TestMoveWaitsForRenewal`,
+  `TestMoveNotWritten`). The list is written twice, then
+  `plugin-auth.moved.copy.json`, and a list that is there but doesn't
+  read is never taken for an empty one: `readMoved` reads the copy and,
+  with neither readable, fails the edit instead of writing over every
+  earlier move; host.js `movedTokens` reads the copy, then the last list
+  it read, and with none of them refuses every request until it reads
+  again. Only the list's absence means nothing moved (#9744,
+  `TestMovedListUnreadableIsNotEmpty`,
+  `TestMovedSignInTurnedAwayWhenListUnreadable`). The file is envelope version 3, so a magpie before
+  it says to update rather than drop them unread. `RestoreSignIns` puts
+  `Moved` in as any plugin sign-in, one renewed later here kept, and takes
+  their tokens off the moved list, so the file imported on the computer it
+  came from gives them back (`TestMovedSignInsGoWithTheFile`,
+  `TestRestoreMovedKeepsOneRenewedHere`). Exported again, the computer has
+  nothing left to move. Imported on two computers, the two race as a copy
+  would, which the done line warns of. A sync and an automatic backup
+  never move.
+- **Taken from the vendor's app: never moved.** A sign-in that CodeArts'
+  "Use the CodeArts Agent/Desktop on this machine" took from the vendor's
+  app here (its access names `source` `codearts-agent-ide` or
+  `codearts-desktop`, `appSources`) has no refresh token: the plugin
+  renews it by reading that app's store again. Moved, it worked on the
+  second computer until its access ran out, about two hours, and then
+  asked to be signed in to again, while the first had let it go (EKvan on
+  Discord: only CodeArts dropped, while WorkBuddy, Qoder and MiniMax moved
+  fine). `CollectSignIns` names its subscription in `SignIns.Local`
+  rather than `Stay`, `MoveSignIns` leaves it here, and the export's line
+  (`signInsLocal`) and the import's (`SignInsResult.Local`) say to sign in
+  on the other computer with the browser or that computer's app. One
+  moved by an older file is still put in, and named the same way
+  (`TestAppTakenSignInsStay`, `sync-signins.test.cjs`).
 - **Sealed:** a backup or export seals them with the rest of the file. An
   automatic backup, which has no passphrase on a schedule, seals them
   alone (`SealData`) with the passphrase asked for as they are turned on,
@@ -851,6 +947,19 @@ with them (`Parts.AgentFiles`). Back up by itself doesn't carry them.
   the list at the head named and the new backup doesn't use, in the same
   commit, so going back to one file leaves no part behind. Backups up to
   16 MiB stay one file, as before.
+- A blob's name is git's: `blob <size>\0` and the bytes, hashed in the
+  repository's object format (`gitBlobSHA`). GitHub's create-repository
+  form offers SHA-1 (the default) or SHA-256 (a preview, fixed when the
+  repository is made; jack on Discord). A SHA-256 repository names every
+  blob, tree and commit by 64 hex digits, so a write learns the format
+  before naming a blob (`objectFormat`): from GET
+  `/repos/{owner}/{repo}/hash-algorithm` (`hash_algorithm`: `sha1` or
+  `sha256`), else from the branch head's length (40 or 64 hex). A rate
+  limit there, or neither answered, writes nothing. A list of parts names
+  them all in one format, and a read checks each part with the hash its
+  name's length says. Before this, every Git Data API write to a SHA-256
+  repository failed with "GitHub stored a different blob than the one
+  sent".
 - A magpie from before parts opens the list as a backup with version 2
   and no key derivation, and stops with "made by a newer magpie; update
   magpie" — not `ErrCorrupt` or `ErrNotBackup`, so it neither rebuilds
@@ -1075,6 +1184,11 @@ an older magpie as a newer magpie's backup; `TestGitHubPartsDamaged`,
 head (each blob sent once) and an empty repository;
 `TestGitHubSyncLargeLibrary` syncs a library that seals past one request
 to a second computer.
+`TestGitHubSHA256Repository` and `TestGitHubSHA256Sync` run the same
+writes, parts, usage files and a second computer against a SHA-256
+fixture; `TestGitHubObjectFormatFromHead` covers a server without the
+hash-algorithm endpoint, a rate limit on it and an unknown format, and
+`TestGitHubPartsListFormats` a list in each format, mixed or malformed.
 `TestGitHubNotBackup` covers backend-specific recovery
 advice when the repository holds an empty or foreign file.
 `TestGitHubCommitsAs` checks the author and committer of the Contents

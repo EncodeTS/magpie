@@ -44,7 +44,8 @@ func trayCardID(q provider.SubscriptionQuota) string { return provider.QuotaCard
 
 // trayWindows are the windows a card's text shows: those that stop the
 // account (not on-demand spending, nor one that counts a single model's
-// use), the shortest first where the vendor says how long they run. A card
+// use, nor a wallet, which has a balance and no share to say, #9606), the
+// shortest first where the vendor says how long they run. A card
 // with none of those shows what it has in their place (trayShared, then
 // trayModels): Antigravity reports only its pools, which routing sets
 // aside, and its models' own windows, and its card was left out of the
@@ -52,7 +53,7 @@ func trayCardID(q provider.SubscriptionQuota) string { return provider.QuotaCard
 func trayWindows(q provider.SubscriptionQuota) []provider.QuotaWindow {
 	var ws []provider.QuotaWindow
 	for _, w := range q.Windows {
-		if !w.Aside && w.Model == "" {
+		if !w.Aside && w.Model == "" && w.Balance == nil {
 			ws = append(ws, w)
 		}
 	}
@@ -307,11 +308,22 @@ func trayCardText(lang string, q provider.SubscriptionQuota, now time.Time, left
 		return "", q.Name + ": " + q.Error
 	}
 	ws := trayWindows(q)
+	wallets, figures := trayWallets(lang, q)
 	if len(ws) == 0 {
-		if q.Balance == "" {
+		if q.Balance != "" {
+			// the card's own balance first, its wallets under it (#9606)
+			tip := q.Name + " · " + q.Balance
+			if len(wallets) > 0 {
+				tip += "\n" + strings.Join(wallets, "\n")
+			}
+			return q.Balance, tip + trayAsOf(lang, q)
+		}
+		if !slices.ContainsFunc(q.Windows, func(w provider.QuotaWindow) bool { return w.Balance != nil && !w.Aside }) {
 			return "", ""
 		}
-		return q.Balance, q.Name + " · " + q.Balance + trayAsOf(lang, q)
+		// a card of wallets alone (SuperMagic's points): what is left on
+		// them, as its card says it, and no share (#9606)
+		return strings.Join(figures, " · "), q.Name + "\n" + strings.Join(wallets, "\n") + trayAsOf(lang, q)
 	}
 	readAt := now
 	if q.ReadAt != nil && !q.ReadAt.After(now) {
@@ -369,19 +381,38 @@ func trayCardText(lang string, q provider.SubscriptionQuota, now time.Time, left
 		}
 		long = append(long, line)
 	}
-	// a wallet beside the windows (Kimi Code's booster, "Extra usage"):
-	// what is left on it, as the card's line under its rings says it
+	long = append(long, wallets...)
+	return strings.Join(short, " · "), q.Name + "\n" + strings.Join(long, "\n") + trayAsOf(lang, q)
+}
+
+// trayWallets are a card's wallets (Kimi Code's booster, "Extra usage",
+// SuperMagic's points) as the tooltip says them, what is left on each as
+// the card's line under its rings says it, and the figure alone of each
+// one not set aside, for a card that has nothing else to show in the menu
+// bar.
+func trayWallets(lang string, q provider.SubscriptionQuota) (lines, figures []string) {
 	for _, w := range q.Windows {
 		if w.Balance == nil {
+			continue
+		}
+		if said := strings.TrimSpace(w.BalanceText); said != "" {
+			// in the plugin's own words, as its card says it (#9532)
+			lines = append(lines, trayWindowName(lang, w.Name)+" "+said)
+			if !w.Aside {
+				figures = append(figures, said)
+			}
 			continue
 		}
 		amt := strconv.FormatFloat(math.Round(*w.Balance*100)/100, 'f', -1, 64)
 		if u := pageWord(lang, w.Unit); u != "" {
 			amt += " " + u
 		}
-		long = append(long, trayWindowName(lang, w.Name)+" "+trayText(lang, "%s left", amt))
+		lines = append(lines, trayWindowName(lang, w.Name)+" "+trayText(lang, "%s left", amt))
+		if !w.Aside {
+			figures = append(figures, amt)
+		}
 	}
-	return strings.Join(short, " · "), q.Name + "\n" + strings.Join(long, "\n") + trayAsOf(lang, q)
+	return lines, figures
 }
 
 // trayPace is a window's Pace number as the Usage page writes it
@@ -805,6 +836,26 @@ func trayPick(cards []provider.SubscriptionQuota, ids []string, now time.Time) [
 // ("claude|*") rather than naming one: with several accounts, the one the
 // gateway is sending to is the one worth watching, whichever it is now.
 const trayInUse = "|*"
+
+// trayServedGap is the least time between two reads of the menu bar's
+// cards that another account answering starts. Under "rotate" or "usage"
+// nearly every answer is another account's (~3.4 a second with 12 in
+// flight), and each read put the image up again on the main thread
+// (4 to 11ms on mote), where every window's frames are committed: each
+// window hitched as requests ended (unscientific-9 on Discord).
+const trayServedGap = 2 * time.Second
+
+// trayServedWait says whether another account answering is to read the
+// cards again (run), only when one of ids follows the account in use, and
+// how long to wait first, since is how long ago they were last read: a
+// switch after a quiet spell is shown at once (#1516), a run of them once
+// every trayServedGap.
+func trayServedWait(ids []string, since time.Duration) (run bool, wait time.Duration) {
+	if !slices.ContainsFunc(ids, func(id string) bool { return strings.HasSuffix(id, trayInUse) }) {
+		return false, 0
+	}
+	return true, max(trayServedGap-since, 0)
+}
 
 // trayInUseAccount is the account of an agent's the gateway goes to first;
 // a var for tests.

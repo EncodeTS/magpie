@@ -90,6 +90,8 @@ type spendPlan struct {
 	// PlanQuotas): each of its calls is that card's, whatever key name
 	// it was logged under
 	sole map[string]bool
+	// owns is each provider's own model ids, read once (#8661)
+	owns map[string]func(string) string
 }
 
 // spendCandidate is whether w of card q is one whose spend is tried: no
@@ -97,7 +99,7 @@ type spendPlan struct {
 // only key), a reset clock or the log reaching back to its start, and
 // none of what makes a window's whole never told (holdsBounds).
 func spendCandidate(q provider.SubscriptionQuota, w provider.QuotaWindow, at time.Time, first time.Time) bool {
-	if q.Error != "" || q.From != "" || q.Balance != "" {
+	if q.Error != "" || q.From != "" || paidApart(q) {
 		return false
 	}
 	// a window counted in tokens is counted, not reckoned; one counted
@@ -141,6 +143,14 @@ func planSpends(qs []provider.SubscriptionQuota, now, first time.Time, hist func
 		at := readAtOf(q, now)
 		for j, w := range q.Windows {
 			if !spendCandidate(q, w, at, first) {
+				// a balance of its own beside its windows is why one that
+				// would be tried isn't, said as the holds say it: a key's
+				// card (ClinePass) tells no holds to say it for it
+				if bare := q; paidApart(q) {
+					if bare.Balance = ""; spendCandidate(bare, w, at, first) {
+						p.slots = append(p.slots, &spendWin{q: i, w: j, why: provider.SpendBalance})
+					}
+				}
 				continue
 			}
 			s := &spendWin{q: i, w: j, acct: q.Provider + "\x00" + strings.ToLower(q.User)}
@@ -289,7 +299,7 @@ func (p *spendPlan) see(qs []provider.SubscriptionQuota, r Record, priceOf func(
 			continue
 		}
 		ws := qs[s.q].Windows
-		if !ws[s.w].CountsIn(ws, r.Model) {
+		if !ws[s.w].CountsCall(ws, r.Model, p.ownOf(r.Provider)) {
 			continue
 		}
 		c := spendCall{at: r.Time, tokens: int64(r.Input + r.Output)}
@@ -298,6 +308,21 @@ func (p *spendPlan) see(qs []provider.SubscriptionQuota, r Record, priceOf func(
 		}
 		s.calls = append(s.calls, c)
 	}
+}
+
+// ownOf is the provider pid's own id of a model its calls are logged
+// by: a window names the vendor's id, a call the one the user lists it
+// by (#8661).
+func (p *spendPlan) ownOf(pid string) func(string) string {
+	if p.owns == nil {
+		p.owns = map[string]func(string) string{}
+	}
+	own := p.owns[pid]
+	if own == nil {
+		own = provider.OwnModelIDs(pid)
+		p.owns[pid] = own
+	}
+	return own
 }
 
 // apply is qs with each tried window's Spend, or why there is none; first

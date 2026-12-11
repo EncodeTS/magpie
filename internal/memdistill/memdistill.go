@@ -504,6 +504,10 @@ func run(ctx context.Context, st State, model, effort string, complete Complete,
 			continue
 		}
 		proj := memory.ProjectOf(s.Cwd)
+		// who said what is all keep needs of the transcript: taken now,
+		// the parts (megabytes for a long session) aren't held through
+		// the model call
+		w := said(tr)
 		reply, err := complete(ctx, model, effort, prompt, request(text, known(proj), proj))
 		if err != nil {
 			r.left++ // read again next time
@@ -514,7 +518,7 @@ func run(ctx context.Context, st State, model, effort string, complete Complete,
 		}
 		r.Read++
 		r.done[key(s)] = s.Last
-		r.Added += keep(parse(reply), s, proj, said(tr), st.Keep)
+		r.Added += keep(parse(reply), s, proj, w, st.Keep)
 	}
 	return r, nil
 }
@@ -766,6 +770,9 @@ func keep(fs []found, s sessions.Session, proj *memory.Project, their words, act
 			status = memory.Active
 		}
 		src := &memory.Source{Agent: s.Agent, Session: s.ID, Dir: s.Cwd, Quote: cut(strings.TrimSpace(f.Quote), 300), By: by}
+		if proj != nil {
+			src.Project = proj.Key
+		}
 		_, added, err := memory.Save(memory.Input{Text: &text, Kind: &kind, Scope: &scope, Why: &why, Status: &status}, memory.FromInferred, src, p)
 		if err == nil && added {
 			n++

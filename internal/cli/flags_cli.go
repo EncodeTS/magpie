@@ -30,10 +30,10 @@ func init() {
 		--follow --for --force --format --from --full --gateway --gone --help --home
 		--host --images --issuer --json --keep-data --keep-files --key --key-env --lan
 		--last --levels --limit --lines --local --max-chars --max-output --mirror
-		--model --models --multimodal --name --new --no-agent-settings --no-agents
+		--model --models --move-sign-ins --multimodal --name --new --no-agent-settings --no-agents
 		--no-backup --no-keys --no-library --no-mcp --no-open --no-provider-picks
 		--no-sign-ins --no-skills --no-tls --no-usage --no-web --off --only-picked
-		--out --output --over --owner --path --provider-picks --proxy --quiet
+		--out --output --over --owner --path --provider --provider-picks --proxy --quiet
 		--read-only --reasoning --reasoning-override --ref --refill --replace-edits
 		--repo --reset --seconds --sessions --settings --show-new --sign-ins --stdin
 		--stop --stop-at --text --tier --timeout --title --tls-cert --tls-key --to
@@ -81,7 +81,7 @@ func notFlags(words []string, what string) error {
 // in the library, and a provider's model edits (-id takes one out).
 func passesWords(args []string) bool {
 	switch args[0] {
-	case "mcp", "fast-tools", "claude-mcp-helper", claudetui.Command, codexrelay.Command,
+	case "mcp", "fast-tools", "claude-mcp-helper", claudetui.Command, claudetui.StatusCommand, codexrelay.Command,
 		"statusline", "tool", "tools", agent.DryRunArg:
 		return true
 	case "library", "lib":

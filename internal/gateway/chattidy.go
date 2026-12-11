@@ -5,7 +5,11 @@ import (
 	"cmp"
 	"encoding/json"
 	"slices"
+	"strconv"
 	"strings"
+	"unsafe"
+
+	"github.com/tidwall/gjson"
 )
 
 // chatTidy mends a Chat Completions stream relayed as it is. WorkBuddy's
@@ -93,15 +97,38 @@ import (
 // is no call; a null goes as it came, and a call whose name or arguments
 // hold something is one a client may still be reading.
 //
+// And on Copilot's stream (object), a chunk with a choices array and no
+// top-level object (#7115, #8298, yhdhaidong) is given
+// "object":"chat.completion.chunk": a strict Chat client refuses it
+// without. An object it has, a null too, goes as it came, and a line
+// given one and nothing else keeps the rest of its bytes. Other
+// vendors' streams go byte for byte, as they came.
+//
+// And a usage's magpie_searches, the web searches a plugin's vendor ran
+// in the reply (#9584), is told as magpie counted it (toldSearches): a
+// positive whole number goes as it came, one that counts none (0, a
+// negative) is left out, as a translated reply leaves it out (Usage.chat),
+// and any other value is told as the number searchTally read from it, so
+// a client billing on it reads what magpie booked.
+//
+// And a Chat plugin's top-level magpie_search card chunk (advertised via
+// magpie.searchCards) is stripped on Chat relay: a chunk carrying only
+// magpie_search (empty choices, no usage or error) is dropped together with
+// its trailing SSE blank separator line so the relayed stream has no stray
+// blank lines; one also carrying choices, usage, or error drops only the
+// magpie_search key.
+//
 // Lines pass whole, as they came, unless one has any of them.
 type chatTidy struct {
-	buf     []byte
-	ids     streamCallIDs
-	indexes streamCallIndexes
-	called  map[int]bool    // the choices that made a call
-	named   map[int]bool    // the choices with a call whose name a client reads
-	seen    map[[2]int]bool // the streamed calls, to know a first fragment
-	bad     map[[2]int]bool // the calls naming no function, with their later fragments
+	buf       []byte
+	ids       streamCallIDs
+	indexes   streamCallIndexes
+	called    map[int]bool    // the choices that made a call
+	named     map[int]bool    // the choices with a call whose name a client reads
+	seen      map[[2]int]bool // the streamed calls, to know a first fragment
+	bad       map[[2]int]bool // the calls naming no function, with their later fragments
+	object    bool            // a chunk with no object is given one: Copilot's stream
+	dropBlank bool            // drop the SSE blank separator line after a dropped magpie_search-only chunk
 }
 
 var (
@@ -113,6 +140,7 @@ var (
 	contentPartsSpace = []byte(`"content": [`)
 	toolCallsField    = []byte(`"tool_calls"`)
 	functionCallField = []byte(`"function_call":{`)
+	magpieSearchField = []byte(`"magpie_search"`)
 )
 
 // write takes what was read and gives back what to send on: every line
@@ -162,18 +190,47 @@ func needsTidy(line []byte) bool {
 		bodyHasBytes(line, contentParts) ||
 		bodyHasBytes(line, contentPartsSpace) ||
 		bodyHasBytes(line, toolCallsField) ||
-		bodyHasBytes(line, functionCallField)
+		bodyHasBytes(line, functionCallField) ||
+		bodyHasBytes(line, magpieSearchField)
 }
 
-// needs is needsTidy, a finish_reason once a choice made a call, and a
-// usage that may tell its cache in names OpenAI's clients don't read.
+// needs is needsTidy, a pending blank-line drop after a stripped
+// magpie_search-only chunk, a finish_reason once a choice made a call, a
+// usage that may tell its cache in names OpenAI's clients don't read, and
+// on Copilot's stream a chunk with no object, read last as it parses each
+// line.
 func (t *chatTidy) needs(b []byte) bool {
-	return needsTidy(b) || len(t.called) > 0 && bodyHasBytes(b, finishReasonField) || mayMendUsage(b)
+	return t.dropBlank || needsTidy(b) || len(t.called) > 0 && bodyHasBytes(b, finishReasonField) || mayMendUsage(b) || t.object && missingChatObject(b)
+}
+
+var choicesField = []byte(`"choices"`)
+
+// missingChatObject is whether any data line of b is a chunk with a
+// choices array and no top-level object: each line is read, so one with
+// its object in the same read doesn't hide a neighbour without (#8298).
+func missingChatObject(b []byte) bool {
+	if !bytes.Contains(b, choicesField) {
+		return false
+	}
+	for len(b) > 0 {
+		line, rest, _ := bytes.Cut(b, []byte("\n"))
+		b = rest
+		data, ok := bytes.CutPrefix(line, []byte("data:"))
+		if !ok || !bytes.Contains(data, choicesField) {
+			continue
+		}
+		chunk := gjson.ParseBytes(data)
+		if !chunk.Get("object").Exists() && chunk.Get("choices").IsArray() {
+			return true
+		}
+	}
+	return false
 }
 
 var (
-	usageField        = []byte(`"usage"`)
-	cachedTokensField = []byte(`"cached_tokens"`)
+	usageField          = []byte(`"usage"`)
+	magpieSearchesField = []byte(`"magpie_searches"`)
+	cachedTokensField   = []byte(`"cached_tokens"`)
 	// the names other than OpenAI's that cUsage reads a cache in
 	otherCacheFields = [][]byte{[]byte(`"prompt_cache_hit_tokens"`), []byte(`"num_cached_tokens"`),
 		[]byte(`"cache_read_input_tokens"`), []byte(`"cache_creation_input_tokens"`)}
@@ -182,11 +239,15 @@ var (
 // mayMendUsage reports whether b has a usage that may tell its cache in
 // names other than OpenAI's, which openAIUsage may have to tell again:
 // DeepSeek's, Mistral's or Anthropic's, or Moonshot's top-level cached_tokens beside
-// prompt_tokens_details' own. A usage in OpenAI's names alone, every
-// OpenAI reply, is left unread.
+// prompt_tokens_details' own; or a magpie_searches toldSearches may tell
+// again. A usage in OpenAI's names alone, every OpenAI reply, is left
+// unread.
 func mayMendUsage(b []byte) bool {
 	if !bodyHasBytes(b, usageField) {
 		return false
+	}
+	if bodyHasBytes(b, magpieSearchesField) {
+		return true // toldSearches
 	}
 	for _, f := range otherCacheFields {
 		if bodyHasBytes(b, f) {
@@ -194,6 +255,48 @@ func mayMendUsage(b []byte) bool {
 		}
 	}
 	return bytes.Count(b, cachedTokensField) > 1
+}
+
+// tidyUsage is a relayed Chat usage mended: its cache told in OpenAI's
+// names (openAIUsage) and its search count as magpie counted it
+// (toldSearches).
+func tidyUsage(raw json.RawMessage) (json.RawMessage, bool) {
+	out, mended := openAIUsage(raw)
+	out, told := toldSearches(out)
+	return out, mended || told
+}
+
+// toldSearches is a relayed Chat usage whose magpie_searches is told as
+// searchTally counts it (#9584): left as it came when it is a positive
+// whole number, the plugin's own count; left out when it counts none, as
+// Usage.chat leaves it out at zero; otherwise the number searchTally read
+// from it. It is never added to: the plugin's count is the reply's.
+func toldSearches(raw json.RawMessage) (json.RawMessage, bool) {
+	if !bodyHasBytes(raw, magpieSearchesField) {
+		return raw, false
+	}
+	v := gjson.GetBytes(raw, "magpie_searches")
+	if !v.Exists() {
+		return raw, false
+	}
+	n := v.Int() // as searchTally reads it
+	if n > 0 && v.Type == gjson.Number && v.Raw == strconv.FormatInt(n, 10) {
+		return raw, false
+	}
+	var m map[string]json.RawMessage
+	if decodeJSON(raw, &m) != nil || m == nil {
+		return raw, false
+	}
+	if n > 0 {
+		m["magpie_searches"], _ = marshalPlain(n)
+	} else {
+		delete(m, "magpie_searches")
+	}
+	out, err := marshalPlain(m)
+	if err != nil {
+		return raw, false
+	}
+	return out, true
 }
 
 // openAIUsage is a Chat usage whose cache cUsage reads in names other than
@@ -251,6 +354,12 @@ var finishReasonField = []byte(`"finish_reason"`)
 func tidyLine(line []byte) []byte { return (&chatTidy{}).line(line) }
 
 func (t *chatTidy) line(line []byte) []byte {
+	if t.dropBlank {
+		t.dropBlank = false
+		if len(bytes.TrimRight(line, "\r\n")) == 0 {
+			return nil
+		}
+	}
 	if !t.needs(line) {
 		return line
 	}
@@ -264,16 +373,31 @@ func (t *chatTidy) line(line []byte) []byte {
 	if decodeJSON(data, &chunk) != nil || chunk == nil {
 		return line
 	}
+	searchMended := false
+	if _, ok := chunk["magpie_search"]; ok {
+		delete(chunk, "magpie_search")
+		searchMended = true
+	}
+	objectMended := false
+	if _, ok := chunk["object"]; !ok && t.object {
+		if cs := bytes.TrimSpace(chunk["choices"]); len(cs) > 0 && cs[0] == '[' {
+			chunk["object"], objectMended = json.RawMessage(`"chat.completion.chunk"`), true
+		}
+	}
 	usageMended := false
 	if raw, ok := chunk["usage"]; ok {
-		chunk["usage"], usageMended = openAIUsage(raw)
+		chunk["usage"], usageMended = tidyUsage(raw)
 	}
 	var choices []map[string]json.RawMessage
 	if decodeJSON(chunk["choices"], &choices) != nil {
 		choices = nil
-		if !usageMended {
+		if !usageMended && !objectMended && !searchMended {
 			return line
 		}
+	}
+	if searchMended && len(choices) == 0 && !nonNullMember(chunk, "usage") && !nonNullMember(chunk, "error") {
+		t.dropBlank = true
+		return nil
 	}
 	changed := false
 	for k, c := range choices {
@@ -367,7 +491,12 @@ func (t *chatTidy) line(line []byte) []byte {
 			}
 		}
 	}
-	if !changed && !usageMended {
+	if !changed && !usageMended && !searchMended {
+		if objectMended {
+			// the object goes in first, the rest of the line as it came
+			i := bytes.IndexByte(line, '{')
+			return slices.Concat(line[:i+1], []byte(`"object":"chat.completion.chunk",`), line[i+1:])
+		}
 		return line
 	}
 	if changed {
@@ -378,6 +507,15 @@ func (t *chatTidy) line(line []byte) []byte {
 		return line
 	}
 	return append(append([]byte("data: "), nb...), end...)
+}
+
+func nonNullMember(m map[string]json.RawMessage, k string) bool {
+	raw, ok := m[k]
+	if !ok {
+		return false
+	}
+	s := bytes.TrimSpace(raw)
+	return len(s) > 0 && !bytes.Equal(s, []byte("null"))
 }
 
 // emptyFunctionCall reports whether raw is a legacy function_call
@@ -722,21 +860,26 @@ func (t *chatWhole) flush() []byte {
 	b := t.buf
 	t.buf = nil
 	parts := bodyHasBytes(b, contentParts) || bodyHasBytes(b, contentPartsSpace)
-	if !parts && !mayWriteCalls(b, t.names) && !bodyHasBytes(b, toolCallsField) && !mayMendUsage(b) {
+	if !parts && !mayWriteCalls(b, t.names) && !bodyHasBytes(b, toolCallsField) && !mayMendUsage(b) && !bodyHasBytes(b, magpieSearchField) {
 		return b
 	}
 	var reply map[string]json.RawMessage
 	if decodeJSON(b, &reply) != nil || reply == nil {
 		return b
 	}
+	searchMended := false
+	if _, ok := reply["magpie_search"]; ok {
+		delete(reply, "magpie_search")
+		searchMended = true
+	}
 	usageMended := false
 	if raw, ok := reply["usage"]; ok {
-		reply["usage"], usageMended = openAIUsage(raw)
+		reply["usage"], usageMended = tidyUsage(raw)
 	}
 	var choices []map[string]json.RawMessage
 	if decodeJSON(reply["choices"], &choices) != nil {
 		choices = nil
-		if !usageMended {
+		if !usageMended && !searchMended {
 			return b
 		}
 	}
@@ -777,7 +920,7 @@ func (t *chatWhole) flush() []byte {
 		c["message"], _ = marshalPlain(msg)
 		changed = true
 	}
-	if !changed && !usageMended {
+	if !changed && !usageMended && !searchMended {
 		return b
 	}
 	if changed {
@@ -802,19 +945,30 @@ var messageReasoning = []string{"reasoning_content", "reasoning", "reasoning_tex
 // reasoning_content, else reasoning, else reasoning_text, else
 // reasoning_details' text.
 func reasoningText(m map[string]json.RawMessage) string {
-	for _, f := range messageReasoning[:3] {
+	return chatReasoning(m["reasoning_content"], m["reasoning"], m["reasoning_text"], m["reasoning_details"])
+}
+
+// chatReasoning is reasoningText of a message's four fields as they are,
+// with no map to make for each assistant turn a parse reads, and a field
+// the message hasn't is passed over, not handed to encoding/json to fail
+// on as empty (an error made for each).
+func chatReasoning(content, reasoning, text, details json.RawMessage) string {
+	for _, raw := range [...]json.RawMessage{content, reasoning, text} {
 		var s string
-		if decodeJSON(m[f], &s) == nil && s != "" {
+		if len(raw) > 0 && decodeJSON(raw, &s) == nil && s != "" {
 			return s
 		}
 	}
-	var details []struct {
+	if len(details) == 0 {
+		return ""
+	}
+	var parts []struct {
 		Text    string `json:"text"`
 		Summary string `json:"summary"`
 	}
-	decodeJSON(m["reasoning_details"], &details)
+	decodeJSON(details, &parts)
 	var b strings.Builder
-	for _, d := range details {
+	for _, d := range parts {
 		if d.Text != "" {
 			b.WriteString(d.Text)
 		} else {
@@ -935,18 +1089,26 @@ func anySilentAssistant(msgs json.RawMessage) bool {
 		if el[0] != '{' {
 			return true
 		}
-		assistant, said := false, false
+		assistant, said, called := false, false, false
 		eachMember(el, func(key, val []byte) bool {
 			switch {
 			case jsonStringIs(key, "role"):
 				assistant = jsonStringIs(val, "assistant")
 			case jsonStringIs(key, "content"):
 				said = textSaysSomething(val)
+			case jsonStringIs(key, "tool_calls"):
+				// anything but null or an empty list, as silentAssistant
+				// reads it; a key given twice is read at its last, as
+				// the map it decodes into keeps it
+				called = !bytes.Equal(val, jsonNull) && !(val[0] == '[' && val[skipJSONSpace(val, 1)] == ']')
 			}
 			return true
 		})
-		if !assistant || said {
-			return true // a turn with text in it is never left out
+		if !assistant || said || called {
+			// a turn with text or calls in it is never left out: most
+			// assistant turns are only calls, whose arguments were
+			// decoded whole to see that
+			return true
 		}
 		dec := json.NewDecoder(bytes.NewReader(el))
 		dec.UseNumber()
@@ -1063,12 +1225,46 @@ func editMessages(body []byte, fields []string, edit func(m map[string]json.RawM
 	if !changed {
 		return body
 	}
+	// the messages written once into a copy of body, every other byte as
+	// it came: encoding the list and then the whole body again, each value
+	// compacted on the way, was three copies of a conversation on every
+	// request of a Gemini agent (~2.4% of all a busy gateway allocated)
+	if at, ok := offsetIn(body, q["messages"]); ok {
+		n := len(body) - len(q["messages"]) + 2
+		for _, m := range msgs {
+			n += len(m) + 1
+		}
+		out := make([]byte, 0, n)
+		out = append(out, body[:at]...)
+		out = append(out, '[')
+		for i, m := range msgs {
+			if i > 0 {
+				out = append(out, ',')
+			}
+			out = append(out, m...)
+		}
+		out = append(out, ']')
+		return append(out, body[at+len(q["messages"]):]...)
+	}
 	q["messages"], _ = marshalPlain(msgs)
 	nb, err := marshalPlain(q)
 	if err != nil {
 		return body
 	}
 	return nb
+}
+
+// offsetIn is where inner, a slice of outer's bytes, starts in it.
+func offsetIn(outer, inner []byte) (int, bool) {
+	if len(inner) == 0 || len(outer) == 0 {
+		return 0, false
+	}
+	o := uintptr(unsafe.Pointer(unsafe.SliceData(outer)))
+	p := uintptr(unsafe.Pointer(unsafe.SliceData(inner)))
+	if p < o || p+uintptr(len(inner)) > o+uintptr(len(outer)) {
+		return 0, false
+	}
+	return int(p - o), true
 }
 
 // withoutMessageFields leaves fields out of every message of a Chat

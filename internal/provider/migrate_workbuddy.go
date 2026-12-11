@@ -16,7 +16,7 @@ func init() {
 	for _, w := range []*wbSite{wbCN, wbAI} {
 		movers[w.id] = &mover{
 			pkg:    "@magpie-community/opencode-workbuddy-auth",
-			min:    "0.2.58", // 0.2.58: glm-5.4 and other models /v3/config says take images get them (plugins#2108); 0.2.57 reads usage.jsonl once for every account, so many accounts no longer take magpie-bun past 2.5GB (plugins#2114); the reasons for earlier mins are in this line's git history
+			min:    "0.2.68", // 0.2.68: a custom model's chat goes without X-Agent-Intent too, as the CLI's does (plugins#2320); 0.2.67: chats carry X-Private-Data: true, as WorkBuddy's CLI 2.181.0 sends it when the user's data is not used to optimize models; none on a custom model's chat, the model list or usage (plugins#2313); 0.2.66: chats carry the current desktop apps' client headers (WorkBuddy 5.12.3, WorkBuddy AI 5.12.4, CLI 2.181.0, openai 7.39.0), read from the vendor's own builds (plugins#2312); 0.2.63: a renewal a request makes is made under magpie's renewal lock (client.auth.lock), so two plugin hosts no longer spend one refresh token and get the sign-in revoked (12153; plugins#332, plugins#2156, #8763); the reasons for earlier mins are in this line's git history
 			agents: []string{w.id},
 			out: func() ([]Moving, error) {
 				var out []Moving

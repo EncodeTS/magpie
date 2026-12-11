@@ -13,6 +13,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { recordNavigationErrors } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const KILO = "@magpie-community/agent-kilo", S1 = "@magpie-community/tools-search1api";
@@ -63,7 +64,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         page.setDefaultTimeout(5000);
         page.setDefaultNavigationTimeout(60000);
         const errors = [], asked = [];
-        page.on("pageerror", (e) => errors.push(e.message));
+        recordNavigationErrors(page, engine, errors);
         await page.route("**/*", server(lang, asked));
         await page.goto("http://magpie.test/?view=plugins");
         const card = (pkg) => page.locator(`#view-plugins .pm-card[data-pkg="${pkg}"] .pm-logo`);
@@ -78,7 +79,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await card(KILO).waitFor();
         await into(card(KILO));
         // the kept picture, drawn
-        assert.equal(await card(KILO).locator("img").getAttribute("src"), "/api/icons/kilo.png");
+        assert.equal(await card(KILO).locator("img").evaluate((i) => i.src.slice(location.origin.length)), "/api/icons/kilo.png");
         await page.waitForFunction((pkg) => document.querySelector(`#view-plugins .pm-card[data-pkg="${pkg}"] .pm-logo img`)?.naturalWidth > 0, KILO);
         // a URL: the cube at once, nothing asked for it
         await into(card(S1));
@@ -102,7 +103,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.goto("http://magpie.test/?view=plugins");
         await page.locator(`#view-plugins .pm-card[data-pkg="${KILO}"] .pm-name`).first().click();
         await dlg.waitFor();
-        assert.equal(await dlg.locator(".pm-dhead .pm-logo img").getAttribute("src"), "/api/icons/kilo.png");
+        assert.equal(await dlg.locator(".pm-dhead .pm-logo img").evaluate((i) => i.src.slice(location.origin.length)), "/api/icons/kilo.png");
 
         await page.waitForTimeout(0);
         const wrong = asked.filter((u) => !u.startsWith("http://magpie.test/") || /\/icons\/.*(https?:|s1\.dev)/.test(decodeURIComponent(u)));

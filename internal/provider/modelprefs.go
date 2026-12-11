@@ -853,6 +853,46 @@ func setModelSame(ref, same string) (bool, error) {
 	return true, nil
 }
 
+// SetPriceLike says a model from any provider costs what another model's
+// maker sells it at: the Usage page's Set price… for a model a relay
+// renamed, which no list prices (Kelen_Yc on X: gemini-4-neon-cc-format,
+// claude-opus-5-5-medium-thinking). It is kept as the model's "same as"
+// at its "*/" key (settings' ModelSameAs, PriceLikeIn) and read last, after
+// a price the user set and every list price (SamePriceIn), so it never
+// stands over one; the price follows the maker's when that changes. ""
+// takes it away. like must be a model whose maker's price magpie knows.
+func SetPriceLike(model, like string) error {
+	model, like = strings.TrimSpace(model), strings.TrimSpace(like)
+	if model == "" || strings.HasPrefix(model, settings.AnyProvider) {
+		return errors.New("name one model")
+	}
+	if len([]rune(like)) > 80 {
+		return errors.New("the model a model is priced like is at most 80 characters")
+	}
+	if like != "" {
+		if sameModel(like) == sameModel(model) {
+			return fmt.Errorf("%s can't be priced like itself", model)
+		}
+		if _, ok := MakerPrice(like); !ok {
+			return fmt.Errorf("no maker's price is known for %q", like)
+		}
+	}
+	s := settings.Load()
+	key := AnyPriceKey(model)
+	if s.ModelSameAs[key] == like {
+		return nil
+	}
+	if like == "" {
+		delete(s.ModelSameAs, key)
+	} else {
+		if s.ModelSameAs == nil {
+			s.ModelSameAs = map[string]string{}
+		}
+		s.ModelSameAs[key] = like
+	}
+	return settings.Save(s)
+}
+
 // ImageOverride is the user's answer for whether pid's model takes images.
 func ImageOverride(pid, model string) (bool, bool) {
 	return ImageOverrideIn(settings.Shared(), pid, model)
@@ -1396,13 +1436,26 @@ func SetCodexAsyncCompact(on bool, percent int) error {
 }
 
 // SetFullContext turns settings.FullContext on or off: Codex and Claude
-// Code are told a model's whole window, or the working one, again.
+// Code are told a model's whole window, or the working one, again. Either
+// way Default window (settings.DefaultWindow) is off.
 func SetFullContext(on bool) error {
+	return setWholeWindow(on, false)
+}
+
+// SetDefaultWindow has Codex, Claude Code and Grok Build told each model
+// the window its list gives by default, with no working window over it and
+// not the most it takes (settings.DefaultWindow): Long conversations'
+// Default window.
+func SetDefaultWindow() error {
+	return setWholeWindow(true, true)
+}
+
+func setWholeWindow(on, listed bool) error {
 	s := settings.Load()
-	if s.FullContext == on {
+	if s.FullContext == on && s.DefaultWindow == listed {
 		return nil
 	}
-	s.FullContext = on
+	s.FullContext, s.DefaultWindow = on, listed
 	if err := settings.Save(s); err != nil {
 		return err
 	}
@@ -1437,8 +1490,12 @@ func EffortsOf(m catalog.Model) []string { return effortsOf(m) }
 // serves reports whether model is one of the provider's, listed or exposed:
 // a name given to a model it doesn't have would never be shown.
 func (p Provider) serves(model string) bool {
-	has := func(m catalog.Model) bool { return m.ID == model }
-	return slices.ContainsFunc(p.Available(), has) || slices.ContainsFunc(p.Exposed(), has)
+	avail := p.Available() // read once: Exposed would read it again
+	if _, ok := modelOf(avail, model); ok {
+		return true
+	}
+	_, ok := modelOf(p.ExposedOf(avail), model)
+	return ok
 }
 
 // ServesModel is whether the provider really serves model, listed or

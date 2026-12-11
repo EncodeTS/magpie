@@ -24,6 +24,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/yetone/magpie/internal/lazyre"
 )
 
 // specAgents are the agents that drop a skill whose SKILL.md names it
@@ -150,10 +152,94 @@ func (l *Library) agentNames() map[string]string {
 // own isn't one t (or an agent reading that folder too) takes; "" when it
 // goes as it is.
 func (l *Library) nameIn(t *Target, sharers []string, name string) string {
-	if !specNamed(t, sharers) {
-		return ""
+	if specNamed(t, sharers) {
+		return l.agentNames()[name]
 	}
-	return l.agentNames()[name]
+	if as := l.nameFor(t.Agent.ID, name); as != "" {
+		return as
+	}
+	for _, id := range sharers {
+		if as := l.nameFor(id, name); as != "" {
+			return as
+		}
+	}
+	return ""
+}
+
+// nameFor gives a skill a name only when id would drop the one it has.
+// Gemini, Kimi Code, Qwen, Goose and Alma require a name but accept its
+// spelling, so a missing one takes the library's folder name (#9119).
+// Goose's shared folder is also read by Crush, which requires that match.
+func (l *Library) nameFor(id, name string) string {
+	if strings.HasPrefix(id, "crush@") {
+		id = "crush"
+	}
+	if specAgents[id] {
+		return l.agentNames()[name]
+	}
+	switch id {
+	case "crush":
+		m, ok := readMeta(skillDir(name))
+		if ok && m.FrontmatterError == "" && hasFront(filepath.Join(skillDir(name), "SKILL.md")) &&
+			(!crushNameOK(m.Name) || !strings.EqualFold(m.Name, crushFolder(name))) {
+			return crushFolder(name)
+		}
+	case "juggler":
+		// a name line that isn't its folder's is a skill Juggler lists with
+		// an error and won't load (jugglerFolder): it names the folder
+		m, ok := readMeta(skillDir(name))
+		if ok && m.FrontmatterError == "" && m.Name != "" && m.Name != jugglerFolder(name) &&
+			hasFront(filepath.Join(skillDir(name), "SKILL.md")) {
+			return jugglerFolder(name)
+		}
+	case "gemini", "kimi", "qwen", "goose", "alma":
+		m, ok := readMeta(skillDir(name))
+		if ok && m.Name == "" && m.FrontmatterError == "" && hasFront(filepath.Join(skillDir(name), "SKILL.md")) {
+			return name
+		}
+	}
+	return ""
+}
+
+var crushNamePattern = lazyre.New(`^[a-zA-Z0-9]+(-[a-zA-Z0-9]+)*$`)
+
+func crushNameOK(name string) bool {
+	return len(name) <= 64 && crushNamePattern.MatchString(name)
+}
+
+// Crush requires the name and folder to match, ignoring case (Crush
+// 23a91682b0, internal/skills/skills.go, Validate). Invalid folder names
+// get a stable tag so pdf_tools and pdf-tools keep separate copies.
+func crushFolder(name string) string {
+	if crushNameOK(name) {
+		return name
+	}
+	return taggedName(specName(name), name)
+}
+
+// Juggler lists a skill whose folder's name isn't the spec's, or whose
+// SKILL.md names it otherwise, with an error and won't load it
+// (discoverSkills and ValidSkillName in cmd/juggler/core/skills.go,
+// juggler-ai/juggler v0.8.5): a library name the spec doesn't take gets a
+// folder that it does, tagged as Crush's is.
+func jugglerFolder(name string) string {
+	if specOK(name) {
+		return name
+	}
+	return taggedName(specName(name), name)
+}
+
+// skillPath is the agent's entry for the library name, including Crush's
+// and Juggler's matching folder, and Hermes's in a category folder
+// (skill_nested.go). Applied keeps the library name for edits and removal.
+func skillPath(t *Target, name string) string {
+	switch baseID(t) {
+	case "crush":
+		name = crushFolder(name)
+	case "juggler":
+		name = jugglerFolder(name)
+	}
+	return skillEntry(t, name)
 }
 
 // hasFront is whether the SKILL.md at p opens with front matter.

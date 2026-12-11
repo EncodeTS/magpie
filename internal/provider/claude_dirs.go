@@ -297,6 +297,9 @@ func claudeSavedDir(user string) (string, error) {
 	if i < 0 {
 		return "", fmt.Errorf("no saved claude account %q", user)
 	}
+	if ls[i].Held && ClaudeIsolated() {
+		return "", errors.New(claudeIsolatedLapse)
+	}
 	if ls[i].Held {
 		// Claude Code's own, though a read just now found it signed in to
 		// none (claudeSignInUnsure): put here too, a second Claude Code
@@ -513,6 +516,8 @@ func syncClaudeDir(l *savedLogin) (has, changed bool, err error) {
 // directory's profile.
 func takeClaudeDir(l *savedLogin, c claudeCredentials) (bool, error) {
 	plan := l.Plan
+	var profile json.RawMessage
+	profileChanged := false
 	if c.OAuth.SubscriptionType != "" {
 		var acct map[string]any
 		if len(l.Profile) > 0 {
@@ -520,10 +525,23 @@ func takeClaudeDir(l *savedLogin, c claudeCredentials) (bool, error) {
 		}
 		// the profile Claude Code keeps in the account's own directory,
 		// which it read with this sign-in, when it names a plan
-		if d := claudeDirAccount(claudeAccountDir(l.User)); claudeShownPlan(d) != "" {
-			acct = d
+		// or its organization's Max tier: kept as the login's profile,
+		// so the plan holds when the logins are read again (#8150)
+		if d := claudeDirAccount(claudeAccountDir(l.User)); d != nil {
+			maxTier := claudeProfileTier(d, l.User) != ""
+			if claudeShownPlan(d) != "" || maxTier {
+				acct = d
+			}
+			if maxTier {
+				profile, _ = json.Marshal(d)
+				profileChanged = !bytes.Equal(profile, l.Profile)
+			}
 		}
-		plan = claudePlanShown(c.OAuth.SubscriptionType, c.OAuth.RateLimitTier, claudeShownPlan(acct))
+		tier := c.OAuth.RateLimitTier
+		if profileTier := claudeProfileTier(acct, l.User); profileTier != "" {
+			tier = profileTier
+		}
+		plan = claudePlanShown(c.OAuth.SubscriptionType, tier, claudeShownPlan(acct))
 		if claudeUltraSince(plan, acct) && claudeProfileIs(acct, l.User) {
 			plan = "ultra"
 		}
@@ -531,7 +549,7 @@ func takeClaudeDir(l *savedLogin, c claudeCredentials) (bool, error) {
 	old, ok := parseClaudeCredentials(l.Auth)
 	renewed := !ok || old.OAuth.AccessToken != c.OAuth.AccessToken || old.OAuth.RefreshToken != c.OAuth.RefreshToken
 	if !renewed && old.OAuth.SubscriptionType == c.OAuth.SubscriptionType &&
-		old.OAuth.RateLimitTier == c.OAuth.RateLimitTier && plan == l.Plan {
+		old.OAuth.RateLimitTier == c.OAuth.RateLimitTier && plan == l.Plan && !profileChanged {
 		return false, nil
 	}
 	b, err := c.marshal()
@@ -539,6 +557,9 @@ func takeClaudeDir(l *savedLogin, c claudeCredentials) (bool, error) {
 		return false, err
 	}
 	l.Auth, l.Plan = b, plan
+	if profileChanged {
+		l.Profile = profile
+	}
 	if renewed {
 		l.Renewed = time.Now().UTC().Truncate(time.Second)
 		l.Lapsed, l.Refused = "", ""
@@ -577,8 +598,12 @@ func claudeDirAccount(dir string) map[string]any {
 func claudeStandIn(ls []savedLogin) string {
 	user, best := "", -1
 	var seen time.Time
+	// kept apart from Claude Code (claude_isolated.go) the order says which
+	// account is first, the earlier of two alike; the account Claude Code
+	// held is one more signed out
+	apart := ClaudeIsolated()
 	for _, l := range ls {
-		if l.Agent != "claude" || l.Held || l.Lapsed != "" && l.Refused == "" {
+		if l.Agent != "claude" || l.Held && !apart || l.Lapsed != "" && l.Refused == "" && !(apart && l.Held) {
 			continue
 		}
 		rank := 0
@@ -588,7 +613,7 @@ func claudeStandIn(ls []savedLogin) string {
 				rank++
 			}
 		}
-		if rank > best || rank == best && l.Seen.After(seen) {
+		if rank > best || rank == best && !apart && l.Seen.After(seen) {
 			user, seen, best = l.User, l.Seen, rank
 		}
 	}
@@ -611,8 +636,9 @@ func claudeListed(ls []savedLogin) string {
 	}
 	user := ""
 	var seen time.Time
+	apart := ClaudeIsolated()
 	for _, l := range ls {
-		if l.Agent == "claude" && !l.Held && claudeSignedOut(l) != "" && (user == "" || l.Seen.After(seen)) {
+		if l.Agent == "claude" && (!l.Held || apart) && claudeSignedOut(l) != "" && (user == "" || l.Seen.After(seen)) {
 			user, seen = l.User, l.Seen
 		}
 	}
@@ -656,7 +682,7 @@ var claudeUnsure struct {
 // lapsed (claudeLoggedOut) nor run elsewhere (claudeSavedDir). A sign-in in
 // the Mac's keychain is read whole or not at all, and is left as it was.
 func claudeSignInUnsure() bool {
-	if settings.AccountDiscoveryOff() || claudeKeychain {
+	if settings.AccountDiscoveryOff() || claudeKeychain || ClaudeIsolated() {
 		return false
 	}
 	unread := claudeSignInUnread()
@@ -747,6 +773,9 @@ func claudeLoggedOut(ls []savedLogin) bool {
 // (claudeLoggedOut), or Anthropic refused the credential it has now
 // (claude_auth.go) — a refusal of an earlier one says nothing of it.
 func claudeSignedOut(l savedLogin) string {
+	if l.Held && ClaudeIsolated() {
+		return claudeIsolatedLapse
+	}
 	if l.Lapsed != "" && (l.Refused == "" || l.Refused == claudeLoginVersion(l)) {
 		if l.Lapsed == legacyClaudeLogoutLapse {
 			return claudeLogoutLapse

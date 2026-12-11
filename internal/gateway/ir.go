@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/yetone/magpie/internal/catalog"
 )
@@ -32,6 +33,18 @@ const (
 	// (advisor_serve.go): ID the call's, Text the advice, or Name an
 	// error_code and nothing in Text
 	Advice Kind = "advisor"
+	// Fetch is a page magpie's web_fetch read for the model in a Claude
+	// subscription's search turn (search_fetch_card.go): Text the call's
+	// input as JSON (the URL, and the offset and max_chars of a piece),
+	// Hits the page read (its title, the URL it was read
+	// from, the start of its text in Cited), or Name an error_code
+	Fetch Kind = "web_fetch"
+	// ServerBlock is an upstream server-tool block (Anthropic's
+	// server_tool_use, web_search_tool_result, web_fetch_tool_result) kept
+	// verbatim in Sealed (with SealedBy == sealAnthropic) so multi-round
+	// translated turns and DeepSeek follow-ups replay it to the same
+	// Anthropic API without dropping encrypted_content or signature.
+	ServerBlock Kind = "server_block"
 )
 
 // Part is one block of a message.
@@ -289,6 +302,13 @@ type Request struct {
 	// relay speaking Messages may turn one away, so to any other it is
 	// told of in words.
 	audioOn bool
+	// serverBlocks is set on a request built for DeepSeek's own Anthropic
+	// API (isDeepSeekOwnAnthropic): the search and fetch blocks its server
+	// tools wrote in an earlier round (ServerBlock) go back to it as they
+	// came. Nothing says another vendor or relay speaking Messages takes
+	// blocks of a tool it didn't run, so to any other they are left out, as
+	// they were before #9689.
+	serverBlocks bool
 	// signer, on a request built for chat completions, is the provider
 	// it goes to: a tool call's Gemini signature that provider gave goes
 	// back to it in extra_content, whatever its host (buildChat)
@@ -345,6 +365,9 @@ type Request struct {
 	ThinkOff  bool
 	Parallel  *bool // parallel tool calls allowed
 	WebSearch bool  // the client offered its provider's own web search
+	// WebSearchScoped is set when the client's web_search tool named
+	// allowed_domains or blocked_domains (search_deepseek.go).
+	WebSearchScoped bool
 	// GoogleTools are Gemini's own tools other than googleSearch (which
 	// is WebSearch) that the client offered, each one tool object as
 	// Google spells it — {"urlContext":{}}, {"codeExecution":{}},
@@ -479,10 +502,12 @@ type Request struct {
 	// arguments reach the client with the stitched CR dropped
 	// (tool_args_cr.go).
 	CR bool
-	// Free is, for a Gemini model, where each tool's objects of any
-	// fields are, by the tool's name: sent to it as JSON text, they
-	// reach the client read back (gemini_free_objects.go, #7363).
-	Free map[string][][]string
+	// Free is, for a Gemini model, each tool's free objects and untyped
+	// values, by its name: sent as JSON text, they reach the client read
+	// back with their original value kind (gemini_free_objects.go, #7363,
+	// #9073). nil once the reply comes from Gemini's own API or Code Assist,
+	// which are sent the schema whole.
+	Free map[string][]freeArgPath
 }
 
 // nsTool is a tool as a Responses client knows it: by its namespace and its
@@ -529,6 +554,14 @@ const (
 	// KAdvice: Claude Code's advisor run by magpie (advisor_serve.go), ID
 	// the call's, Text the advice, or Code its error_code
 	KAdvice
+	// KFetch: a page magpie's web_fetch read for the model
+	// (search_fetch_card.go), Text the call's input as JSON (the URL, and
+	// the offset and max_chars of a piece), Hits the page read,
+	// or Code its error_code
+	KFetch
+	// KServerBlock: raw upstream server-tool block JSON (Text) from API Name
+	// (sealAnthropic) for internal multi-round replay; never drawn to clients.
+	KServerBlock
 )
 
 // Event is one thing a streaming reply said.
@@ -572,6 +605,12 @@ type Event struct {
 	// said the request itself is at fault; its code and param go to a
 	// client answered whole (writeVendorError)
 	Said json.RawMessage
+	// VendorCode: for KError, the upstream's own code for an error that
+	// is no refusal (server_is_overloaded, rate_limit_exceeded,
+	// insufficient_quota), for the client's error to say as the vendor
+	// said it (streamErrorCode, #9421). Code stays a refusal's: a translated
+	// reply with a Code is not continued, nor booked by its Status
+	VendorCode string
 }
 
 // Usage counts tokens.
@@ -595,8 +634,9 @@ type Usage struct {
 	// (a plugin's magpie_cache_unknown), so a CacheRead of 0 is not a miss
 	cacheUnknown bool
 	// searches: the web searches the reply says its model ran with its
-	// provider's own tool (searchTally), for the request log's Web search
-	// rows; told nowhere else
+	// provider's own tool (searchTally, Claude Code's WebSearch), for the
+	// request log's Web search rows and Anthropic's server_tool_use
+	// (#5448, #9584)
 	searches int
 	// restart: the usage of a request that goes on with a reply another
 	// began (after): its prompt counts are the reply's from now on, a
@@ -630,8 +670,10 @@ type Usage struct {
 	// "" when it says none
 	Tier string `json:"tier,omitempty"`
 	// Deferred is what the reply counted of earlier requests of its
-	// conversation, which their own replies couldn't (cUsage's
-	// MagpieDeferred): billed with this one, never told as its prompt
+	// conversation or turn, which their own replies couldn't (cUsage's
+	// MagpieDeferred, Usage.after): billed with this one and told apart as
+	// magpie_deferred (billable, never context, #9584), never added to its
+	// prompt
 	Deferred *Usage `json:"deferred,omitempty"`
 	// Estimated is how much of the counts above is a plugin's estimate
 	// rather than its vendor's count (cUsage's MagpieEstimated,
@@ -847,6 +889,7 @@ type collector struct {
 	errStatus int
 	errCode   string
 	errSaid   json.RawMessage
+	errVendor string // the vendor's own code (Event.VendorCode)
 	errResets time.Time
 }
 
@@ -972,6 +1015,7 @@ func (c *collector) add(ev Event) {
 		}
 	case KError:
 		c.err, c.errStatus, c.errCode, c.errSaid, c.errResets = ev.Text, ev.Status, ev.Code, ev.Said, ev.Resets
+		c.errVendor = ev.VendorCode
 	case KSearch:
 		c.closeTool()
 		c.res.Parts = append(c.res.Parts, Part{Kind: Search, Text: ev.Text, Hits: ev.Hits})
@@ -981,6 +1025,12 @@ func (c *collector) add(ev Event) {
 	case KAdvice:
 		c.closeTool()
 		c.res.Parts = append(c.res.Parts, Part{Kind: Advice, ID: ev.ID, Text: ev.Text, Name: ev.Code})
+	case KFetch:
+		c.closeTool()
+		c.res.Parts = append(c.res.Parts, Part{Kind: Fetch, Text: ev.Text, Hits: ev.Hits, Name: ev.Code})
+	case KServerBlock:
+		c.closeTool()
+		c.res.Parts = append(c.res.Parts, Part{Kind: ServerBlock, Sealed: json.RawMessage(ev.Text), SealedBy: ev.Name})
 	}
 	switch ev.Kind {
 	case KStart, KUsage, KError, KAlive:
@@ -1037,7 +1087,9 @@ func parseArgs(s string) json.RawMessage {
 	if s == "" {
 		return json.RawMessage("{}")
 	}
-	if json.Valid([]byte(s)) && strings.HasPrefix(s, "{") {
+	// checked where it lies: []byte(s) for json.Valid was a second copy
+	// of every call's arguments on every request a Chat client sent
+	if strings.HasPrefix(s, "{") && jsonCheck(unsafe.Slice(unsafe.StringData(s), len(s))) {
 		return json.RawMessage(s)
 	}
 	b, _ := json.Marshal(map[string]string{"input": s})

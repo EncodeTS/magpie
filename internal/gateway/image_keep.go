@@ -19,10 +19,11 @@ package gateway
 import (
 	"bytes"
 	"container/list"
-	"crypto/sha256"
+	"encoding/base64"
+	"hash/maphash"
 	"strconv"
-	"strings"
 	"sync"
+	"unsafe"
 )
 
 const (
@@ -40,7 +41,11 @@ const (
 
 type keptImage struct {
 	id  int64
-	sum [32]byte
+	sum uint64
+	// raw is the picture's bytes, when its base64 is the one base64
+	// writes of them (keptRaw), a quarter less to hold; b64 is its base64
+	// otherwise
+	raw []byte
 	b64 string
 	// held is how many kept bodies name it; at 0 it goes
 	held int
@@ -48,34 +53,82 @@ type keptImage struct {
 
 type keptImageStore struct {
 	sync.Mutex
-	bySum map[[32]byte]*list.Element
+	// bySum finds a picture sent again by its base64's hash; one of two
+	// pictures that share a hash is kept unfound (keepImage checks the
+	// bytes)
+	bySum map[uint64]*list.Element
 	byID  map[int64]*list.Element
 	lru   *list.List // front: the newest
 	size  int
 	next  int64
 }
 
-var keptImages = keptImageStore{bySum: map[[32]byte]*list.Element{}, byID: map[int64]*list.Element{}, lru: list.New()}
+var keptImages = keptImageStore{bySum: map[uint64]*list.Element{}, byID: map[int64]*list.Element{}, lru: list.New()}
+
+// keptSeed seeds the hash a picture is found again by: this process's
+// own, so no one sending pictures can choose two that share it.
+var keptSeed = maphash.MakeSeed()
 
 // keepImage keeps a picture's base64, held once more, giving its id; the
 // same picture keeps one id. Whoever keeps the ref lets go of it
 // (letGoImages).
 func keepImage(b64 []byte) int64 {
-	sum := sha256.Sum256(b64)
+	// a hash, not sha256: a picture sent again is found as before, its
+	// bytes checked against the kept one's, at a fraction of the cost
+	return keepImageSum(b64, maphash.Bytes(keptSeed, b64))
+}
+
+// keepImageSum is keepImage of a picture whose base64 hashes to sum.
+func keepImageSum(b64 []byte, sum uint64) int64 {
 	k := &keptImages
+	k.Lock()
+	e, found := k.bySum[sum]
+	var im *keptImage
+	if found {
+		im = e.Value.(*keptImage)
+		im.held++ // held while it is checked outside the lock
+	}
+	k.Unlock()
+	if found {
+		if im.same(b64) {
+			k.Lock()
+			_, live := k.byID[im.id]
+			if live {
+				k.lru.MoveToFront(e)
+			}
+			k.Unlock()
+			if live {
+				return im.id
+			}
+			// pushed out past keptImagesMax meanwhile: kept anew
+		} else {
+			letGoImages([]int64{im.id})
+		}
+	}
+	im = &keptImage{sum: sum, held: 1}
+	if raw, ok := keptRaw(b64); ok {
+		im.raw = raw
+	} else {
+		im.b64 = string(b64)
+	}
 	k.Lock()
 	defer k.Unlock()
 	if e, ok := k.bySum[sum]; ok {
-		k.lru.MoveToFront(e)
-		im := e.Value.(*keptImage)
-		im.held++
-		return im.id
+		// kept meanwhile by another request
+		if o := e.Value.(*keptImage); o != im && o.same(b64) {
+			k.lru.MoveToFront(e)
+			o.held++
+			return o.id
+		}
 	}
 	k.next++
-	im := &keptImage{id: k.next, sum: sum, b64: string(b64), held: 1}
-	e := k.lru.PushFront(im)
-	k.bySum[sum], k.byID[im.id] = e, e
-	k.size += len(im.b64)
+	im.id = k.next
+	e = k.lru.PushFront(im)
+	k.byID[im.id] = e
+	if _, taken := k.bySum[sum]; !taken {
+		k.bySum[sum] = e
+	}
+	k.size += im.bytes()
 	for k.size > keptImagesMax && k.lru.Len() > 1 {
 		k.drop(k.lru.Back())
 	}
@@ -86,9 +139,58 @@ func keepImage(b64 []byte) int64 {
 func (k *keptImageStore) drop(e *list.Element) {
 	im := e.Value.(*keptImage)
 	k.lru.Remove(e)
-	delete(k.bySum, im.sum)
+	if k.bySum[im.sum] == e {
+		delete(k.bySum, im.sum)
+	}
 	delete(k.byID, im.id)
-	k.size -= len(im.b64)
+	k.size -= im.bytes()
+}
+
+// bytes is what a kept picture counts against keptImagesMax: its base64's
+// length, held as raw bytes or not, so the cap keeps as many pictures as
+// it did and takes a quarter less.
+func (im *keptImage) bytes() int {
+	return base64.StdEncoding.EncodedLen(len(im.raw)) + len(im.b64)
+}
+
+// same reports whether b64 is the kept picture's base64, byte for byte;
+// its fields are never written once kept, so no lock is needed.
+func (im *keptImage) same(b64 []byte) bool {
+	if im.raw == nil {
+		return im.b64 == string(b64)
+	}
+	if base64.StdEncoding.EncodedLen(len(im.raw)) != len(b64) {
+		return false
+	}
+	var buf [4096]byte
+	const step = len(buf) / 4 * 3
+	for at := 0; at < len(im.raw); at += step {
+		end := min(at+step, len(im.raw))
+		n := base64.StdEncoding.EncodedLen(end - at)
+		base64.StdEncoding.Encode(buf[:n], im.raw[at:end])
+		if !bytes.Equal(buf[:n], b64[at/3*4:at/3*4+n]) {
+			return false
+		}
+	}
+	return true
+}
+
+// keptRaw is the bytes b64 stands for, when base64 writes them back as
+// b64 byte for byte: padded, its last bits zero (Strict) and no line
+// breaks, which the decoder would skip. A picture's base64 is ~4/3 of its
+// bytes, so a day of screenshots kept for the Routing card took a third
+// more than the pictures (30 MB of base64 resident, 26h into a real
+// session).
+func keptRaw(b64 []byte) ([]byte, bool) {
+	if len(b64)%4 != 0 || bytes.IndexByte(b64, '\n') >= 0 || bytes.IndexByte(b64, '\r') >= 0 {
+		return nil, false
+	}
+	raw := make([]byte, base64.StdEncoding.DecodedLen(len(b64)))
+	n, err := base64.StdEncoding.Strict().Decode(raw, b64)
+	if err != nil {
+		return nil, false
+	}
+	return raw[:n:n], true
 }
 
 // holdImages holds the pictures ids name once more, for a reader of a
@@ -132,24 +234,108 @@ func letGoImages(ids []int64) {
 // keptImageOf is the base64 of the picture a ref names; false when it
 // has gone.
 func keptImageOf(ref string) (string, bool) {
+	s, _, ok := keptImageURL("", ref)
+	return s, ok
+}
+
+// keptImageURL is head followed by the base64 of the picture a ref
+// names, made in one string; false when it has gone. written when the
+// base64 was written here from the picture's bytes, so is base64 through
+// and through and needs no check.
+func keptImageURL(head, ref string) (url string, written, ok bool) {
 	id, err := strconv.ParseInt(ref, 10, 64)
 	if err != nil {
-		return "", false
+		return "", false, false
 	}
 	k := &keptImages
 	k.Lock()
-	defer k.Unlock()
-	e, ok := k.byID[id]
-	if !ok {
-		return "", false
+	e, found := k.byID[id]
+	if !found {
+		k.Unlock()
+		return "", false, false
 	}
 	k.lru.MoveToFront(e)
-	return e.Value.(*keptImage).b64, true
+	im := e.Value.(*keptImage)
+	raw, b64 := im.raw, im.b64
+	k.Unlock()
+	if raw == nil {
+		return head + b64, false, true
+	}
+	b := make([]byte, len(head)+base64.StdEncoding.EncodedLen(len(raw)))
+	base64.StdEncoding.Encode(b[copy(b, head):], raw)
+	return unsafe.String(unsafe.SliceData(b), len(b)), true, true
 }
 
-// imageMagic is how a PNG, JPEG, GIF or WebP's base64 starts: an
+// keptImageBytes is the picture a ref names, as its bytes: a kept
+// picture's own, never written to, or its base64 read.
+func keptImageBytes(ref string) ([]byte, bool) {
+	id, err := strconv.ParseInt(ref, 10, 64)
+	if err != nil {
+		return nil, false
+	}
+	k := &keptImages
+	k.Lock()
+	e, ok := k.byID[id]
+	if !ok {
+		k.Unlock()
+		return nil, false
+	}
+	k.lru.MoveToFront(e)
+	im := e.Value.(*keptImage)
+	raw, b64 := im.raw, im.b64
+	k.Unlock()
+	if raw != nil {
+		return raw, true
+	}
+	out, err := base64.StdEncoding.DecodeString(b64)
+	return out, err == nil
+}
+
+// imageMagicBytes is how a PNG, JPEG, GIF or WebP's base64 starts: an
 // Anthropic or Gemini source's data, which carries no data: head.
-var imageMagic = []string{"iVBORw0KGg", "/9j/", "R0lGOD", "UklGR"}
+var imageMagicBytes = [][]byte{
+	[]byte("iVBORw0KGg"),
+	[]byte("/9j/"),
+	[]byte("R0lGOD"),
+	[]byte("UklGR"),
+}
+
+var stdBase64Byte = func() (t [256]bool) {
+	for c := 'A'; c <= 'Z'; c++ {
+		t[c] = true
+	}
+	for c := 'a'; c <= 'z'; c++ {
+		t[c] = true
+	}
+	for c := '0'; c <= '9'; c++ {
+		t[c] = true
+	}
+	t['+'], t['/'], t['='] = true, true, true
+	return t
+}()
+
+func hasPrefixASCIIFold(b []byte, lower string) bool {
+	if len(b) < len(lower) {
+		return false
+	}
+	for i := range len(lower) {
+		c := b[i]
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func hasSuffixASCIIFold(b []byte, lower string) bool {
+	if len(b) < len(lower) {
+		return false
+	}
+	return hasPrefixASCIIFold(b[len(b)-len(lower):], lower)
+}
 
 // imagePayload is where a JSON string's picture base64 starts: after a
 // data:image/…;base64, head, or at 0 for bare base64 that starts as a
@@ -157,19 +343,22 @@ var imageMagic = []string{"iVBORw0KGg", "/9j/", "R0lGOD", "UklGR"}
 func imagePayload(s []byte) (int, bool) {
 	at := 0
 	if bytes.HasPrefix(s, []byte("data:")) {
-		head, _, ok := bytes.Cut(s, []byte(","))
-		if !ok {
+		comma := bytes.IndexByte(s, ',')
+		if comma < 0 {
 			return 0, false
 		}
-		h := strings.ToLower(string(head))
-		if !strings.HasPrefix(h, "data:image/") || !strings.HasSuffix(h, ";base64") {
+		head := s[:comma]
+		if !hasPrefixASCIIFold(head, "data:image/") || !hasSuffixASCIIFold(head, ";base64") {
 			return 0, false
 		}
-		at = len(head) + 1
+		at = comma + 1
 	} else {
 		magic := false
-		for _, m := range imageMagic {
-			magic = magic || bytes.HasPrefix(s, []byte(m))
+		for _, m := range imageMagicBytes {
+			if bytes.HasPrefix(s, m) {
+				magic = true
+				break
+			}
 		}
 		if !magic {
 			return 0, false
@@ -179,7 +368,7 @@ func imagePayload(s []byte) (int, bool) {
 		return 0, false
 	}
 	for _, c := range s[at:] {
-		if !('A' <= c && c <= 'Z' || 'a' <= c && c <= 'z' || '0' <= c && c <= '9' || c == '+' || c == '/' || c == '=') {
+		if !stdBase64Byte[c] {
 			return 0, false
 		}
 	}
@@ -193,42 +382,76 @@ func imagePayload(s []byte) (int, bool) {
 // the body's shape is never changed. kept is the ids the lean body holds,
 // one a ref, for whoever keeps it to let go of (letGoImages).
 func leanImages(body []byte, keep bool) (lean []byte, kept []int64) {
-	var out []byte
-	last := 0
-	for i := 0; i < len(body); i++ {
-		if body[i] != '"' {
-			continue
+	// the pieces kept and the refs between them, joined once their size
+	// is known: the lean body is kept a while (keepBody), so it holds
+	// no room past its own bytes
+	type cut struct {
+		to, from int // body[last:to] goes, then ref; body resumes at from
+		ref      string
+	}
+	var room [8]cut // on the stack: a request seldom has more pictures
+	cuts := room[:0]
+	for i := 0; i < len(body); {
+		q := bytes.IndexByte(body[i:], '"')
+		if q < 0 {
+			break
 		}
+		i += q
 		j, escaped := i+1, false
-		for ; j < len(body) && body[j] != '"'; j++ {
-			if body[j] == '\\' {
-				escaped = true
-				j++
+		closed := false
+		for j < len(body) {
+			k := bytes.IndexByte(body[j:], '"')
+			if k < 0 {
+				break
 			}
+			p := j + k
+			bs := 0
+			for b := p - 1; b > i && body[b] == '\\'; b-- {
+				bs++
+			}
+			if bs > 0 {
+				escaped = true
+			}
+			if bs%2 == 0 {
+				j = p
+				closed = true
+				break
+			}
+			j = p + 1
 		}
-		if j >= len(body) {
+		if !closed {
 			break
 		}
 		if s := body[i+1 : j]; !escaped && len(s) >= leanMin {
-			if at, ok := imagePayload(s); ok {
-				if out == nil {
-					out = make([]byte, 0, len(body)/8)
+			switch s[0] {
+			case 'd', 'i', '/', 'R', 'U':
+				if bytes.IndexByte(s, '\\') < 0 {
+					if at, ok := imagePayload(s); ok {
+						ref := imageRef
+						if keep {
+							id := keepImage(s[at:])
+							kept = append(kept, id)
+							ref += strconv.FormatInt(id, 10)
+						}
+						cuts = append(cuts, cut{i + 1 + at, j, ref})
+					}
 				}
-				ref := imageRef
-				if keep {
-					id := keepImage(s[at:])
-					kept = append(kept, id)
-					ref += strconv.FormatInt(id, 10)
-				}
-				out = append(out, body[last:i+1+at]...)
-				out = append(out, ref...)
-				last = j
 			}
 		}
-		i = j
+		i = j + 1
 	}
-	if out == nil {
+	if len(cuts) == 0 {
 		return body, kept
+	}
+	n, last := len(body), 0
+	for _, c := range cuts {
+		n -= c.from - c.to - len(c.ref)
+	}
+	out := make([]byte, 0, n)
+	for _, c := range cuts {
+		out = append(out, body[last:c.to]...)
+		out = append(out, c.ref...)
+		last = c.from
 	}
 	return append(out, body[last:]...), kept
 }

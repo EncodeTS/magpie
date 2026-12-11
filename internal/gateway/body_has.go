@@ -23,7 +23,11 @@ func bodyIndex(b []byte, sep string) int {
 	}
 	k := rarestByte(sep)
 	c := sep[k]
-	misses := 0
+	q := -1 // a byte of sep a picture's base64 never holds
+	if base64ish[c] {
+		q = notBase64Byte(sep)
+	}
+	misses, inPicture := 0, 0
 	for i := k; i < len(b); {
 		j := bytes.IndexByte(b[i:], c)
 		if j < 0 {
@@ -37,6 +41,26 @@ func bodyIndex(b []byte, sep string) int {
 			return at
 		}
 		i += j + 1
+		// base64 holds c every ~64 bytes and q never: a few stops in a
+		// row inside it, and the next sep can start no sooner than q's
+		// next place says, which the CPU finds past the whole picture
+		if q >= 0 {
+			if inBase64(b, i-1) {
+				inPicture++
+			} else {
+				inPicture = 0
+			}
+			if inPicture >= 4 {
+				inPicture = 0
+				from := at + 1
+				n := bytes.IndexByte(b[from+q:], sep[q])
+				if n < 0 {
+					return -1
+				}
+				i = from + n + k
+				continue
+			}
+		}
 		// a needle of only common bytes stops too often: what is left
 		// goes to bytes.Index, which is no slower than before
 		if misses++; misses > 64 && misses*64 > i {
@@ -47,6 +71,37 @@ func bodyIndex(b []byte, sep string) int {
 		}
 	}
 	return -1
+}
+
+// base64ish is base64's alphabet, its padding and the backslash of an
+// escaped "\/": what a picture's data holds.
+var base64ish = func() (t [256]bool) {
+	for _, c := range []byte("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=\\") {
+		t[c] = true
+	}
+	return t
+}()
+
+// notBase64Byte is the index of sep's rarest byte that base64 never
+// holds, or -1 when it has none.
+func notBase64Byte(sep string) int {
+	q := -1
+	for i := range len(sep) {
+		if !base64ish[sep[i]] && (q < 0 || byteRank[sep[i]] <= byteRank[sep[q]]) {
+			q = i
+		}
+	}
+	return q
+}
+
+// inBase64 says whether the 16 bytes around b[x] are all base64's.
+func inBase64(b []byte, x int) bool {
+	for _, c := range b[max(0, x-8):min(len(b), x+8)] {
+		if !base64ish[c] {
+			return false
+		}
+	}
+	return true
 }
 
 // indexStr is strings.Index over b, which a []byte(sep) of a long
@@ -88,3 +143,41 @@ func bodyIndexBytes(b, sep []byte) int { return bodyIndex(b, bytesStr(sep)) }
 // bytesStr reads b as a string without copying it; b must not change
 // while the string is in use.
 func bytesStr(b []byte) string { return unsafe.String(unsafe.SliceData(b), len(b)) }
+
+// bodyHasValue says whether b holds key, then spaces, a colon, spaces
+// and one of vals: the regexp key\s*:\s*(vals...), \s being regexp's
+// [\t\n\f\r ]. Such a regexp ran its machine from every "name" or "type"
+// of a body, ~4% of a 2 MB request's CPU (BenchmarkLargeRequest);
+// bodyHasValue finds the key as bodyHas does and looks only after it.
+func bodyHasValue(b []byte, key string, vals ...string) bool {
+	for i := 0; i < len(b); {
+		n := bodyIndex(b[i:], key)
+		if n < 0 {
+			return false
+		}
+		if j := skipRESpace(b, i+n+len(key)); j < len(b) && b[j] == ':' {
+			j = skipRESpace(b, j+1)
+			for _, v := range vals {
+				if len(b)-j >= len(v) && string(b[j:j+len(v)]) == v {
+					return true
+				}
+			}
+		}
+		i += n + 1
+	}
+	return false
+}
+
+// skipRESpace is the index of b's first byte from i on that regexp's \s
+// doesn't match.
+func skipRESpace(b []byte, i int) int {
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\n', '\f', '\r':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}

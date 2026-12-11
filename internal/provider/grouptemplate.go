@@ -234,10 +234,15 @@ func btoi(b bool) int {
 
 // Templates are every template as the user's models make it now.
 func Templates() []Template {
-	ms, ds := templateModels(), OfferedDeciders(nil)
+	return templatesOf(templateModels(), OfferedDeciders(nil))
+}
+
+// templatesOf are every template made of ms, ds.
+func templatesOf(ms []rated, ds []Entry) []Template {
+	r := rankTemplates(ms, ds)
 	out := make([]Template, 0, len(TemplateKinds))
 	for _, k := range TemplateKinds {
-		out = append(out, templateOf(k, ms, ds))
+		out = append(out, r.of(k))
 	}
 	return out
 }
@@ -273,8 +278,36 @@ var TemplateIDs = map[string]string{TemplateSmart: "smart-split", TemplateThrift
 // templateOf is the template kind made of ms, its classifier a decider of
 // ds when there is one.
 func templateOf(kind string, ms []rated, ds []Entry) Template {
+	return rankTemplates(ms, ds).of(kind)
+}
+
+// templateRanks are the models templates are made of, ranked once for
+// all of them: each of the six sorted the whole list again (strongest,
+// cheapest), ~1 MB of every load of the Routing page.
+type templateRanks struct {
+	ms, strong []rated
+	ds         []Entry
+	cheap      []rated
+	cheaped    bool
+}
+
+func rankTemplates(ms []rated, ds []Entry) *templateRanks {
+	return &templateRanks{ms: ms, ds: ds, strong: strongest(ms)}
+}
+
+// cheapest is cheapest(ms, best), best being every template's strong[0].
+func (r *templateRanks) cheapest(best rated) []rated {
+	if !r.cheaped {
+		r.cheap, r.cheaped = cheapest(r.ms, best), true
+	}
+	return r.cheap
+}
+
+// of is templateOf of the ranked models.
+func (r *templateRanks) of(kind string) Template {
+	ms, ds := r.ms, r.ds
 	t := Template{Kind: kind, Group: Group{Name: TemplateNames[kind], ID: TemplateIDs[kind], Routing: Ordered}}
-	strong := strongest(ms)
+	strong := r.strong
 	if len(strong) == 0 {
 		t.Why, t.Need = "no model to make it of: add a provider first", NeedProvider
 		return t
@@ -327,7 +360,7 @@ func templateOf(kind string, ms []rated, ds []Entry) Template {
 		t.Group.Routing = Rotate
 		return t
 	}
-	cheap := cheapest(ms, best)
+	cheap := r.cheapest(best)
 	if len(cheap) == 0 {
 		t.Why, t.Need, t.Of = "no model cheap beside "+cmp.Or(best.e.Name, best.e.Model)+" to send the easy turns to", NeedCheap, cmp.Or(best.e.Name, best.e.Model)
 		return t
@@ -428,7 +461,7 @@ func followTemplate(g Group, ms []rated, ds []Entry) Group {
 	g.SetClassifiers(t.Group.Classifiers())
 	// what named the members it had: a change to any of them made the
 	// picks the user's, so these are empty while it follows
-	g.Match, g.Placed, g.Off, g.Fast, g.Ultra, g.Weights, g.EffortMaps = nil, nil, nil, nil, nil, nil, nil
+	g.Match, g.Placed, g.Off, g.Fast, g.Ultra, g.Standard, g.Weights, g.EffortMaps = nil, nil, nil, nil, nil, nil, nil, nil
 	return g
 }
 
@@ -482,12 +515,12 @@ func followsAfter(g Group, own []string, stored []Group, entries []Entry) string
 // are the same.
 func picksOf(g Group) string {
 	b, _ := json.Marshal(struct {
-		Members, Match, Off, Fast, Ultra, Classifiers []string
-		Routing                                       string
-		Rules                                         []Rule
-		Weights                                       map[string]int
-		EffortMaps                                    map[string]map[string]string
-	}{nonEmpty(g.Members), nonEmpty(g.Match), nonEmpty(g.Off), nonEmpty(g.Fast), nonEmpty(g.Ultra), nonEmpty(g.Classifiers()),
+		Members, Match, Off, Fast, Ultra, Standard, Classifiers []string
+		Routing                                                 string
+		Rules                                                   []Rule
+		Weights                                                 map[string]int
+		EffortMaps                                              map[string]map[string]string
+	}{nonEmpty(g.Members), nonEmpty(g.Match), nonEmpty(g.Off), nonEmpty(g.Fast), nonEmpty(g.Ultra), nonEmpty(g.Standard), nonEmpty(g.Classifiers()),
 		g.Routing, nonEmptyRules(g.Rules), nonEmptyMap(g.Weights), nonEmptyMap(g.EffortMaps)})
 	return string(b)
 }

@@ -242,11 +242,11 @@
   async function askGit(only) {
     if (!(mine?.plugins || []).some((e) => isGit(e.spec) && (!only || !heads[e.spec]))) return;
     try {
-      const r = await api("plugins/git");
-      Object.assign(heads, r.heads || {});
-    } catch { return; }
+      Object.assign(heads, (await api("plugins/git")).heads);
+    } catch {}
     merge();
     drawBody();
+    window.renderPluginDot?.();
   }
 
   async function load() {
@@ -1993,7 +1993,7 @@
   // the plugin's page: what it is, what npm says of it, and its README
   // the README's renderer, pluginmd.js, loaded once plugins.js has run
   function mdLoad() { return import("./pluginmd.js").catch(() => {}); }
-  function markdown(src) { return window.pluginMarkdown ? window.pluginMarkdown(src) : el("div", "pm-md", src); }
+  function markdown(src, o) { return window.pluginMarkdown ? window.pluginMarkdown(src, o) : el("div", "pm-md", src); }
   async function detail(l) {
     await mdLoad();
     // a folder plugin: what it is comes from the folder, not from npm; a

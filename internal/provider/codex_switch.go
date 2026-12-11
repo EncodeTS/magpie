@@ -324,11 +324,13 @@ func usedPast(q SubscriptionQuota, share float64, now time.Time) bool {
 // not read yet is read then (readSpare). ok is false when the agent should
 // stay.
 func NextLogin(ctx context.Context, agent string) (from, to string, back, ok bool) {
-	if leftAlone(agent) {
+	if leftAlone(agent) || claudeApart(agent) {
 		return "", "", false, false // magpie has no say in its sign-in, or was told to leave it be
 	}
-	if agent == "codex" && !codexAutoSwitchOn() {
-		return "", "", false, false // #8542: the user keeps the account to the picker
+	if !autoSwitchOn(agent) {
+		// the user keeps the account to the picker: Codex (#8542), Claude
+		// Code used up on one account first (xiaoyumuxi on Discord)
+		return "", "", false, false
 	}
 	if agent == "claude" && claudeTokenInUse() != "" {
 		// on a setup-token the user switched it to, whose allowance can't
@@ -647,6 +649,9 @@ func readSpare(ctx context.Context, l Login) (SubscriptionQuota, bool) {
 // (NextLogin), and answers the account it signed it in to, "" when it
 // stayed.
 func SwitchWhenSpent(ctx context.Context, agent string) (string, error) {
+	if claudeApart(agent) {
+		return "", nil // no sign-in of Claude Code's to move (claude_isolated.go)
+	}
 	// a sign-in the user made since the last look is theirs (noteSignIn)
 	noteSignIn(agent)
 	from, to, back, ok := NextLogin(ctx, agent)

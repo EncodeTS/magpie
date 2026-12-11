@@ -54,6 +54,11 @@ func statuslineGateway(t *testing.T, now time.Time) *httptest.Server {
 			http.Error(w, "vendor read", 500)
 			return
 		}
+		// each window's whole is a pass over the usage log the line never
+		// shows, and a Codex status line asks every 5 s (EKvan)
+		if r.URL.Query().Get("holds") != "0" {
+			t.Errorf("statusline asked %s: without holds=0 the gateway reckons windows' wholes it never shows", r.URL)
+		}
 		json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": quotas})
 	})
 	mux.HandleFunc("GET /v1/magpie/route", func(w http.ResponseWriter, r *http.Request) {
@@ -164,5 +169,39 @@ func TestStatuslineEndpointIsTheCLIsLine(t *testing.T) {
 		if res.StatusCode != 200 || strings.TrimSuffix(string(got), "\n") != want {
 			t.Errorf("%s: %d %q, `magpie statusline %v` prints %q", target, res.StatusCode, got, only, want)
 		}
+	}
+}
+
+// What Kimi Code 2.10 hands its [status_line] command on stdin
+// (statusLinePayload in src/tui): the session in camelCase, the model by
+// the name its footer shows.
+const kimiStatusJSON = `{"model":"magpie/claude/claude-opus-5-5","cwd":"/Users/me/work","gitBranch":"main","permissionMode":"auto","planMode":true,"contextUsage":0.12,"contextTokens":24000,"maxContextTokens":200000,"sessionId":"session_01JX","version":"2.10.0"}`
+
+// makaba on Discord: Kimi Code's /usage shows no quota on magpie. Its
+// footer's first line, which magpie's line takes the place of, leads with
+// Kimi's modes and model as Kimi showed them, then the accounts' windows;
+// Kimi names no session to magpie, so no route is asked for it.
+func TestStatuslineKimiCode(t *testing.T) {
+	now := time.Now()
+	s := statuslineGateway(t, now)
+	got := statusline(strings.NewReader(kimiStatusJSON), nil, s.URL, now)
+	want := "Never Ask plan magpie/claude/claude-opus-5-5 | claude a@example.com* 5h 62% 7d 41% | claude B 5h 0% 7d 30%"
+	if got != want {
+		t.Fatalf("Kimi Code's line =\n  %q\nwant\n  %q", got, want)
+	}
+	// manual mode, no plan: the model alone leads
+	manual := strings.NewReplacer(`"auto"`, `"manual"`, `"planMode":true`, `"planMode":false`).Replace(kimiStatusJSON)
+	if got := statusline(strings.NewReader(manual), []string{"codex"}, s.URL, now); got != "magpie/claude/claude-opus-5-5 | codex c@example.com 5h 10%" {
+		t.Fatalf("Kimi Code's line, manual = %q", got)
+	}
+	// no account to show: nothing, and Kimi draws its own line (its
+	// folder and branch with it) instead of a line of modes alone
+	if got := statusline(strings.NewReader(kimiStatusJSON), []string{"nobody"}, s.URL, now); got != "" {
+		t.Fatalf("Kimi Code's line with no account = %q, want nothing", got)
+	}
+	// a model name is printed into Kimi's terminal: no control characters
+	esc := strings.Replace(kimiStatusJSON, `magpie/claude/claude-opus-5-5`, `evil\u001b[2Jmodel`, 1)
+	if got := statusline(strings.NewReader(esc), nil, s.URL, now); strings.ContainsRune(got, 0x1b) {
+		t.Fatalf("an escape reached the line: %q", got)
 	}
 }

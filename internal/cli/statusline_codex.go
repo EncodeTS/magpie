@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/termsafe"
 )
 
 const (
@@ -203,7 +204,7 @@ func (c *codexStatus) cells(thread string) []string {
 	}
 	var out []string
 	if model != "" {
-		out = append(out, "→ "+model)
+		out = append(out, "→ "+termsafe.Text(model))
 	}
 	now := c.now()
 	for _, q := range provider.CodexStatuslineCards(model, qs) {
@@ -223,7 +224,7 @@ func (c *codexStatus) accounts() ([]provider.Quota, bool) {
 	var quotas struct {
 		Data []provider.Quota `json:"data"`
 	}
-	if !getJSON(c.client, c.base+"/v1/magpie/quotas?kept=1", &quotas) {
+	if !getJSON(c.client, c.base+"/v1/magpie/quotas?kept=1&holds=0", &quotas) {
 		c.quotasAt = time.Time{}
 		return nil, false
 	}

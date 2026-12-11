@@ -74,12 +74,13 @@ func numbersOnly(c Call) Call {
 }
 
 // keptKey tells one call from another, the same call read again from a file
-// moved elsewhere being the same: a Claude message id, else the response id,
+// moved elsewhere being the same: a Claude message id with its request id
+// (two requests can share a message id, #9382), else the response id,
 // else its session, time, model and tokens.
 func keptKey(c *Call) string {
 	switch {
 	case c.Msg != "":
-		return c.Agent + "\x00m\x00" + c.Msg
+		return c.Agent + "\x00m\x00" + c.Msg + "\x00" + c.RequestID
 	case c.ResponseID != "":
 		return c.Agent + "\x00r\x00" + c.ResponseID
 	}
@@ -375,11 +376,11 @@ func withKept(live []Call, since time.Time, agent string) []Call {
 	// a live call alike takes out every kept call alike: its file is back
 	// (moved, put back). One for one would take one more out on each read,
 	// so what is counted would shrink read by read.
-	msgs, keys := map[string]bool{}, map[string]bool{}
+	msgs, keys := msgCalls{}, map[string]bool{}
 	for i := range live {
 		c := &live[i]
 		if c.Msg != "" {
-			msgs[c.Msg] = true
+			msgs.seen(c)
 		}
 		if sessions[[2]string{c.Agent, c.Session}] {
 			keys[keptKey(c)] = true
@@ -387,18 +388,15 @@ func withKept(live []Call, since time.Time, agent string) []Call {
 	}
 	n := len(live)
 	var again []Call // kept, and read from a live file too
-	kmsgs := map[string]bool{}
+	kmsgs := msgCalls{}
 	for i := range kept {
 		c := &kept[i]
-		if c.Msg != "" && msgs[c.Msg] || keys[keptKey(c)] {
+		if c.Msg != "" && msgs.has(c) || keys[keptKey(c)] {
 			again = append(again, *c)
 			continue
 		}
-		if c.Msg != "" {
-			if kmsgs[c.Msg] {
-				continue
-			}
-			kmsgs[c.Msg] = true
+		if c.Msg != "" && kmsgs.seen(c) {
+			continue
 		}
 		live = append(live, *c)
 	}
@@ -410,9 +408,12 @@ func withKept(live []Call, since time.Time, agent string) []Call {
 }
 
 // keptSessions are the sessions of the kept calls, by agent.
-func keptSessions() map[string]map[string]bool {
+func keptSessions() map[string]map[string]bool { return keptSessionsIn(keptMonthFiles()) }
+
+// keptSessionsIn is keptSessions of the month files listed.
+func keptSessionsIn(months []keptListed) map[string]map[string]bool {
 	out := map[string]map[string]bool{}
-	for _, f := range keptMonthFiles() {
+	for _, f := range months {
 		r := keptLoadRead(f.path)
 		if r == nil || len(r.sessions) == 0 {
 			continue
@@ -429,8 +430,9 @@ func keptSessions() map[string]map[string]bool {
 
 // keptDrop takes out the kept calls that are one of calls (keptKey): calls
 // read from a live file again. A month file none of them is in is left
-// unread and unwritten.
-func keptDrop(calls []Call) {
+// unread and unwritten. It says whether every month file was looked at and
+// none had one of calls to take out.
+func keptDrop(calls []Call) (none bool) {
 	by := map[string]map[string]bool{}
 	for i := range calls {
 		c := &calls[i]
@@ -453,7 +455,7 @@ func keptDrop(calls []Call) {
 		}
 	}
 	if len(some) == 0 {
-		return
+		return true
 	}
 	slices.Sort(some)
 	defer keptLock()()
@@ -467,6 +469,7 @@ func keptDrop(calls []Call) {
 			log.Printf("sessions: kept calls read again from their files stay in %s: %v", p, err)
 		}
 	}
+	return false
 }
 
 // keptSources are the month files as call sources, read by ReadCallSource.

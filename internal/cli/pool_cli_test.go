@@ -53,7 +53,7 @@ func TestPoolCmd(t *testing.T) {
 	}
 	p, _ := provider.Find("codex")
 	if c := provider.AccountCapOf("codex", "me@example.com"); c != 85 || !p.CapStop || !p.CapCareful {
-		t.Fatalf("cap %d stop %v careful %v", c, p.CapStop, p.CapCareful)
+		t.Fatalf("cap %v stop %v careful %v", c, p.CapStop, p.CapCareful)
 	}
 	for _, bad := range [][]string{
 		{"provider", "pool", "codex", "--stop", "maybe"},
@@ -71,14 +71,14 @@ func TestPoolCmd(t *testing.T) {
 	}
 	p, _ = provider.Find("codex")
 	if c := provider.AccountCapOf("codex", "me@example.com"); c != 85 || !p.CapStop || !p.CapCareful {
-		t.Fatalf("a refused command changed it: cap %d stop %v careful %v", c, p.CapStop, p.CapCareful)
+		t.Fatalf("a refused command changed it: cap %v stop %v careful %v", c, p.CapStop, p.CapCareful)
 	}
 	if err := providerCmd([]string{"provider", "pool", "codex", "--accounts", "Me@Example.com", "--cap", "off", "--stop", "off"}); err != nil {
 		t.Fatal(err)
 	}
 	p, _ = provider.Find("codex")
 	if c := provider.AccountCapOf("codex", "me@example.com"); c != 0 || p.CapStop || !p.CapCareful {
-		t.Fatalf("cap %d stop %v careful %v", c, p.CapStop, p.CapCareful)
+		t.Fatalf("cap %v stop %v careful %v", c, p.CapStop, p.CapCareful)
 	}
 }
 
@@ -134,12 +134,12 @@ func TestPoolCmdOffFor(t *testing.T) {
 
 func TestParseOffFor(t *testing.T) {
 	for in, want := range map[string]time.Duration{"1h": time.Hour, "1d": 24 * time.Hour, "7D": 7 * 24 * time.Hour, " 30d ": 30 * 24 * time.Hour, "90m": 90 * time.Minute} {
-		if got, err := parseOffFor(in); err != nil || got != want {
+		if got, err := parseOffFor(in, poolUsage); err != nil || got != want {
 			t.Errorf("%q: %v %v, want %v", in, got, err, want)
 		}
 	}
 	for _, bad := range []string{"", "0d", "-1h", "d", "soon", "1.5d"} {
-		if _, err := parseOffFor(bad); err == nil {
+		if _, err := parseOffFor(bad, poolUsage); err == nil {
 			t.Errorf("%q taken", bad)
 		}
 	}
