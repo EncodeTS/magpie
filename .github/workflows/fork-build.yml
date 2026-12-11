@@ -168,6 +168,7 @@ jobs:
           VERSION="${{ needs.prepare.outputs.version }}"
           WINVER=$(echo "$VERSION" | sed -E 's/^v//; s/[^0-9.].*//')
           go run ./build/assetpack internal/gui/assets internal/gui/assets.zip
+          go run ./build/datapack
           go run ./build/conpty
           mkdir -p dist
           go run github.com/tc-hib/go-winres@v0.3.3 make --in build/windows/winres.json --arch amd64 --out rsrc \
