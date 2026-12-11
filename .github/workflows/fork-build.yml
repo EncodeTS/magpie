@@ -24,6 +24,7 @@ on:
           - macos-15
           - macos-26
           - macos-latest
+          - self-hosted-macos-arm64
       include_macos:
         description: 'Build macOS arm64 artifacts (set false to publish Windows x64 only)'
         required: false
@@ -97,7 +98,7 @@ jobs:
   darwin-arm64:
     needs: prepare
     if: needs.prepare.outputs.include_macos == 'true'
-    runs-on: ${{ github.event.inputs.macos_runner || 'macos-15' }}
+    runs-on: ${{ github.event.inputs.macos_runner == 'self-hosted-macos-arm64' && fromJSON('["self-hosted","macOS","ARM64","fork-macos-arm64"]') || github.event.inputs.macos_runner || 'macos-15' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
