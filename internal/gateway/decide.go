@@ -885,7 +885,7 @@ func withEffort(proto provider.Protocol, body []byte, effort string) []byte {
 				oc = map[string]any{}
 			}
 			oc["effort"] = effort
-			return withFields(body, map[string]any{"output_config": oc})
+			return withFields(withTurnEffortAs(body, effort), map[string]any{"output_config": oc})
 		case "enabled":
 			// the budget must leave room for the answer
 			budget := budgetOf(effort)
@@ -899,10 +899,10 @@ func withEffort(proto provider.Protocol, body []byte, effort string) []byte {
 			if oc := v.OutputConfig; oc != nil && oc["effort"] != nil {
 				oc["effort"] = effort
 				fields["output_config"] = oc
-			} else if oc := levelBeside(body, v.OutputConfig, effort); oc != nil {
+			} else if oc := levelBeside(body, v.OutputConfig, effort, budget); oc != nil {
 				fields["output_config"] = oc
 			}
-			return withFields(body, fields)
+			return withFields(withTurnEffortAs(body, effort), fields)
 		}
 	}
 	return body
@@ -944,6 +944,13 @@ func requestEffort(proto provider.Protocol, body []byte) string {
 // relay may keep when it drops the request's own) is asked at the last
 // of them.
 func outputConfigEffort(body []byte) string {
+	// a body with no member of that name, in any case, names none: an
+	// agent that asks no thinking and no effort (most of those on
+	// Anthropic's protocol but Claude Code) had its whole conversation
+	// decoded for it, for each of the two or three readers of the effort
+	if !hasNameFold(body, "output_config") {
+		return ""
+	}
 	var v struct {
 		OutputConfig struct {
 			Effort string `json:"effort"`
@@ -968,6 +975,53 @@ func outputConfigEffort(body []byte) string {
 		}
 	}
 	return ""
+}
+
+// hasNameFold is whether body holds name, ASCII letters matched without
+// case, as the decoder matches a member's name to a field. For a name
+// with no k or s, whose Unicode folds (K, ſ) are other letters, that is
+// every spelling the decoder takes but one escaped (\u0075 for u), which
+// no client writes.
+func hasNameFold(body []byte, name string) bool {
+	// name's first byte that isn't a letter (output_config's _), found
+	// fast, and the bytes around it compared: bytes.Contains of the name
+	// alone took longer, stopping at each o of the conversation
+	at := strings.IndexFunc(name, func(r rune) bool { return r|0x20 < 'a' || r|0x20 > 'z' })
+	if at < 0 {
+		for i := 0; i+len(name) <= len(body); i++ {
+			if asciiFold(body[i:i+len(name)], name) {
+				return true
+			}
+		}
+		return false
+	}
+	c := name[at]
+	for i := at; i < len(body); {
+		j := bytes.IndexByte(body[i:], c)
+		if j < 0 {
+			return false
+		}
+		i += j
+		if s := i - at; s >= 0 && s+len(name) <= len(body) && asciiFold(body[s:s+len(name)], name) {
+			return true
+		}
+		i++
+	}
+	return false
+}
+
+// asciiFold is whether b is s with ASCII letters matched without case.
+func asciiFold(b []byte, s string) bool {
+	for i := range len(s) {
+		x, y := b[i], s[i]
+		if x == y {
+			continue
+		}
+		if x|0x20 != y|0x20 || x|0x20 < 'a' || x|0x20 > 'z' {
+			return false
+		}
+	}
+	return true
 }
 
 // sentEffort is the reasoning a request goes to model at: what it asks
@@ -1016,17 +1070,19 @@ func fitLevel(want string, levels []string) string {
 }
 
 // levelBeside is the output_config an Anthropic request asked to think at
-// level with a budget alone is sent with, naming level, when that budget
+// level with budget alone is sent with, naming level, when that budget
 // reads back as another level: budgetOf gives xhigh and max the same
 // 32000, so max went on as xhigh wherever the request was read back into a
 // level (parseAnthropicRequest's effortOfBudget) — a Codex account's
 // gpt-6-luna, which takes max, was sent xhigh for Memory's Max (xMopf7RF
-// on X). output_config.effort is read before the budget. A Claude before
+// on X) — and a budget cut to fit max_tokens reads as less: a rule's
+// xhigh under max_tokens 8192 went on as medium (#7389).
+// output_config.effort is read before the budget. A Claude before
 // adaptive thinking is sent the budget alone, as the searcher asks one
 // (searchBody): that effort isn't its. nil when nothing is to be added;
 // oc is the request's own output_config, kept beside it.
-func levelBeside(body []byte, oc map[string]any, level string) map[string]any {
-	if effortOfBudget(budgetOf(level)) == level {
+func levelBeside(body []byte, oc map[string]any, level string, budget int) map[string]any {
+	if effortOfBudget(budget) == level {
 		return nil
 	}
 	if model := topGet(body, "model").String(); !adaptiveOnly(model) {
@@ -1071,7 +1127,8 @@ func withFixedEffort(proto provider.Protocol, body []byte, effort string) []byte
 			Thinking *struct {
 				Type string `json:"type"`
 			} `json:"thinking"`
-			MaxTokens int `json:"max_tokens"`
+			OutputConfig map[string]any `json:"output_config"`
+			MaxTokens    int            `json:"max_tokens"`
 		}
 		if decodeJSON(body, &v) != nil {
 			return body
@@ -1083,16 +1140,38 @@ func withFixedEffort(proto provider.Protocol, body []byte, effort string) []byte
 		if v.Thinking != nil && (v.Thinking.Type == "enabled" || v.Thinking.Type == "adaptive") {
 			return withEffort(proto, body, level)
 		}
+		// the level asked in place of the agent's in every output_config
+		// that names one: the request's own, read before the budget, and
+		// its turns' (#7389: a side request's effort high went on at high
+		// for a rule's low)
+		body = withTurnEffortAs(body, level)
+		oc := v.OutputConfig
+		if oc != nil && oc["effort"] != nil {
+			oc["effort"] = level
+		} else {
+			oc = nil
+		}
 		// asked to think, with room left for the answer
 		budget := budgetOf(level)
 		if v.MaxTokens > 0 {
 			budget = min(budget, v.MaxTokens-1)
 		}
 		if budget < 1024 {
-			return body
+			// no room to think: the level still goes where the request
+			// named one, and to a Claude that reads it without thinking
+			// (claudeTakesEffort)
+			if oc == nil && claudeTakesEffort(topGet(body, "model").String()) {
+				oc = map[string]any{"effort": level}
+			}
+			if oc == nil {
+				return body
+			}
+			return withFields(body, map[string]any{"output_config": oc})
 		}
 		fields := map[string]any{"thinking": map[string]any{"type": "enabled", "budget_tokens": budget}}
-		if oc := levelBeside(body, nil, level); oc != nil {
+		if oc != nil {
+			fields["output_config"] = oc
+		} else if oc := levelBeside(body, v.OutputConfig, level, budget); oc != nil {
 			fields["output_config"] = oc
 		}
 		return withFields(body, fields)

@@ -53,6 +53,11 @@ type Option struct {
 	// Context is the tokens the model takes, when known; the picker marks
 	// the large ones
 	Context int `json:"context,omitempty"`
+	// Whole is the window prompt and reply share, when models.dev gives one
+	// larger than Context, its input limit (catalog.WholeOf): GPT-5.4 and
+	// later hold 1,050,000, of which a prompt 922,000. The picker marks the
+	// model by it, as its vendor names it (plugins#2380)
+	Whole int `json:"whole,omitempty"`
 	// Takes, on an effort field's default (Value ""), is the level the
 	// agent takes for the model with none set (Codex: the catalog entry's
 	// default_reasoning_level), shown beside "default"
@@ -151,6 +156,13 @@ type Field struct {
 	// its model no longer given to the agent, to be put back when it is
 	// (Pi's subagents, piSubagentSynced): the row shows it, "" for none
 	Gone func() string
+	// Unpick, when set, is how Reseat takes the field off a model magpie
+	// no longer serves when no other provider serves it, in place of
+	// setting the agent's own default: dsh lists magpie's models beside its
+	// own, and its own default is magpie's route out, so one provider
+	// removed took every model of magpie's from its list (Howard on
+	// Discord). dsh's start goes back to its own and the route stays.
+	Unpick func() error
 }
 
 // owns says v is the user's own in f: f is Own, or v is a value OwnValue
@@ -310,6 +322,12 @@ type Agent struct {
 	// as the app's own config says; false where that can't be read. The
 	// Agents page says where the models went (BoYanZh, #9088).
 	MenuIn func() (name string, off bool)
+	// ChosenIn, for an app that reads the file magpie writes (Path) only
+	// once the user chooses it in the app and approves it there, typing
+	// the key in the app (Infinitary's connection file), is where in the
+	// app the file is chosen and the key to type. The Agents page says so,
+	// with the path and the key to copy.
+	ChosenIn func() (where, key string)
 	// MenuOf is the id of the agent MenuIn names (Paseo's: claude). The
 	// app passes each model to that agent here, which serves it only
 	// while it is on magpie itself (MenuNotOn; BoYanZh on Discord).
@@ -363,6 +381,12 @@ type Agent struct {
 	// newest one since a time: when, the address it went to, and whether
 	// nothing answered there. Zero if there is none.
 	Reached func(since time.Time) (at time.Time, to string, refused bool)
+	// Answered, for an agent that logs the answer to each model request it
+	// sends over HTTP, is its newest one since a time: when, the URL, and
+	// the status it was answered with. One answered at the gateway's
+	// address that the gateway never saw was answered by a proxy on the
+	// way (see Drift). Zero if there is none.
+	Answered func(since time.Time) (at time.Time, to, status string)
 	// WSL is the distro an agent inside WSL lives in, "" for this
 	// machine's own (see wsl.go).
 	WSL string

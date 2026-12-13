@@ -429,18 +429,24 @@ func Stage(ctx context.Context, rel *Release, bundle string) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	zip := filepath.Join(dir, AppAsset())
-	if err := download(ctx, a, zip); err != nil {
-		os.RemoveAll(dir)
-		return "", err
-	}
 	out := filepath.Join(dir, "unzip")
-	step(ctx, StepUnpack)
-	if b, err := proc.CommandContext(ctx, "ditto", "-x", "-k", zip, out).CombinedOutput(); err != nil {
-		os.RemoveAll(dir)
-		return "", fmt.Errorf("unzip: %v: %s", err, b)
+	// a patch from the app installed, when the release has one
+	// (patch.go); else the whole zip
+	if !patchedApp(ctx, rel, bundle, out) {
+		zip := filepath.Join(dir, AppAsset())
+		if err := download(ctx, a, zip); err != nil {
+			os.RemoveAll(dir)
+			return "", err
+		}
+		step(ctx, StepUnpack)
+		if b, err := proc.CommandContext(ctx, "ditto", "-x", "-k", zip, out).CombinedOutput(); err != nil {
+			os.RemoveAll(dir)
+			return "", fmt.Errorf("unzip: %v: %s", err, b)
+		}
+		// the zip stays until the app is installed (Install removes the
+		// folder): another magpie that uses this one may ask for it
+		// (upstream.go)
 	}
-	os.Remove(zip)
 	// the zip holds magpie.app, which leaves that name at once: a folder
 	// ending in .app beside the installed one is taken by LaunchServices
 	// for a second magpie, and Spotlight lists it after it is gone (#3965)
@@ -800,17 +806,26 @@ func StageBinary(ctx context.Context, rel *Release) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return stageBinaryFor(ctx, a, exe)
+	return stageBinaryFrom(ctx, rel, BinaryAsset(), a, exe)
 }
 
+// stageBinaryFor downloads a for exe, whole.
 func stageBinaryFor(ctx context.Context, a Asset, exe string) (string, error) {
+	return stageBinaryFrom(ctx, nil, "", a, exe)
+}
+
+// stageBinaryFrom downloads a, rel's file name, for exe: made from exe and
+// a patch when rel has one from it (patch.go), else whole.
+func stageBinaryFrom(ctx context.Context, rel *Release, name string, a Asset, exe string) (string, error) {
 	tmp, err := binaryStage(exe)
 	if err != nil {
 		return "", err
 	}
-	if err := download(ctx, a, tmp); err != nil {
-		dropStage(tmp)
-		return "", err
+	if !patchedBinary(ctx, rel, name, exe, tmp) {
+		if err := download(ctx, a, tmp); err != nil {
+			dropStage(tmp)
+			return "", err
+		}
 	}
 	if err := os.Chmod(tmp, 0o755); err != nil {
 		os.Remove(tmp)
@@ -1428,6 +1443,10 @@ func download(ctx context.Context, a Asset, path string) error {
 	if a.SHA256 == "" {
 		return errors.New("the release lists no checksum for " + filepath.Base(path))
 	}
+	// a file another magpie pushed to this one (push.go), and nothing else
+	if p, ok := ctx.Value(pushedKey{}).(pushedFile); ok {
+		return takePushed(ctx, p, a, path)
+	}
 	// the attestation of the signed checksum, before the bytes are fetched
 	if err := attestedFile(ctx, a, filepath.Base(path)); err != nil {
 		return err
@@ -1436,6 +1455,11 @@ func download(ctx context.Context, a Asset, path string) error {
 	// go is said so here, not asked to go on from its end (416)
 	if err := clearFile(path); err != nil {
 		return err
+	}
+	// another magpie this one uses, when it has the file (upstream.go):
+	// its bytes are checked against the same signed checksum
+	if fromUpstream(ctx, a, path) {
+		return nil
 	}
 	var err error
 	// the tries go to a's own address, then, once it answered busy

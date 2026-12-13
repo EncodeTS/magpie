@@ -337,7 +337,7 @@ func (p Provider) lists() bool {
 	if p.IsPlugin() || p.ListsOff() {
 		return false
 	}
-	pr := Preset(p.Preset)
+	pr := p.listPreset()
 	// keys on plans of their own each have a list (fetchPerKey), the
 	// plans' own and the pay as you go's
 	return p.Account != nil || pr == nil || !pr.NoList || strings.TrimSpace(p.ModelsURL) != "" || p.listRegion(pr) || p.plansMixed()
@@ -634,7 +634,7 @@ func (p Provider) fetchList(ctx context.Context) ([]catalog.Model, error) {
 	// a vendor with no list to ask (Bedrock's runtime): the preset's
 	// models are it, unless the user said where one is or the provider
 	// sits at a region that serves one after all
-	if pr := Preset(p.Preset); pr != nil && pr.NoList && strings.TrimSpace(p.ModelsURL) == "" && !p.listRegion(pr) && !p.plansMixed() {
+	if pr := p.listPreset(); pr != nil && pr.NoList && strings.TrimSpace(p.ModelsURL) == "" && !p.listRegion(pr) && !p.plansMixed() {
 		return catalog.Chat(p.planModels(nil)), nil
 	}
 	// keys on plans of their own (KeyAccount.Plan): each key's plan's
@@ -700,7 +700,7 @@ func (p Provider) ListAll(ctx context.Context) ([]catalog.Model, error) {
 		return nil, ErrListOff
 	}
 	ctx = p.ownRequests(p.Via(ctx), probelog.KindList)
-	if pr := Preset(p.Preset); pr != nil && pr.NoList && strings.TrimSpace(p.ModelsURL) == "" && !p.listRegion(pr) {
+	if pr := p.listPreset(); pr != nil && pr.NoList && strings.TrimSpace(p.ModelsURL) == "" && !p.listRegion(pr) {
 		// with its embedding and rerank models, marked so (Voyage AI's)
 		return append(p.planModels(nil), p.PlanRetrieval("")...), nil
 	}
@@ -733,7 +733,7 @@ func (p Provider) ListAsks() bool {
 	if p.Account != nil || p.DecideOnly() || p.ListsOff() {
 		return false
 	}
-	pr := Preset(p.Preset)
+	pr := p.listPreset()
 	return pr == nil || !pr.NoList || strings.TrimSpace(p.ModelsURL) != "" || p.listRegion(pr)
 }
 
@@ -1134,7 +1134,7 @@ func (p Provider) fetchOne(ctx context.Context) (fetched, error) {
 			// listed as the Gemini API lists them, the key in its header,
 			// and merged like any other protocol's list (#1346)
 			asked[protoBase] = true
-			ms, _, err := catalog.FetchGemini(ctx, protoBase, p.Key, p.listHeadersAt(protoBase))
+			ms, _, err := catalog.FetchGeminiAs(ctx, protoBase, p.Key, p.listHeadersAt(protoBase), p.geminiListAuth(protoBase))
 			if err != nil {
 				if !slices.Contains(errs, err.Error()) {
 					errs = append(errs, err.Error())
@@ -1402,11 +1402,46 @@ func (p Provider) keepDeadSides(dead []string, answered []side) (kept []catalog.
 	return kept, out
 }
 
+// listPreset is the preset whose model list p has: its own, or, for a
+// provider added by its address alone (no preset: a custom provider, or
+// an import from another app at an address not quite the preset's), the
+// Volcengine Ark preset when p is at one of Ark's plans (arkPlanAt). Those
+// plans have no list to ask: the Agent Plan's /api/plan/v3/models answers
+// 401 or 404 to its own key (光明, 12-13) and the Coding Plan's lists Ark's
+// whole catalog, so a custom provider at the Agent Plan showed that error
+// and no models, and one at the Coding Plan models it doesn't serve. They
+// get the plan's models instead, as the preset's own provider does.
+func (p Provider) listPreset() *PresetDef {
+	if p.Preset != "" || p.Account != nil || p.IsPlugin() {
+		return Preset(p.Preset)
+	}
+	if arkPlanAt(p) {
+		return Preset("volcengine")
+	}
+	return nil
+}
+
+// arkPlanAt reports whether p is asked at one of Volcengine Ark's plans,
+// its Coding Plan (/api/coding) or Agent Plan (/api/plan), on an Ark host
+// (volcPlanOf's rule), at the endpoints of the preset's region for it.
+// Ark's pay as you go (/api/v3) lists its models, and is not one.
+func arkPlanAt(p Provider) bool {
+	if _, _, _, ok := volcPlanOf(p); !ok {
+		return false
+	}
+	pr := Preset("volcengine")
+	if pr == nil {
+		return false
+	}
+	r := p.regionOf(pr)
+	return r != nil && r.Models != nil && !r.Lists
+}
+
 // planOnly is the models of the plan p is at, when it is one of a preset
 // that lists nothing at a region that doesn't either: its models are the
 // plan's, and no list is asked for.
 func (p Provider) planOnly() ([]catalog.Model, bool) {
-	pr := Preset(p.Preset)
+	pr := p.listPreset()
 	if pr == nil || !pr.NoList || strings.TrimSpace(p.ModelsURL) != "" || p.listRegion(pr) {
 		return nil, false
 	}
@@ -1482,7 +1517,7 @@ func basePath(raw string) string {
 // as it came. A region with models of its own (Tencent Cloud's Token Plan,
 // or one of Volcengine's plans) is a plan with those.
 func (p Provider) planModels(ms []catalog.Model) []catalog.Model {
-	pr := Preset(p.Preset)
+	pr := p.listPreset()
 	if pr == nil {
 		return ms
 	}
@@ -1617,7 +1652,7 @@ func (p Provider) PlanVideos() []catalog.Model {
 }
 
 func (p Provider) planMedia(ids func(*Region) []string, draws, films bool, serves string) []catalog.Model {
-	pr := Preset(p.Preset)
+	pr := p.listPreset()
 	if pr == nil {
 		return nil
 	}
@@ -2158,13 +2193,18 @@ func (p Provider) ExposedOf(avail []catalog.Model) []catalog.Model {
 	if p.FreeOnly {
 		return p.FreeOf(settings.Shared(), avail)
 	}
-	// another magpie's list is already the models its user exposed
+	return p.firstMany(avail)
+}
+
+// firstMany is the first manyModels of avail: more than an agent's picker
+// wants. It shows the first slice of the vendor's own list — theirs run
+// newest first — and lets the user pick from the rest; nothing here is
+// compiled in. Another magpie's list is already the models its user
+// exposed, so it is served whole.
+func (p Provider) firstMany(avail []catalog.Model) []catalog.Model {
 	if len(avail) <= manyModels || p.IsRemoteMagpie() {
 		return avail
 	}
-	// More than an agent's picker wants. Show the first slice of the
-	// vendor's own list — theirs run newest first — and let the user pick
-	// from the rest; nothing here is compiled in.
 	return avail[:manyModels]
 }
 
@@ -2174,12 +2214,15 @@ func (p Provider) servable(avail []catalog.Model) []catalog.Model {
 	return slices.DeleteFunc(slices.Clone(avail), func(m catalog.Model) bool { return noAPI(m.ID) })
 }
 
-// NewestInFamily is the models Best in family would serve of avail, the
-// vendor's list (Available), before the first 24 are taken: the newest of
-// each family among those it can be asked for (catalog.BestInFamily),
-// whichever mode is on, so the editor can draw them before it is saved.
+// NewestInFamily is the models Best in family serves of avail, the
+// vendor's list (Available): the newest of each family among those it can
+// be asked for (catalog.BestInFamily), each in its family's place, then
+// the first 24 of them, whichever mode is on, so the editor draws what it
+// will serve before it is saved. The cut is the one ExposedOf makes, so a
+// model the editor marks best is one an agent is given (#9871: a newer
+// GLM the vendor listed last was marked and not served).
 func (p Provider) NewestInFamily(avail []catalog.Model) []catalog.Model {
-	return catalog.BestInFamily(p.servable(avail))
+	return p.firstMany(catalog.BestInFamily(p.servable(avail)))
 }
 
 // FreeOf is the models of avail p marks free (ListsFree): what Free only
@@ -4205,7 +4248,8 @@ type Entry struct {
 	// the least of its members')
 	Output int `json:"output,omitempty"`
 	// OutputSet is set when Output is a Max output the user typed on the
-	// provider, for the model or for all of its models (outputOf). An
+	// provider, for the model or for all of its models (outputOf), or on
+	// the routing group (Group.Output). An
 	// agent's own cap on a vendor's figure gives way to it (#2064).
 	OutputSet bool `json:"-"`
 	// Family is the provider's or group's tag (see Visible).
@@ -5009,6 +5053,16 @@ func (p Provider) ReplyLimit(m catalog.Model) int {
 // ReplyLimitIn is ReplyLimit from settings s already read.
 func (p Provider) ReplyLimitIn(m catalog.Model, s settings.Settings) int { return p.replyLimit(m, s) }
 
+// PublishedReplyLimitIn is ReplyLimitIn as it is handed out beside window:
+// a Max output the user set as typed (TypedOutputWithin), else the vendor's
+// figure with room left for the request (OutputWithin).
+func (p Provider) PublishedReplyLimitIn(m catalog.Model, s settings.Settings, window int) int {
+	if outputOf(s, p.ID, m.ID) > 0 {
+		return TypedOutputWithin(window, p.replyLimit(m, s))
+	}
+	return OutputWithin(window, p.replyLimit(m, s))
+}
+
 func (p Provider) replyLimit(m catalog.Model, s settings.Settings) int {
 	output := m.Output
 	if output == 0 {
@@ -5025,25 +5079,53 @@ func (p Provider) replyLimit(m catalog.Model, s settings.Settings) int {
 	return output
 }
 
-// OutputWithin is a reply limit as it is published beside a window: kept
-// within it. models.dev lists some models' output above the window their
-// vendor's own list gives (Grok's grok-4.7: 500000 against the 256000 its
-// backend says, #1438; deepseek-chat's 384000 against 128000, #338), and a
-// client that reads both sizes its replies past what the window holds. An
-// unknown window or output is left as it is. Every place that hands out the
-// pair uses it — the agents' files, the gateway's model lists, the GUI and
-// the CLI — while a request is still lowered only to the model's own limit
-// (Entry.Output, withMaxOutput).
+// OutputWithin is a reply limit as it is published beside a window: one
+// that leaves the window room for the request. models.dev lists some
+// models' output at or above their window (Grok's grok-4.7: 500000 against
+// the 256000 its backend says, #1438; deepseek-chat's 384000 against
+// 128000, #338; Kimi K3's 1M beside its 1M window), a budget the request
+// and the reply share rather than a reply's own limit, and a group told a
+// window shorter than its longest member's output had that output cut to
+// the window. An agent keeps the output it is told free of its window, so
+// told both alike it had no room left: Antigravity's swarm members failed
+// at start on a 512000-token group told 512000 of output ("所需上下文预算
+// 472000", 辰林鸭 on Discord), and agents that compact at the window less
+// the output compacted at once. A figure over three quarters of the window
+// is read as such a shared budget, and a quarter of the window is
+// published instead; one at or under three quarters (GLM-4.5's 98304 of
+// 131072, MiniMax's 131072 of 204800) is the vendor's own reply limit and
+// stays. An unknown window or output is left as it is. Every place that
+// hands out the pair uses it — the agents' files, the gateway's model
+// lists, the GUI and the CLI — while a request is still lowered only to
+// the model's own limit (Entry.Output, withMaxOutput). A Max output the
+// user typed is published as typed (TypedOutputWithin).
 func OutputWithin(window, output int) int {
+	if window > 0 && output > window/4*3 {
+		return window / 4
+	}
+	return output
+}
+
+// TypedOutputWithin is a Max output the user typed, published beside a
+// window: as typed, only kept from going past the window. magpie's reading
+// of a vendor's figure (OutputWithin) never overrides a number the user
+// set.
+func TypedOutputWithin(window, output int) int {
 	if window > 0 && output > window {
 		return window
 	}
 	return output
 }
 
-// PublishedOutput is e's reply limit as it is handed out beside its window
-// (OutputWithin).
-func (e Entry) PublishedOutput() int { return OutputWithin(e.Context, e.Output) }
+// PublishedOutput is e's reply limit as it is handed out beside its window:
+// the user's Max output as typed (TypedOutputWithin), else the vendor's
+// figure with room left for the request (OutputWithin).
+func (e Entry) PublishedOutput() int {
+	if e.OutputSet {
+		return TypedOutputWithin(e.Context, e.Output)
+	}
+	return OutputWithin(e.Context, e.Output)
+}
 
 func outputOf(s settings.Settings, providerID, model string) int {
 	if n := s.ModelOutputs[providerID+"/"+model]; n > 0 {

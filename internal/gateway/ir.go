@@ -125,6 +125,13 @@ type Part struct {
 const (
 	sealAnthropic = "anthropic"
 	sealResponses = "responses"
+	// sealDeferred is Claude Code's deferred-tool markup as it sent it,
+	// for a request rebuilt for a Messages upstream (Request.asSent): a
+	// message's tool_addition, tool_removal or tool_reference block (a
+	// ServerBlock), and a tool_result's content that names the tools
+	// ToolSearch loaded (a ToolResult's Sealed). Every other API is told
+	// of them as before, in Text (#9906).
+	sealDeferred = "deferred"
 )
 
 // sealedBy reports whether p is reasoning api sealed.
@@ -198,6 +205,9 @@ type Tool struct {
 	// tools that ToolSearch loads, offered from where they were loaded
 	// (Part.Loads), not from the start (#2660)
 	Deferred bool
+	// cache is the TTL of the client's own cache mark on the tool, which
+	// a request rebuilt as sent keeps (Request.asSent)
+	cache string
 }
 
 // Request is a call to a model, whichever API it arrived in.
@@ -300,7 +310,9 @@ type Request struct {
 	// take audio (takesAudio): a sound given inline goes to it as an audio
 	// block on Messages. Anthropic's own API has none, and a vendor or
 	// relay speaking Messages may turn one away, so to any other it is
-	// told of in words.
+	// told of in words. On Responses it is set for a Codex account's model
+	// that takes audio, which is sent the sound as Codex sends one
+	// (codex_audio.go).
 	audioOn bool
 	// serverBlocks is set on a request built for DeepSeek's own Anthropic
 	// API (isDeepSeekOwnAnthropic): the search and fetch blocks its server
@@ -309,6 +321,28 @@ type Request struct {
 	// blocks of a tool it didn't run, so to any other they are left out, as
 	// they were before #9689.
 	serverBlocks bool
+	// asSent is set on a Messages request read to be built for a Messages
+	// upstream (parseTranslated): what Claude Code sent that the IR has no
+	// words for goes as it sent it, so its prompt cache reads the turn
+	// before (#9906). Its deferred tools keep defer_loading, and the
+	// DeferredToolPlaceholder goes where it was (placeholder,
+	// placeholderAt); its tool_addition, tool_removal and tool_reference
+	// blocks, and the tool_reference blocks of ToolSearch's results, go as
+	// they came (sealDeferred); a message of role system stays one; the
+	// system goes in its blocks, each mark where it was (systemAsSent),
+	// while what magpie made of it is still what it read (systemSaid); and
+	// magpie's advisor tool, when it runs the advisor, goes where Claude
+	// Code's was (advisorAt, advisorDeferred). Without them a tool that
+	// ToolSearch loaded was offered from the start, and the whole prompt
+	// written to the cache again at every load. Only the Messages builder
+	// reads them: any other API gets the request as before.
+	asSent          bool
+	systemAsSent    json.RawMessage
+	systemSaid      string
+	placeholder     json.RawMessage
+	placeholderAt   int
+	advisorAt       int
+	advisorDeferred bool
 	// signer, on a request built for chat completions, is the provider
 	// it goes to: a tool call's Gemini signature that provider gave goes
 	// back to it in extra_content, whatever its host (buildChat)
@@ -365,6 +399,13 @@ type Request struct {
 	ThinkOff  bool
 	Parallel  *bool // parallel tool calls allowed
 	WebSearch bool  // the client offered its provider's own web search
+	// OutputEffort is an Anthropic request's output_config.effort sent
+	// beside no thinking, or thinking off: how much the model spends on
+	// its whole reply, which a Claude that takes it reads with or without
+	// thinking (claudeTakesEffort). It doesn't ask the model to reason, so
+	// it is not Effort, which would turn thinking on, and it goes on to a
+	// Claude that takes it alone (#6621).
+	OutputEffort string
 	// WebSearchScoped is set when the client's web_search tool named
 	// allowed_domains or blocked_domains (search_deepseek.go).
 	WebSearchScoped bool

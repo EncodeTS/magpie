@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 
@@ -328,11 +329,18 @@ func withoutForeignDisplay(body []byte) []byte {
 	if !bodyHas(body, `"display"`) || !topGet(body, "thinking").Get("display").Exists() {
 		return body
 	}
-	m := modelOf(body)
-	if _, _, ok := claudeVersionOf(m); ok || m == "" || strings.Contains(strings.ToLower(m), "claude") {
+	if !foreignDisplay(modelOf(body)) {
 		return body
 	}
 	return withDisplay(body, true)
+}
+
+// foreignDisplay says a body naming model m has its thinking.display
+// taken out (withoutForeignDisplay): m names no Claude, however a relay
+// spells it.
+func foreignDisplay(m string) bool {
+	_, _, claude := claudeVersionOf(m)
+	return !claude && m != "" && !strings.Contains(strings.ToLower(m), "claude")
 }
 
 // withDisplay is body with thinking.display left out, or (not all) only a
@@ -340,24 +348,33 @@ func withoutForeignDisplay(body []byte) []byte {
 // thinking still shown; "updates", or any other, left out, as Claude Code
 // itself sends it again.
 func withDisplay(body []byte, all bool) []byte {
-	var v struct {
-		Thinking map[string]any `json:"thinking"`
+	return rewriteTopMember(body, "thinking", func(raw []byte) ([]byte, bool) {
+		return thinkingDisplayCut(raw, all)
+	})
+}
+
+// thinkingDisplayCut is withDisplay's thinking for raw, the thinking
+// object as it came; false when it stays as it is.
+func thinkingDisplayCut(raw []byte, all bool) ([]byte, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var t map[string]any
+	if dec.Decode(&t) != nil || t == nil {
+		return nil, false
 	}
-	if json.Unmarshal(body, &v) != nil || v.Thinking == nil {
-		return body
-	}
-	d, _ := v.Thinking["display"].(string)
+	d, _ := t["display"].(string)
 	switch {
 	case all:
-		delete(v.Thinking, "display")
+		delete(t, "display")
 	case knownDisplay(d):
-		return body
+		return nil, false
 	case d == "highlights":
-		v.Thinking["display"] = "summarized"
+		t["display"] = "summarized"
 	default:
-		delete(v.Thinking, "display")
+		delete(t, "display")
 	}
-	return withFields(body, map[string]any{"thinking": v.Thinking})
+	out, err := marshalPlain(t)
+	return out, err == nil
 }
 
 // hasTurnEffort is a request with an output_config on one of its messages.
@@ -409,6 +426,48 @@ func withoutTurnEffort(body []byte) []byte {
 		out = append(out, b)
 	}
 	return withFields(body, map[string]any{"messages": out})
+}
+
+// withTurnEffortAs is body with every effort its messages' output_config
+// names (Claude Code's {role: "system"} message) set to level: a level
+// magpie asks in place of the agent's, which a turn's own effort would
+// otherwise win over, read after the request's (turnEffort) and by
+// Anthropic for that turn (#7389). The rest of each message goes as sent.
+func withTurnEffortAs(body []byte, level string) []byte {
+	if level == "" || !hasTurnEffort(body) {
+		return body
+	}
+	var v struct {
+		Messages []json.RawMessage `json:"messages"`
+	}
+	if json.Unmarshal(body, &v) != nil {
+		return body
+	}
+	want, _ := json.Marshal(level)
+	changed := false
+	for i, raw := range v.Messages {
+		if e := topGet(raw, "output_config").Get("effort"); !e.Exists() || e.String() == level {
+			continue
+		}
+		var m, oc map[string]json.RawMessage
+		if json.Unmarshal(raw, &m) != nil || json.Unmarshal(m["output_config"], &oc) != nil || oc == nil {
+			continue
+		}
+		oc["effort"] = want
+		b, err := marshalPlain(oc)
+		if err != nil {
+			return body
+		}
+		m["output_config"] = b
+		if b, err = marshalPlain(m); err != nil {
+			return body
+		}
+		v.Messages[i], changed = b, true
+	}
+	if !changed {
+		return body
+	}
+	return withFields(body, map[string]any{"messages": v.Messages})
 }
 
 // withSystemOnTop is body with no system message inside messages: the text

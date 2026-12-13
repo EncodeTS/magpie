@@ -243,8 +243,8 @@ func openBotEntry(gw string) openBotProvider {
 			e.ContextWindow = m.Context
 		}
 		// OpenBot ignores maxOutput with no window and wants it below one
-		if e.ContextWindow > 0 && m.Output >= 256 && m.Output <= 1_000_000 && m.Output < e.ContextWindow {
-			e.MaxOutput = m.Output
+		if out := maxTokens(m); e.ContextWindow > 0 && out >= 256 && out <= 1_000_000 && out < e.ContextWindow {
+			e.MaxOutput = out
 		}
 		e.ReasoningEfforts = openBotEffortField(m)
 		e.Inputs = openBotInputs(m)
@@ -399,7 +399,7 @@ func openBotWire(path string, want openBotProvider) error {
 	} else {
 		list = append(list, w)
 	}
-	if _, has := edit.GetJSON(path, "version"); !has {
+	if !edit.HasJSON(path, "version") {
 		return edit.SetJSON(path, edit.KV{Path: "version", Value: 1}, edit.KV{Path: "providers", Value: list})
 	}
 	return edit.SetJSON(path, edit.KV{Path: "providers", Value: list})

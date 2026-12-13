@@ -1139,7 +1139,17 @@ function holdsLine(h, prov) {
     };
     line.append(" ", b);
   } else if (priced) line.append(" ", el("span", "", "≈ " + cost(h.cost)));
+  // the last figure told before the window ran out, kept once its calls
+  // may have been paid from credits or a bonus instead (Norethcy on X),
+  // says when it was reckoned
+  if (h.asOf) {
+    const last = line.lastChild;
+    if (last.nodeType === 1 && last.tagName === "SPAN") last.textContent += " ·";
+    else line.append(" ·");
+    line.append(" ", el("span", "", t("as of {at}", { at: quotaCycleDate(h.asOf) })));
+  }
   line.title = [
+    ...(h.asOf ? [t("Reckoned {at}, before the window ran out: calls since may have been paid from credits, a bonus or extra usage, so they aren't in it", { at: quotaCycleDate(h.asOf) })] : []),
     usageWithCache ? (h.priced ? t("The whole window ≈ {tokens} tokens, cache read and written included, ≈ {cost} at API list prices", { tokens, cost: cost(h.cost) })
       : t("The whole window ≈ {tokens} tokens, cache read and written included; some of its models have no API price", { tokens }))
       : h.priced ? t("The whole window ≈ {tokens} tokens of input and output, ≈ {cost} at API list prices", { tokens, cost: cost(h.cost) })
@@ -1212,6 +1222,13 @@ function usageFoldAgents(groups, total, now = Date.now()) {
   const folded = groups.filter(folds);
   if (folded.length < 2) return { kept: groups, folded: [] };
   return { kept: groups.filter((g) => !folds(g)), folded };
+}
+// a sum's histograms of its replies' own speeds and floors (usage.Rates)
+// with another's counted in, for a row that adds rows up
+function ledRatesPlus(a = {}, b) {
+  const out = { s: { ...a.s }, f: { ...a.f } };
+  for (const k in out) for (const bin in b[k]) out[k][bin] = (out[k][bin] || 0) + b[k][bin];
+  return out;
 }
 // usageSum adds groups' counts up, as one group
 function usageSum(groups) {
@@ -1325,6 +1342,18 @@ function renderUsage() {
     keptIcons = null;
     return box;
   };
+  // a model's or an account's cache read for under half of its prompt,
+  // over five calls or more, is drawn red (KaCli on Discord): a provider
+  // whose cache works reads most of an agent's prompt back, so under half
+  // is a cache that isn't working, and the prompt is billed in full. Fewer
+  // calls are a conversation's first turns, which only write it. A
+  // decision model's (System One's) short asks are left out: they are
+  // meant to be cached little
+  const lowHit = (id, g, h) => {
+    if (h >= 0.5 || g.calls < 5 || id !== "usageModels" && id !== "usageAccounts") return false;
+    const p = provById(g.provider);
+    return !p || !(decideOnly(p) || g.model && decidesModel(p, g.model));
+  };
   const row = (id, g, act) => {
     const r = el("div", "row stat");
     r.dataset.id = g.id || "";
@@ -1372,8 +1401,10 @@ function renderUsage() {
     // how much of its prompt came from the cache, counted as the cache
     // read tile counts it (#925)
     const hitRate = cacheHitOf(g);
-    const hit = g.cache_read && hitRate !== null ? " · " + t("hit rate {p}", { p: hitPct(hitRate) }) : "";
-    num.append(el("b", "", fmtN(usageTokens(g))), Object.assign(el("small", "", t("{a} in · {b} out", { a: fmtN(g.input), b: fmtN(g.output) }) + (g.cache_read ? " · " + t("{n} cached", { n: fmtN(g.cache_read) }) : "") + hit), { title: hit && cacheHitTip(g) }));
+    const hit = g.cache_read && hitRate !== null ? t("hit rate {p}", { p: hitPct(hitRate) }) : "";
+    const small = el("small", "", t("{a} in · {b} out", { a: fmtN(g.input), b: fmtN(g.output) }) + (g.cache_read ? " · " + t("{n} cached", { n: fmtN(g.cache_read) }) : ""));
+    if (hit) small.append(" · ", el("span", lowHit(id, g, hitRate) ? "us-hit-low" : "", hit));
+    num.append(el("b", "", fmtN(usageTokens(g))), Object.assign(small, { title: hit && cacheHitTip(g) }));
     r.append(num);
     r.append(el("div", "cost", fmtCost(g, g.provider) || ""));
     if (act) act(r, g);
@@ -3028,7 +3059,7 @@ function ledDetail(r) {
   }
   if (r.priced) add("Cost", fmtCost({ cost: r.cost, unpriced: 0 }, r.provider));
   if (r.credits != null) add("Credits", ledCredits({ credits: r.credits, credited: 1 }).textContent);
-  if (ledRowSpeed(r)) add("Speed", t("{n} tok/s", { n: ledNum(Math.round(ledRowSpeed(r))) }));
+  if (ledRowSpeed(r)) add("Speed", [t("{n} tok/s", { n: ledNum(Math.round(ledRowSpeed(r))) }), ledWholeSpeed(r)].filter(Boolean).join(" · "));
   else if (ledFloorSpeed(r)) add("Speed", "≥" + t("{n} tok/s", { n: ledNum(Math.round(ledFloorSpeed(r))) }));
   // none, and why in words, for a reader who can't hover the dash (ohblue
   // on X: "why do some show no speed?")
@@ -4303,6 +4334,10 @@ const LED_CODEX_WINDOW_MS = 1000, LED_CODEX_BODY = 100;
 const ledCodexTurn = (r) => r.source === "log" && r.agent === "codex" && r.ttft_ms > 0;
 // how fast a reply wrote, in tokens a second: 0 when it can't tell
 const ledRowSpeed = (r) => { const d = ledDecode(r); return d ? d.n / (d.w / 1000) : 0; };
+// its output over the whole request, the wait for the first token counted
+// too, beside a speed that leaves it out (renguangqian on Discord); said
+// where the speed is, in its tooltip and the row's details
+const ledWholeSpeed = (r) => ledRowSpeed(r) && r.out > 0 && r.ms > 0 ? t("{n} tok/s counting the wait for the first token", { n: ledNum(Math.round(r.out / (r.ms / 1000))) }) : "";
 // the least a reply read from a session file wrote at, in tokens a second:
 // the file has no first token, only when the line that asked for it and its
 // last line were written (Claude Code's are each block's end), so its tokens
@@ -4854,7 +4889,7 @@ function renderLedger() {
     const ttft = r.ttft_ms > 0 ? " · " + t("TTFT {ms}", { ms: ledTook(r.ttft_ms) }) : "";
     td(v ? t("{n} tok/s", { n: ledNum(Math.round(v)) }) : floor ? "≥" + t("{n} tok/s", { n: ledNum(Math.round(floor)) }) : "—", "n speed" + (v || floor ? "" : " faint"),
       v ? (ledDecode(r).answer ? t("{n} answer tokens in {ms} after the first text, the {r} reasoning tokens before it left out", { n: ledNum(ledDecode(r).n), ms: ledTook(ledDecode(r).w), r: ledNum(r.reasoning) })
-        : t("{n} output tokens in {ms} after the first", { n: ledNum(ledDecode(r).n), ms: ledTook(ledDecode(r).w) })) + ttft
+        : t("{n} output tokens in {ms} after the first", { n: ledNum(ledDecode(r).n), ms: ledTook(ledDecode(r).w) })) + ttft + (ledWholeSpeed(r) && " · " + ledWholeSpeed(r))
         : floor && f.gateway && f.answer ? t("At least: {n} answer tokens in {ms} after the first token, the {r} reasoning tokens left out. No first text was recorded, so reasoning after the first token is counted too", { n: ledNum(f.n), ms: ledTook(f.w), r: ledNum(r.reasoning) }) + ttft
         : floor && f.gateway ? t("At least: {n} output tokens in {ms}, from the request to its last token, the wait for the first one counted too", { n: ledNum(r.out), ms: ledTook(r.ms) }) + ". " + ledNoSpeed_(r) + ttft
         : floor && f.answer ? t("At least: {n} answer tokens in {ms} after the first token, the {r} reasoning tokens left out. The session file has no first text, so reasoning after the first token is counted too", { n: ledNum(f.n), ms: ledTook(f.w), r: ledNum(r.reasoning) }) + ttft

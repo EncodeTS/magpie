@@ -740,12 +740,12 @@ func hasSealedAgentMessage(body []byte) bool {
 }
 
 // mayBeAgentMessage says raw, an input item, holds agent_message as it is
-// or a \u escape that could write one of its characters.
+// or a \u escape that could write one of its characters (mayEscapeASCII).
 func mayBeAgentMessage(raw []byte) bool {
-	return bytes.Contains(raw, agentMessageBytes) || bytes.Contains(raw, unicodeEscape)
+	return bytes.Contains(raw, agentMessageBytes) || mayEscapeASCII(raw)
 }
 
-var agentMessageBytes, unicodeEscape = []byte("agent_message"), []byte(`\u`)
+var agentMessageBytes = []byte("agent_message")
 
 // sealedAgentItem says raw, an input item, is an agent message with a
 // native sealed payload.
@@ -1755,7 +1755,15 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 			res.Body = io.NopCloser(bytes.NewReader(msg))
 			// its credits and resets looked at above, a 429 that names
 			// when the account is back holds it till then (codexHolds)
-			noteCodexHold(holdKey, res.StatusCode, res.Header, msg, relayOnCredits(on))
+			// (the most the user set a limit rests it: its account's, or
+			// the Codex subscription's for Codex's own sign-in, #1421)
+			var most time.Duration
+			if on != nil {
+				most = on.LimitRestMost()
+			} else if p, err := provider.Find("codex"); err == nil {
+				most = p.LimitRestMost()
+			}
+			noteCodexHold(holdKey, res.StatusCode, res.Header, msg, relayOnCredits(on), most)
 			if codexBusy(res.StatusCode, msg) {
 				restOver(res.StatusCode, res.Header, msg)
 			}
@@ -2643,6 +2651,12 @@ func callKind(h http.Header) string {
 	}
 	if v == "" && h.Get("User-Agent") == ReviewAgent {
 		v = usage.KindGroupReview
+	}
+	if v == "" && h.Get("User-Agent") == TranslateAgent {
+		v = usage.KindTranslate // the listings' translation (internal/gui)
+	}
+	if v == "" && h.Get("User-Agent") == GroupDraftAgent {
+		v = usage.KindGroupDraft // a routing group drafted (internal/gui)
 	}
 	if v == "" && h.Get("x-openai-codex-luna-reserve") != "" {
 		v = "luna_reserve"

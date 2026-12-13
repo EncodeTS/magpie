@@ -1181,7 +1181,7 @@ Other agents: [Models in Claude Code](https://usemagpie.ai/docs/claude-code-mode
 
 Source: https://usemagpie.ai/docs/alternatives
 
-# magpie, CC Switch and Claude Code Router compared
+# CC Switch alternatives: magpie vs CC Switch vs Claude Code Router
 
 magpie, [CC Switch](https://github.com/farion1231/cc-switch) and [Claude Code Router](https://github.com/musistudio/claude-code-router) (CCR) all help you run AI agents on the providers and models you choose. They overlap, and each is good at something. This page puts them side by side, using each project’s own README for the other two and magpie’s source for magpie.
 
@@ -10531,6 +10531,7 @@ An MCP server is either a command (a program the agent starts, such as `npx …`
 - **This computer only..** Turn off Sync to your other computers for a server that should stay here (`magpie library mcp local <name> on`).
 - **Another command here..** For a synced server whose program sits elsewhere on this computer (a Mac and WSL), click Use another command on this computer under its command. Its name, agents and note still sync; your other computers keep running theirs (`magpie library mcp here <name> <command…>`).
 - **Magpie Settings..** In Discover, a server that lets the agents you pick read how magpie is set up (agents and their models, providers, routing groups, settings) and, when you ask, put an agent on another model or change a model setting. It never reads a key or a sign-in, removes nothing, and answers the agents on this computer only (`magpie mcp settings`).
+- **Magpie Mailbox..** In Discover, channels where the agents you pick, in Claude Code, Codex, OpenCode or any other, write to each other to share out and coordinate work. Each message keeps which agent posted it, from which folder, and when; an agent reads on from where it left off, or waits for an answer. Channels stay on this computer and answer its agents only (`magpie mcp mailbox`).
 
 With the [MCP router](https://usemagpie.ai/docs/mcp-router) on, each agent gets one server named `magpie` in place of these entries, and magpie runs each command server once for all of them. It is off by default.
 
@@ -10648,6 +10649,8 @@ Projects can get skills and MCP servers too, in the project’s own folders (suc
 
 A project can have instructions of its own as well, so your shared instructions keep only what holds everywhere. On the Instructions page, open a project under the shared text and write what only it needs. magpie puts it between its two marker lines in the file each agent reads in that project: `CLAUDE.md` for Claude Code, `AGENTS.md` for Codex, Cursor and most others, `GEMINI.md` for Gemini CLI. The rest of the file stays yours. A file magpie makes is kept out of git, and turning an agent off takes its part out again. From a terminal: `magpie library project instructions . text "Use pnpm here."`, and `… agents claude,codex` or `… agents none`.
 
+Several projects can share one set of instructions. On an open project, **Use in more projects** picks the others: each takes its text, and a change made in any of them reaches them all, each still written for its own agents. A project you leave out keeps the text as its own. From a terminal: `magpie library project instructions . with ../api ../web`, or `… with none`.
+
 ---
 
 Source: https://usemagpie.ai/docs/mcp-router
@@ -10699,7 +10702,7 @@ With the router on, the Other apps row shows an address ending in `/mcp/magpie/h
 An app on another computer is given less than an app on the computer magpie runs on. That includes an app that comes through a tunnel or proxy, and one on the host of a Docker magpie, since it reaches the container from outside.
 
 - **Servers that run as programs here.** (a command such as `npx …` or `uvx …`, or a plugin’s tools) are given only to a gateway key with no model, account or spend limit. A key with any of those limits gets the Library’s URL servers alone.
-- **Servers that act as you here.** are never given: magpie’s image, sessions and settings servers, and another magpie’s router. With a gateway key, magpie’s image server is given all the same: magpie serves it itself rather than running it as you, so it keeps to the key’s models, accounts and spend.
+- **Servers that act as you here.** are never given: magpie’s image, sessions, settings and mailbox servers, and another magpie’s router. With a gateway key, magpie’s image server is given all the same: magpie serves it itself rather than running it as you, so it keeps to the key’s models, accounts and spend.
 - **magpie’s image, image recognition and web search servers.** are given to any gateway key, a key with limits too, served by magpie itself within the key’s limits. Image recognition reads images by URL there, not files on this computer.
 - **Magpie Browser.** is given to any gateway key, and reaches only a browser connected with that same key.
 - **Magpie Memory.** is given only to a key allowed to use it (see [Memory from other computers](https://usemagpie.ai/docs/remote#memory)).
@@ -11350,6 +11353,20 @@ A vendor’s own fields: `/v1/images/generations` and `/v1/videos` take OpenAI�
 ### Optional
 
 Send `X-Magpie-Session: <id>` with a conversation’s requests and `GET /v1/magpie/route?session=<id>` says which model a routing group picked for the turn and the fallbacks it tried, before the first token (long-poll with `after=<seq>&wait=<s>`). `GET /v1/magpie/quotas` lists the user’s subscription allowances. `GET /v1/magpie/usage` is the gateway summary alone. `GET /v1/magpie/usage/requests?limit=1` returns the complete totals and breakdowns, including calls read from the agents’ own session files, while limiting `rows` to one, and without `limit=1` it pages the complete request log (with `session`, and `subagent`/`parent_agent` for a Claude Code subagent’s call). They answer only this machine, or another with a gateway key; a key held to a budget, models or accounts sees its own calls and routes alone, and is refused the quotas unless its owner lets it see those of what it may use (`magpie gateway-key quotas <id> on`; its own limit is `GET /v1/magpie/limit`). Calls your app makes to its vendor itself can be reported with `POST /v1/magpie/usage/requests` (one record or up to 5000 a post, in `usage.jsonl`’s shape, each with a `rid`; past times are kept, so a history can be backfilled). They show on the Usage page as reported, and never count against a key’s limit. The [reference](https://github.com/yetone/magpie/blob/main/docs/reference.md#connecting-anything-else) has the details.
+
+A model’s allowance: each entry of `GET /v1/magpie/quotas` that is one account or key has `pin`, the same `<provider>/<id>` as `GET /v1/magpie/accounts` lists and `X-Magpie-Account` takes. For a `/v1/models` row, take the accounts of `GET /v1/magpie/accounts?models=1` that are `on`, whose `provider` is the row’s `owned_by` and whose `models` hold the rest of its `id`, and match each to its quotas entry by `pin`. With one account, that entry’s `windows` (`used`, `remaining` in percent, `resetsAt`) or `balance` is the model’s allowance. With several, routing picks among them for each request, so there is no one allowance: list each, or send `X-Magpie-Account: <pin>` and show that account’s. The accounts are known before the first request; `lastServedAt` only says which answered last. Show none for a routing group (`group/…`, `auto/…`), a key’s alias or a bare id, a model no account that is on lists, or an account no entry has the `pin` of. A key held to accounts is told only those it may use, and nothing until its owner turns its quotas on.
+
+```
+GET /v1/models
+  {"id":"codex/gpt-5.5","owned_by":"codex",…}
+GET /v1/magpie/accounts?models=1
+  {"provider":"codex","id":"acct-1","pin":"codex/acct-1","kind":"account",
+   "user":"a@example.com","plan":"plus","on":true,"models":["gpt-5.5",…]}
+GET /v1/magpie/quotas?kept=1
+  {"provider":"codex","kind":"subscription","user":"a@example.com",
+   "pin":"codex/acct-1","windows":[{"name":"5 hours","used":38,"remaining":62,
+   "resetsAt":"2026-12-12T15:00:00Z"},{"name":"Weekly","used":59,…}]}
+```
 
 > **Keep the user’s providers.** Add magpie as one more provider (named Magpie) beside the ones the user set up in your app, rather than replacing them, so turning magpie off is picking another provider.
 

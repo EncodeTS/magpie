@@ -357,6 +357,12 @@ type Group struct {
 	// group carries both its window (Context) and its compaction and no
 	// provider needs either set for it. 0 leaves it to those.
 	Compact int `json:"compact,omitempty"`
+	// Output is the reply limit agents are told for the group, in tokens,
+	// when the user names one: rather than its members' longest, read
+	// beside the group's window (OutputWithin). It is told as typed,
+	// within the window, and asks no member for more than its own (the
+	// gateway lowers each, withMaxOutput). 0 is its members'.
+	Output int `json:"output,omitempty"`
 	// Levels are the reasoning levels agents are offered for the group,
 	// lowest first, when the user names them (#295): rather than those
 	// every member has, so that a member with few doesn't take the rest
@@ -466,6 +472,13 @@ type Group struct {
 	// another group has it in it, until switched on again (SwitchGroup).
 	// Only SwitchGroup changes it: a save keeps it as it was.
 	Disabled bool `json:"disabled,omitempty"`
+	// Pinned is a group of the user's held at the top of the Routing
+	// page's list (PinGroup), so the ones they change most are at hand
+	// however many magpie finds. It is the page's order alone: Groups,
+	// the gateway's /v1/models and the groups a request falls back to
+	// (MemberGroups) keep the order the user arranged (GroupOrder). Only
+	// PinGroup changes it: a save keeps it as it was.
+	Pinned bool `json:"pinned,omitempty"`
 }
 
 // Member is one of a group's models as it resolves now.
@@ -2304,6 +2317,9 @@ func buildGroupEntries(entries []Entry) []Entry {
 				e.Context, e.WindowSet = smallest, typed
 			}
 		}
+		if g.Output > 0 {
+			e.Output, e.OutputSet = g.Output, true
+		}
 		e.Family = g.Family
 		out = append(out, e)
 	}
@@ -2453,11 +2469,12 @@ func saveGroup(g Group, whole bool) error {
 	if g, err = cleanGroup(g, f, whole); err != nil {
 		return err
 	}
-	g.Disabled = false
+	g.Disabled, g.Pinned = false, false
 	dropFormer(f.Groups, g.ID)
 	for i := range f.Groups {
 		if f.Groups[i].ID == g.ID {
 			g.Disabled = f.Groups[i].Disabled && !f.Groups[i].Hidden
+			g.Pinned = f.Groups[i].Pinned && !f.Groups[i].Hidden
 			if g.RoutedAt = f.Groups[i].RoutedAt; g.Routing != f.Groups[i].Routing {
 				g.RoutedAt = time.Now().UTC()
 			}
@@ -2537,6 +2554,7 @@ func cleanGroup(g Group, f file, whole bool) (Group, error) {
 		g.Context = ContextSmallest
 	}
 	g.Compact = max(g.Compact, 0)
+	g.Output = max(g.Output, 0)
 	// the members it names and its patterns, without what the patterns
 	// matched when it was read: those are found again below, and stored
 	// never
@@ -3021,6 +3039,30 @@ func SwitchGroup(id string, on bool) error {
 		}
 	}
 	f.Groups[i].Disabled = !on
+	return store(f)
+}
+
+// PinGroup holds a group of the user's at the top of the Routing page's
+// list, or lets it go back among the rest (Group.Pinned). Nothing else of
+// it changes: not its version, nor where agents' lists or a fallback have
+// it. A group magpie found is the catalog's, so changing it first makes
+// it the user's to pin.
+func PinGroup(id string, on bool) error {
+	f, err := read()
+	if err != nil {
+		return err
+	}
+	i := slices.IndexFunc(f.Groups, func(g Group) bool { return g.ID == id && !g.Hidden })
+	if i < 0 {
+		if g, ok := groupOf(groupsIn(providerEntries()), id); ok && g.Auto {
+			return fmt.Errorf("%s was found by magpie: change it to make it yours, to pin it", g.Name)
+		}
+		return fmt.Errorf("magpie has no group %q", id)
+	}
+	if f.Groups[i].Pinned == on {
+		return nil
+	}
+	f.Groups[i].Pinned = on
 	return store(f)
 }
 

@@ -43,6 +43,7 @@ import (
 	"github.com/yetone/magpie/internal/fx"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/ghtoken"
+	"github.com/yetone/magpie/internal/imgmask"
 	"github.com/yetone/magpie/internal/lastgood"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/library"
@@ -234,6 +235,15 @@ type unservedJSON struct {
 	Pick bool `json:"pick,omitempty"`
 }
 
+// chosenInJSON is agent.Agent.ChosenIn: where in the app its file is
+// chosen, the file's whole path (Path is shortened with ~, which a file
+// picker on Windows doesn't read), and the key typed there.
+type chosenInJSON struct {
+	Where string `json:"where"`
+	Path  string `json:"path"`
+	Key   string `json:"key"`
+}
+
 type agentJSON struct {
 	ID     string      `json:"id"`
 	Name   string      `json:"name"`
@@ -325,6 +335,10 @@ type agentJSON struct {
 	// itself (agent.MenuNotOn), so its models answer /login until it is;
 	// the row says so and connects it (BoYanZh on Discord)
 	MenuConnect string `json:"menuConnect,omitempty"`
+	// ChosenIn: where in the app the user chooses the file magpie writes,
+	// and the key they type there (agent.Agent.ChosenIn: Infinitary's
+	// connection file), for the row to say so with both to copy
+	ChosenIn *chosenInJSON `json:"chosenIn,omitempty"`
 	// CLIMissing: its settings are here, its CLI isn't (#843), which
 	// the row says with none of its settings offered (#2177), and Install
 	// another agent offers it again where magpie knows how
@@ -401,6 +415,8 @@ type stateJSON struct {
 	// this read finds it (stateGatewayMode); nil for the app's windows and
 	// a page another magpie serves
 	GatewayMode *bool `json:"gatewayMode,omitempty"`
+	// GatewayWhy is why it is on (gatewaymode.Decide's), "" while off
+	GatewayWhy string `json:"gatewayWhy,omitempty"`
 	// JSRoutings are the routings JS gateway plugins serve now
 	// ("<plugin>/<name>"), for every routing picker: here, not only in
 	// settingsJSON, which the page reads on Settings alone, so a page
@@ -548,6 +564,10 @@ type settingsJSON struct {
 	// Builtins are the built-in plugins: each one's switch, whether it
 	// runs and what of it is in use (builtins.go)
 	Builtins []builtinJSON `json:"builtins"`
+	// ImageReader is the reader masking reads the text in images with
+	// on this computer (imgmask.Available); "" when there is none, so
+	// Privacy says images go unread
+	ImageReader string `json:"imageReader"`
 	// PanelKeys is whether the quick panel's shortcut can be set here
 	// (panelkey.go)
 	PanelKeys panelKeysJSON `json:"panelKeys"`
@@ -612,6 +632,10 @@ type settingsJSON struct {
 	// it is served by magpie web, where the mode can be set
 	GatewayOn  bool   `json:"gatewayOn,omitempty"`
 	GatewayWhy string `json:"gatewayWhy,omitempty"`
+	// RequestTextHidden: Show request content is off as the gateway reads
+	// it (gateway.HidesRequestText): turned off, or in gateway mode and
+	// not turned on, which the switch shows
+	RequestTextHidden bool `json:"requestTextHidden,omitempty"`
 	// GatewayPaused: the user paused the gateway (gatewaypause.go)
 	GatewayPaused bool `json:"gatewayPaused,omitempty"`
 	Web           bool `json:"web,omitempty"`
@@ -1072,8 +1096,10 @@ func settingsState() settingsJSON {
 	}
 	s.WSL = runtime.GOOS == "windows"
 	s.GPU = gpuRow()
+	s.ImageReader = imgmask.Available()
 	s.Web = webPage.Load()
 	s.GatewayOn, s.GatewayWhy = gatewayMode(s.Web)
+	s.RequestTextHidden = gateway.HidesRequestText()
 	s.GatewayPaused = pausedNow()
 	s.LANKey = "" // the retained credential belongs on disk, not in UI state
 	s.BarkKeySet, s.BarkKey = strings.TrimSpace(s.BarkKey) != "", ""
@@ -1379,15 +1405,28 @@ func staticSum(name string, root bool) (sum [32]byte, page []byte, ok bool) {
 			return a.sum, a.page, true
 		}
 	}
-	b, err := fs.ReadFile(staticFS(), name)
-	if err != nil {
-		return sum, nil, false
-	}
 	if root {
-		b = versionedPage(b)
-		page = b
+		b, err := fs.ReadFile(staticFS(), name)
+		if err != nil {
+			return sum, nil, false
+		}
+		page = versionedPage(b)
+		sum = sha256.Sum256(page)
+	} else {
+		// hashed as it is read: ReadFile copied each file whole, ~10 MB
+		// of the UI's files on a launch's first page load
+		f, err := staticFS().Open(name)
+		if err != nil {
+			return sum, nil, false
+		}
+		h := sha256.New()
+		_, err = io.Copy(h, f)
+		f.Close()
+		if err != nil {
+			return sum, nil, false
+		}
+		h.Sum(sum[:0])
 	}
-	sum = sha256.Sum256(b)
 	if staticFixed {
 		staticSums.Store(key, staticFile{sum, page})
 	}
@@ -1536,8 +1575,9 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		}
 		// and whether it is a gateway's page alone (gatewaymode.go), so the
 		// pages left out never show
-		if on, _ := gatewayMode(ownWeb(w)); on {
+		if on, why := gatewayMode(ownWeb(w)); on {
 			boot["gateway"] = true
+			boot["gatewayWhy"] = why
 		}
 		// and the built-in plugins it leaves out (builtins.go), gone
 		// before the first paint rather than after the settings come
@@ -1639,7 +1679,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			return
 		}
 		s := state()
-		s.GatewayMode = stateGatewayMode(ownWeb(w), len(s.Agents))
+		s.GatewayMode, s.GatewayWhy = stateGatewayMode(ownWeb(w), len(s.Agents))
 		if sum, ok := writeStateJSON(rw, s); ok {
 			keepStateSummed(s, sum)
 		}
@@ -2105,6 +2145,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		remoteRoutes(mux, w)
 	}
 	privacyModelRoutes(mux, w)
+	imageReaderRoutes(mux)
 	maskingRoutes(mux)
 	artifactRoutes(mux)
 	builtinRoutes(mux)
@@ -3523,6 +3564,21 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		}
 		writeJSON(rw, out)
 	})
+	// a tunnel or proxy on this computer (cloudflared, Tailscale Funnel)
+	// answered with a gateway key while sharing is off; the gateway stays
+	// on loopback, so nothing listens anew
+	mux.HandleFunc("POST /api/settings/tunnels", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct{ On bool }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		if err := settings.SetTunnels(in.On); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, settingsState())
+	})
 	// the web pages that may call the gateway from a browser (#1051), as
 	// their origins; none takes them all away
 	mux.HandleFunc("POST /api/settings/cors", func(rw http.ResponseWriter, r *http.Request) {
@@ -4149,6 +4205,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 	})
 	agentModelsAPI(mux)
 	agentsOffAPI(mux)
+	ramAPI(mux)
 	speedsAPI(mux)
 	modelPriceRoutes(mux)
 	devListen(mux)
@@ -4372,6 +4429,10 @@ func state() stateJSON {
 				st.Error = err.Error()
 			}
 			aj.Telemetry = &st
+		}
+		if a.ChosenIn != nil {
+			where, key := a.ChosenIn()
+			aj.ChosenIn = &chosenInJSON{Where: where, Path: a.Path, Key: key}
 		}
 		if a.Import != nil {
 			aj.Import = a.Import()

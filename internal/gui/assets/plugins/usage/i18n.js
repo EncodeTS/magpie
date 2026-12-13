@@ -2,6 +2,8 @@
 // kernel adds them to i18n.js's (magpie.strings).
 magpie.strings({
   zh: {
+    "as of {at}": "截至 {at}",
+    "Reckoned {at}, before the window ran out: calls since may have been paid from credits, a bonus or extra usage, so they aren't in it": "估算于 {at}，在窗口用完之前：此后的调用可能是用积分、奖励额度或额外用量付的，所以没算进去",
     "How long it runs isn't known, so neither is when it began": "不知道它有多长，也就不知道它从何时开始",
     "Show as tabs": "固定为标签页",
     "Main agent": "主代理",
@@ -294,6 +296,7 @@ magpie.strings({
     "no streamed replies timed": "没有可计时的流式回复",
     "Sent, Effort and the cache are in each row's details": "窗口较窄：发送模型、推理强度和缓存在每行的详情里",
     "{n} output tokens in {ms} after the first": "首字后 {ms} 输出 {n} 个 token",
+    "{n} tok/s counting the wait for the first token": "算上等首字的时间 {n} token/秒",
     "At least: {n} output tokens in {ms}, from the line that asked for it to its last. The session file has no first token, so the wait for it is counted too": "下限：从发出请求的那一行到最后一行，{ms} 输出 {n} 个 token。会话文件没有首字时间，等首字的时间也算在里面",
     "At least: {n} answer tokens in {ms} after the first token, the {r} reasoning tokens left out. The session file has no first text, so reasoning after the first token is counted too": "下限：首字后 {ms} 输出 {n} 个正文 token，{r} 个推理 token 不计。会话文件没有首个正文的时间，首字后的推理时间也算在里面",
     "At least: {n} output tokens in {ms}, the whole turn. What came after the first token ({after}) is too little to time a speed by: under a second or under 100 tokens, so the wait for it is counted too": "下限：整轮 {ms} 输出 {n} 个 token。首字后只有 {after}，不足 1 秒或不足 100 个 token，测不出速度，等首字的时间也算在里面",
@@ -317,6 +320,8 @@ magpie.strings({
     "Sent upstream as {to}, as the agent spoke it": "以 {to} 协议发往上游，与 agent 所用协议相同",
   },
   "zh-TW": {
+    "as of {at}": "截至 {at}",
+    "Reckoned {at}, before the window ran out: calls since may have been paid from credits, a bonus or extra usage, so they aren't in it": "估算於 {at}，在視窗用完之前：此後的呼叫可能是用積分、獎勵額度或額外用量付的，所以沒算進去",
     "How long it runs isn't known, so neither is when it began": "不知道它有多長，也就不知道它從何時開始",
     "Show as tabs": "固定為分頁",
     "Main agent": "主代理",
@@ -609,6 +614,7 @@ magpie.strings({
     "no streamed replies timed": "沒有可計時的流式回覆",
     "Sent, Effort and the cache are in each row's details": "視窗較窄：傳送模型、推理強度和快取在每行的詳情裡",
     "{n} output tokens in {ms} after the first": "首字後 {ms} 輸出 {n} 個 token",
+    "{n} tok/s counting the wait for the first token": "算上等首字的時間 {n} token/秒",
     "At least: {n} output tokens in {ms}, from the line that asked for it to its last. The session file has no first token, so the wait for it is counted too": "下限：從發出請求的那一行到最後一行，{ms} 輸出 {n} 個 token。會話檔案沒有首字時間，等首字的時間也算在裡面",
     "At least: {n} answer tokens in {ms} after the first token, the {r} reasoning tokens left out. The session file has no first text, so reasoning after the first token is counted too": "下限：首字後 {ms} 輸出 {n} 個正文 token，{r} 個推理 token 不計。會話檔案沒有首個正文的時間，首字後的推理時間也算在裡面",
     "At least: {n} output tokens in {ms}, the whole turn. What came after the first token ({after}) is too little to time a speed by: under a second or under 100 tokens, so the wait for it is counted too": "下限：整輪 {ms} 輸出 {n} 個 token。首字後只有 {after}，不足 1 秒或不足 100 個 token，測不出速度，等首字的時間也算在裡面",
@@ -632,6 +638,8 @@ magpie.strings({
     "Sent upstream as {to}, as the agent spoke it": "以 {to} 協議發往上游，與 agent 所用協議相同",
   },
   ja: {
+    "as of {at}": "{at} 時点",
+    "Reckoned {at}, before the window ran out: calls since may have been paid from credits, a bonus or extra usage, so they aren't in it": "枠を使い切る前の {at} に推定：それ以降の呼び出しはクレジット、ボーナス、追加使用量で支払われた可能性があるため含まれていません",
     "How long it runs isn't known, so neither is when it began": "枠の長さが不明なため、開始時刻もわかりません",
     "Show as tabs": "タブとして表示",
     "Main agent": "メインエージェント",
@@ -924,6 +932,7 @@ magpie.strings({
     "no streamed replies timed": "計測できたストリーミング応答なし",
     "Sent, Effort and the cache are in each row's details": "ウィンドウが狭いため、送信したモデル・推論レベル・キャッシュは各行の詳細にあります",
     "{n} output tokens in {ms} after the first": "最初のトークン後 {ms} で {n} トークンを出力",
+    "{n} tok/s counting the wait for the first token": "最初のトークンを待つ時間を含めると {n} トークン/秒",
     "At least: {n} output tokens in {ms}, from the line that asked for it to its last. The session file has no first token, so the wait for it is counted too": "下限：要求した行から最後の行まで {ms} で {n} トークンを出力。セッションファイルには最初のトークンの時刻がないため、それを待つ時間も含まれます",
     "At least: {n} answer tokens in {ms} after the first token, the {r} reasoning tokens left out. The session file has no first text, so reasoning after the first token is counted too": "下限：最初のトークン後 {ms} で回答 {n} トークン（推論 {r} トークンは含めず）。セッションファイルには最初の本文の時刻がないため、最初のトークン後の推論の時間も含まれます",
     "At least: {n} output tokens in {ms}, the whole turn. What came after the first token ({after}) is too little to time a speed by: under a second or under 100 tokens, so the wait for it is counted too": "下限：ターン全体の {ms} で {n} トークンを出力。最初のトークン後は {after} だけで、1 秒未満か 100 トークン未満のため速度を計れず、それを待つ時間も含まれます",
@@ -947,6 +956,8 @@ magpie.strings({
     "Sent upstream as {to}, as the agent spoke it": "エージェントと同じ {to} で上流へ送信",
   },
   de: {
+    "as of {at}": "Stand {at}",
+    "Reckoned {at}, before the window ran out: calls since may have been paid from credits, a bonus or extra usage, so they aren't in it": "Geschätzt am {at}, bevor das Fenster aufgebraucht war: spätere Aufrufe wurden vielleicht aus Guthaben, einem Bonus oder zusätzlicher Nutzung bezahlt und sind nicht enthalten",
     "How long it runs isn't known, so neither is when it began": "Seine Länge ist unbekannt, also auch sein Beginn",
     "Show as tabs": "Als Tabs anzeigen",
     "Main agent": "Hauptagent",
@@ -1239,6 +1250,7 @@ magpie.strings({
     "no streamed replies timed": "keine gestreamte Antwort gemessen",
     "Sent, Effort and the cache are in each row's details": "Schmales Fenster: Gesendet, Effort und Cache stehen in den Details jeder Zeile",
     "{n} output tokens in {ms} after the first": "{n} Ausgabe-Token in {ms} nach dem ersten",
+    "{n} tok/s counting the wait for the first token": "{n} Token/s mit der Wartezeit auf das erste Token",
     "At least: {n} output tokens in {ms}, from the line that asked for it to its last. The session file has no first token, so the wait for it is counted too": "Mindestens: {n} Ausgabe-Token in {ms}, von der Zeile, die sie anforderte, bis zu ihrer letzten. Die Sitzungsdatei hat kein erstes Token, also zählt das Warten darauf mit",
     "At least: {n} answer tokens in {ms} after the first token, the {r} reasoning tokens left out. The session file has no first text, so reasoning after the first token is counted too": "Mindestens: {n} Antwort-Token in {ms} nach dem ersten Token, ohne die {r} Reasoning-Token. Die Sitzungsdatei hat keinen ersten Text, also zählt Reasoning nach dem ersten Token mit",
     "At least: {n} output tokens in {ms}, the whole turn. What came after the first token ({after}) is too little to time a speed by: under a second or under 100 tokens, so the wait for it is counted too": "Mindestens: {n} Ausgabe-Token in {ms}, der ganze Turn. Nach dem ersten Token kam nur {after}, unter einer Sekunde oder unter 100 Token, zu wenig für ein Tempo, also zählt das Warten darauf mit",

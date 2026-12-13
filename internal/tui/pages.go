@@ -1205,6 +1205,7 @@ func (m *model) loadQuotas(asked bool) tea.Cmd {
 	if asked {
 		m.qaskedAt = time.Now()
 	}
+	m.qsentAt = time.Now()
 	m.qasked = true
 	m.qgen++
 	m.qtries = 0
@@ -1224,6 +1225,50 @@ func (m *model) gotQuotas(msg quotaMsg) tea.Cmd {
 	m.qtries++
 	gen := m.qgen
 	return tea.Tick(quotasAgain, func(time.Time) tea.Msg { return quotasCmd(false, gen)() })
+}
+
+// While the Usage page is up its cards are read again, unasked, once
+// quotasEvery has passed since the last read went out, as the app's
+// Routing and Providers read theirs while in sight (quotasInSight in
+// app.js; JNDliuliuM on X): the page kept what it read when opened until
+// r was pressed. An unasked read asks each vendor at most once a minute
+// (the caches in internal/provider), and none with allowances read only
+// when asked (#1518). Run looks whether one is due every quotasLook
+// (lookForQuotas).
+var (
+	quotasEvery = time.Minute
+	quotasLook  = 15 * time.Second
+)
+
+// quotaTickMsg is lookForQuotas' look.
+type quotaTickMsg struct{}
+
+// lookForQuotas sends the program a quotaTickMsg every quotasLook until
+// the func it gives back is called (once).
+func lookForQuotas(p *tea.Program) func() {
+	done := make(chan struct{})
+	go func() {
+		t := time.NewTicker(quotasLook)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				p.Send(quotaTickMsg{})
+			}
+		}
+	}()
+	return func() { close(done) }
+}
+
+// quotasDue reads the cards again when the Usage page is up and the last
+// read went out quotasEvery ago; nil otherwise.
+func (m *model) quotasDue() tea.Cmd {
+	if m.page != pageUsage || !m.qasked || time.Since(m.qsentAt) < quotasEvery {
+		return nil
+	}
+	return m.loadQuotas(false)
 }
 
 // checkinMsg is what came of c, WorkBuddy's daily check-in pressed now.
@@ -1606,6 +1651,54 @@ func credits(t usage.Totals) string {
 	return ""
 }
 
+// speedText is how fast a sum's replies wrote, as the app's Usage page
+// says it (ledGroupSpeed): "125 tok/s · 1 timed reply", a floor of those
+// read from session files "≥100 tok/s · 30 replies", both with the larger
+// count first (usage.Totals.SpeedParts); "" when it tells no speed.
+func speedText(t usage.Totals) string {
+	var says []string
+	for _, p := range t.SpeedParts() {
+		s := trf("%s tok/s", p.Rounded())
+		if p.Floor {
+			s = "≥" + s
+		}
+		k := usage.Grouped(int64(p.N))
+		switch {
+		case p.N == 0:
+		case p.Floor && p.N == 1:
+			s += " · " + trf("%s reply", k)
+		case p.Floor:
+			s += " · " + trf("%s replies", k)
+		case p.N == 1:
+			s += " · " + trf("%s timed reply", k)
+		default:
+			s += " · " + trf("%s timed replies", k)
+		}
+		says = append(says, s)
+	}
+	if len(says) == 2 {
+		return trf("%s; %s", says[0], says[1])
+	}
+	return strings.Join(says, "")
+}
+
+// fitSpeed is line with a speed after it, cut to what is left of width
+// so it never wraps (the cut words are the last: the other speed, then the
+// count); line alone when there is no speed or no room for one.
+func fitSpeed(line, speed string, width int) string {
+	if speed == "" {
+		return line
+	}
+	left := width - lipgloss.Width(line) - 2
+	if width <= 0 {
+		left = lipgloss.Width(speed)
+	}
+	if left < 8 {
+		return strings.TrimRight(line, " ") // and the gap padded for it
+	}
+	return line + "  " + sFaint.Render(trunc(speed, left))
+}
+
 var bars = []rune(" ▁▂▃▄▅▆▇█")
 
 func (m model) viewUsage() string {
@@ -1671,7 +1764,10 @@ func (m model) usageBlock(b *strings.Builder, s usage.Summary, room int, names m
 		line += sMuted.Render(" · " + trf("%d answered on a retry", s.Retried))
 	}
 	b.WriteString(pad + "  " + line + "\n")
-	b.WriteString(pad + "  " + sMuted.Render(trf("in %s  out %s  cache read %s  cache write %s  reasoning %s", fmtTokens(s.Input), fmtTokens(s.Output), fmtTokens(s.CacheRead), fmtTokens(s.CacheWrite), fmtTokens(s.Reasoning))) + "\n\n")
+	tokens := pad + "  " + sMuted.Render(trf("in %s  out %s  cache read %s  cache write %s  reasoning %s", fmtTokens(s.Input), fmtTokens(s.Output), fmtTokens(s.CacheRead), fmtTokens(s.CacheWrite), fmtTokens(s.Reasoning)))
+	// how fast the replies wrote, as the app's Usage page says it (an X
+	// user asked for it here)
+	b.WriteString(fitSpeed(tokens, speedText(s.Totals), m.w) + "\n\n")
 
 	// the timeline, one bar a bucket
 	top := 0
@@ -1693,9 +1789,12 @@ func (m model) usageBlock(b *strings.Builder, s usage.Summary, room int, names m
 
 	table := func(head string, gs []usage.Group, name func(usage.Group) string) {
 		b.WriteString(pad + "  " + sFaint.Render(head) + "\n")
-		w := 0
-		for _, g := range gs {
+		w, cw := 0, 0
+		for i, g := range gs {
 			w = max(w, lipgloss.Width(name(g)))
+			if i < room { // the cost column, so the speeds after it line up
+				cw = max(cw, lipgloss.Width(fmtCostOf(g.Totals, g.Provider)+credits(g.Totals)))
+			}
 		}
 		for i, g := range gs {
 			if i == room {
@@ -1703,7 +1802,13 @@ func (m model) usageBlock(b *strings.Builder, s usage.Summary, room int, names m
 				break
 			}
 			share := fmt.Sprintf("%3.0f%%", 100*float64(g.Tokens())/float64(max(1, s.Tokens())))
-			b.WriteString(pad + "  " + sText.Render(padRight(name(g), w)) + "  " + sMuted.Render(share) + "  " + sText.Render(padRight(fmtTokens(g.Tokens()), 7)) + "  " + sFaint.Render(padRight(trf("%d call%s", g.Calls, plural(g.Calls)), 10)) + "  " + sOK.Render(fmtCostOf(g.Totals, g.Provider)) + sMuted.Render(credits(g.Totals)) + "\n")
+			cost, cr := fmtCostOf(g.Totals, g.Provider), credits(g.Totals)
+			row := pad + "  " + sText.Render(padRight(name(g), w)) + "  " + sMuted.Render(share) + "  " + sText.Render(padRight(fmtTokens(g.Tokens()), 7)) + "  " + sFaint.Render(padRight(trf("%d call%s", g.Calls, plural(g.Calls)), 10)) + "  " + sOK.Render(cost) + sMuted.Render(cr)
+			sp := speedText(g.Totals)
+			if sp != "" {
+				row += strings.Repeat(" ", max(0, cw-lipgloss.Width(cost+cr)))
+			}
+			b.WriteString(fitSpeed(row, sp, m.w) + "\n")
 		}
 		b.WriteString("\n")
 	}

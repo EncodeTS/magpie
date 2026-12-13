@@ -24,7 +24,6 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/filelock"
-	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/settings"
 	"golang.org/x/text/unicode/norm"
 )
@@ -58,6 +57,21 @@ func claudeDirService(dir string) string {
 // ran on it.
 var errClaudeKeychainUnread = errors.New("the keychain holding this Claude account's sign-in couldn't be read (out of reach from this session, or locked); nothing was changed")
 
+// errClaudeKeychainLeft is errClaudeKeychainUnread for a keychain left
+// alone on purpose (MAGPIE_NO_KEYCHAIN): unknown the same way, said as
+// what it is.
+var errClaudeKeychainLeft error = claudeKeychainLeft{}
+
+type claudeKeychainLeft struct{}
+
+func (claudeKeychainLeft) Error() string {
+	return "this Claude sign-in may be in the keychain, which magpie leaves alone while MAGPIE_NO_KEYCHAIN is set; nothing was changed"
+}
+
+func (claudeKeychainLeft) Is(target error) bool {
+	return target == errClaudeKeychainUnread || target == errKeychainOff
+}
+
 // readClaudeDir is the sign-in Claude Code keeps in config directory dir,
 // where it looks first: the keychain on a Mac, then the file. A keychain
 // that couldn't be read is unknown, not empty (readClaudeDirErr).
@@ -74,7 +88,9 @@ func readClaudeDirErr(dir string) (claudeCredentials, bool, error) {
 		return claudeCredentials{}, false, nil
 	}
 	if claudeKeychain {
-		out, err := proc.Command("security", "find-generic-password", "-s", claudeDirService(dir), "-a", claudeKeychainAccount(), "-w").Output()
+		// apart from the caller, who holds logins.json.lock (#9846): one
+		// still waiting for an answer is unknown, as any read not answered
+		out, err := keychainHeld(keychainAsk, "find-generic-password", "-s", claudeDirService(dir), "-a", claudeKeychainAccount(), "-w")
 		if err == nil {
 			b, _ := keychainText(bytes.TrimSpace(out))
 			c, ok := parseClaudeCredentials(b)
@@ -84,6 +100,15 @@ func readClaudeDirErr(dir string) (claudeCredentials, bool, error) {
 			// the item there is the sign-in, emptied or not: Claude
 			// Code reads no file beside it
 			return c, ok, nil
+		} else if errors.Is(err, errKeychainOff) {
+			// the keychain left alone (MAGPIE_NO_KEYCHAIN): a sign-in in
+			// the file is the one there is, and none is unknown, as
+			// Claude Code may keep it in the item unread
+			b, _ := readAccountFile(filepath.Join(dir, ".credentials.json"))
+			if c, ok := parseClaudeCredentials(b); ok {
+				return c, true, nil
+			}
+			return claudeCredentials{}, false, errClaudeKeychainLeft
 		} else if !keychainItemMissing(err) {
 			return claudeCredentials{}, false, errClaudeKeychainUnread
 		}
@@ -103,7 +128,11 @@ func clearClaudeDir(dir string) {
 		return
 	}
 	if claudeKeychain {
-		_ = proc.Command("security", "delete-generic-password", "-s", claudeDirService(dir), "-a", claudeKeychainAccount()).Run()
+		if _, err := securityRun(keychainWait, false, "delete-generic-password", "-s", claudeDirService(dir), "-a", claudeKeychainAccount()); err == nil {
+			// a read of the item answered before it went, and not taken yet,
+			// is not handed out after
+			forgetKeychainRuns()
+		}
 	}
 	_ = os.Remove(filepath.Join(dir, ".credentials.json"))
 }
@@ -680,10 +709,15 @@ var claudeUnsure struct {
 // read whole now (claudeSignInUnread), and has been so for less than
 // claudeUnsureGrace. The account it held stays its own meanwhile, neither
 // lapsed (claudeLoggedOut) nor run elsewhere (claudeSavedDir). A sign-in in
-// the Mac's keychain is read whole or not at all, and is left as it was.
+// the Mac's keychain is read whole or not at all, and is left as it was;
+// one that couldn't be read (claudeKeychainUnknown: a locked screen, a
+// prompt not answered) is unsure for as long as it can't (#9846).
 func claudeSignInUnsure() bool {
-	if settings.AccountDiscoveryOff() || claudeKeychain || ClaudeIsolated() {
+	if settings.AccountDiscoveryOff() || ClaudeIsolated() {
 		return false
+	}
+	if claudeKeychain {
+		return claudeKeychainUnknown()
 	}
 	unread := claudeSignInUnread()
 	claudeUnsure.Lock()

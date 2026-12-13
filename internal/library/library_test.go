@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -27,6 +28,27 @@ import (
 
 // sandbox is a home with every agent magpie can give the library to, and
 // nothing on PATH, so only these are found.
+// agyHere sets Antigravity CLI up in home h: its folder, and agy where
+// its installer puts it, ~/.gemini/bin, on no PATH. The folder alone is
+// what an uninstall leaves (King_ FuFu on Discord), no target of the
+// library's.
+func agyHere(t *testing.T, h string) {
+	t.Helper()
+	write(t, filepath.Join(h, ".gemini", "antigravity-cli", "settings.json"), "{}")
+	testenv.Program(t, filepath.Join(h, ".gemini", "bin", "agy"), "#!/bin/sh\n")
+	write(t, filepath.Join(h, ".gemini", "bin", "agy.exe"), "")
+}
+
+// zcodeAppHere installs ZCode's app in home h, where magpie looks for it
+// on macOS and Windows; there ~/.zcode alone is what an uninstall leaves.
+func zcodeAppHere(t *testing.T, h string) {
+	t.Helper()
+	write(t, filepath.Join(h, "Applications", "ZCode.app", "Contents", "Info.plist"),
+		"<plist><dict><key>CFBundleIdentifier</key><string>dev.zcode.app</string><key>CFBundleShortVersionString</key><string>4.2.0</string></dict></plist>")
+	t.Setenv("LOCALAPPDATA", filepath.Join(h, "AppData", "Local"))
+	write(t, filepath.Join(h, "AppData", "Local", "Programs", "ZCode", "ZCode.exe"), "MZ")
+}
+
 func sandbox(t *testing.T) string {
 	t.Helper()
 	h := t.TempDir()
@@ -1154,6 +1176,14 @@ func TestClaudeDesktopMCP(t *testing.T) {
 		t.Skip("config dir outside the sandbox: " + p)
 	}
 	write(t, p, `{"globalShortcut": "Alt+Space", "mcpServers": {"mine": {"command": "x"}}}`)
+	if runtime.GOOS == "darwin" {
+		// on a Mac the folder is what an uninstall leaves; Desktop is here
+		// once Claude.app is
+		if targetByID("claude-desktop") != nil {
+			t.Fatal("Claude Desktop found by its folder alone")
+		}
+		holdApp(t, h, "Claude.app", "com.anthropic.claudefordesktop")
+	}
 	tg := targetByID("claude-desktop")
 	if tg == nil || tg.MCP == nil || tg.MCP.Path != p || tg.Instructions != "" || tg.Skills != "" {
 		t.Fatalf("claude-desktop target: %+v", tg)

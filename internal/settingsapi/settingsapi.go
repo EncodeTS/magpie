@@ -39,13 +39,13 @@ var Keys = []string{
 	// network
 	"proxy", "pluginProxy", "updateProxy", "updateSource",
 	// privacy
-	"redact", "redactPersonal", "redactKinds", "redactWords", "redactWordsAnyCase", "redactWordsWhole", "redactShape",
-	"hideRequestText", "noStats", "noUsageStats", "otel", "gatewayKeepDays", "gatewayKeepMB",
+	"redact", "redactPersonal", "redactKinds", "redactWords", "redactWordsAnyCase", "redactWordsWhole", "redactShape", "redactImagesOff", "redactImagesStrict",
+	"hideRequestText", "showRequestText", "noStats", "noUsageStats", "otel", "gatewayKeepDays", "gatewayKeepMB",
 	// warm-ups and check-ins
 	"codexWarmup", "claudeWarmup", "codexWarmAt", "claudeWarmAt", "codexWarmAts", "claudeWarmAts",
 	"workbuddyCheckin", "traeCheckin", "minimaxCheckin", "qoderCheckin", "checkinAt",
 	// models: replies, vision, images, search
-	"replyModel", "conciseOutput", "noLoopGuard", "claudeLeanPrompt", "claudeNoExtraUsage", "claudeRegionHold", "claudeWaysOut", "claudePrintMode", "refusalRetries", "retryAfterCap",
+	"replyModel", "conciseOutput", "noLoopGuard", "claudeLeanPrompt", "claudeNoExtraUsage", "claudeRegionHold", "claudeWaysOut", "claudePrintMode", "refusalRetries", "retryAfterCap", "keepHeldAfter",
 	"vision", "visionEffort", "imageGen", "videoGen", "speechToText", "textToSpeech", "imageTimeout", "imageResolution", "classifyTimeout", "translate", "groupDraft",
 	// what every routing group does that says nothing of its own, and
 	// where every provider's requests go on to after its own fallbacks
@@ -195,6 +195,10 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	if _, sent := fields["retryAfterCap"]; !sent {
 		in.RetryAfterCap = cur.RetryAfterCap
 	}
+	// nor how long a held stream waits before its 200 (#1421)
+	if _, sent := fields["keepHeldAfter"]; !sent {
+		in.KeepHeldAfter = cur.KeepHeldAfter
+	}
 	// nor whether updates download by themselves (#2296)
 	if _, sent := fields["noAutoDownload"]; !sent {
 		in.NoAutoDownload = cur.NoAutoDownload
@@ -228,9 +232,20 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	if _, sent := fields["hideRequestText"]; !sent {
 		in.HideRequestText = cur.HideRequestText
 	}
+	// and whether the user turned it on themselves
+	if _, sent := fields["showRequestText"]; !sent {
+		in.ShowRequestText = cur.ShowRequestText
+	}
 	// nor whether a key goes as a made-up one of its form
 	if _, sent := fields["redactShape"]; !sent {
 		in.RedactShape = cur.RedactShape
+	}
+	// nor what is done with the text in images
+	if _, sent := fields["redactImagesOff"]; !sent {
+		in.RedactImagesOff = cur.RedactImagesOff
+	}
+	if _, sent := fields["redactImagesStrict"]; !sent {
+		in.RedactImagesStrict = cur.RedactImagesStrict
 	}
 	// nor how long an image is given to be drawn
 	// nor the video model, picked in its own row
@@ -404,6 +419,7 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	in.CORSOrigins = cur.CORSOrigins             // set on its own (cors)
 	in.AllowIPs = cur.AllowIPs                   // set on its own (allowips)
 	in.MTLS = cur.MTLS                           // set on its own (mtls)
+	in.Tunnels = cur.Tunnels                     // set on its own (tunnels)
 	in.HTTPS = cur.HTTPS                         // set on its own (https)
 	in.FetchPrivate = cur.FetchPrivate           // in settings.json only
 	in.RouterNote = cur.RouterNote               // set on its own (the Library's servers/hub-note)

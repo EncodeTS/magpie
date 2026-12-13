@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -82,6 +83,12 @@ func longestPrefix(id string, slugs func(func(string) bool)) string {
 // model, and a model no entry matches is unknown to Codex: both get
 // Prompt, Codex's for an unknown model.
 func officialFor(own map[string]map[string]any, id string) (string, map[string]any) {
+	return officialIn(own, id, true)
+}
+
+// officialIn is officialFor, with a GPT model past every entry Codex has
+// taking its generation's text only when newer is set.
+func officialIn(own map[string]map[string]any, id string, newer bool) (string, map[string]any) {
 	if strings.HasPrefix(id, "group/") {
 		return Prompt, nil
 	}
@@ -100,15 +107,98 @@ func officialFor(own map[string]map[string]any, id string) (string, map[string]a
 	if s := longestPrefix(slug, maps.Keys(bundled())); s != "" {
 		return bundled()[s], nil
 	}
+	// a GPT model newer than every entry Codex has, which Codex would give
+	// its prompt for an unknown model: the newest of its own entries of the
+	// same GPT generation before it (gpt-6.3-astra takes gpt-6.2-astra's),
+	// never a text of magpie's: Codex gives a generation's models its own
+	// texts, the same one across a minor (gpt-6.2-astra's is gpt-6.2-sol's
+	// word for word), and its unknown model's is the older GPT-5 one. A relay's
+	// gpt-6.3-astra got the unknown model's, written for GPT-5, and lost
+	// GPT-6's parallel tool calls (wyp on Discord, Codex 0.177.3).
+	if !newer {
+		return Prompt, nil
+	}
+	ownText := func(e map[string]any) (string, map[string]any) {
+		msgs, _ := e["model_messages"].(map[string]any)
+		text, _ := e["base_instructions"].(string)
+		if text == "" {
+			text, _ = msgs["instructions_template"].(string)
+		}
+		return text, msgs
+	}
+	if s := sameGeneration(slug, func(yield func(string) bool) {
+		for k, e := range own {
+			if t, _ := ownText(e); t != "" && !yield(k) {
+				return
+			}
+		}
+		for k := range bundled() {
+			if !yield(k) {
+				return
+			}
+		}
+	}); s != "" {
+		if e, ok := own[s]; ok {
+			if text, msgs := ownText(e); text != "" {
+				return text, msgs
+			}
+		}
+		return bundled()[s], nil
+	}
 	return Prompt, nil
+}
+
+// gptVersion reads a GPT slug as Codex's names have it, gpt-<major>,
+// optionally .<minor>, then -<variant> (gpt-6.2-astra: 6, 2, "astra";
+// gpt-6-sol: 6, 0, "sol").
+var gptVersion = lazyre.New(`^gpt-(\d+)(?:\.(\d+))?-([a-z][a-z0-9-]*)$`)
+
+// sameGeneration is, for a GPT slug no entry of slugs matches by prefix,
+// the entry of its generation (major) it is newest after: of the same
+// variant (gpt-6.3-astra: gpt-6.2-astra, then gpt-6-astra), else of any
+// (gpt-6.3-luna: gpt-6.2-sol or gpt-6.2-astra, by name), never one of a
+// later version or another generation. "" when there is none, or slug
+// isn't a GPT slug of that form.
+func sameGeneration(slug string, slugs func(func(string) bool)) string {
+	m := gptVersion.FindStringSubmatch(datedSuffix.ReplaceAllString(slug, ""))
+	if m == nil {
+		return ""
+	}
+	minor := func(s string) int {
+		n, _ := strconv.Atoi(s)
+		return n
+	}
+	at := minor(m[2])
+	best, bestMinor, bestSame := "", -1, false
+	for s := range slugs {
+		o := gptVersion.FindStringSubmatch(s)
+		if o == nil || o[1] != m[1] || minor(o[2]) > at {
+			continue
+		}
+		same := o[3] == m[3]
+		switch {
+		case same != bestSame:
+			if !same {
+				continue
+			}
+		case minor(o[2]) < bestMinor:
+			continue
+		case minor(o[2]) == bestMinor && s >= best:
+			continue
+		}
+		best, bestMinor, bestSame = s, minor(o[2]), same
+	}
+	return best
 }
 
 // Official is the instructions official Codex sends for the OpenAI model
 // slug when no list of the account's carries them: its bundled catalog's
 // entry for it (matched as Codex matches a slug), else Codex's prompt for
-// an unknown model.
+// an unknown model. A newer GPT model takes the prompt as Codex gives it,
+// not its generation's text (sameGeneration): what magpie's own requests
+// send the ChatGPT backend stays what Codex itself would send.
 func Official(slug string) string {
-	text, _ := officialFor(nil, slug)
+	text, _ := officialIn(nil, slug, false)
 	return text
 }
 
@@ -408,9 +498,13 @@ func entriesAt(ms []catalog.Model, after int, effort string) []any {
 	autoReview := AutoReviewModel()
 	var entries []any
 	for i, m := range ms {
+		priority := after + i + 1
+		// magpie's own entry for m, which an entry of Codex's or a
+		// vendor's takes a field from where it lacks one Codex needs
+		made := func() *model { return madeEntry(own, m, priority, work, autoReview, v1, effort) }
 		if slug, ok := OwnSlug(m); ok && own[slug] != nil {
 			raw := own[slug]
-			e := ownEntry(raw, m.ID, shownName(m), after+i+1)
+			e := ownEntry(raw, m.ID, shownName(m), priority)
 			// the window as magpie resolves it — the one the user set,
 			// else the account's list's — not the cache's, which is what
 			// magpie last handed Codex (#674)
@@ -422,142 +516,151 @@ func entriesAt(ms []catalog.Model, after int, effort string) []any {
 				Stamp(e)
 			}
 			AutoReview(e, autoReview)
+			complete(e, made)
 			entries = append(entries, e)
 			continue
 		}
-		if e, ok := listedEntry(m, after+i+1, work, autoReview, v1, effort); ok {
+		if e, ok := listedEntry(m, priority, work, autoReview, v1, effort); ok {
+			complete(e, made)
 			entries = append(entries, e)
 			continue
 		}
-		text, msgs := officialFor(own, m.ID)
-		e := model{
-			Slug: m.ID, DisplayName: shownName(m), Description: m.Name + " via magpie",
-			Instructions: text, Messages: msgs, Efforts: []level{},
-			Shell: "unified_exec", Visibility: "list", InAPI: true, Priority: after + i + 1,
-			ApplyPatch: "freeform", Tools: []string{}, Modalities: []string{"text"},
-			Tiers: []tier{}, SearchTool: true, Parallel: true,
-			AutoReview: autoReview, EffectivePct: effectivePct,
-		}
-		if e.AutoReview == settings.CodexAutoReviewSession {
-			e.AutoReview = m.ID
-		}
-		// Fast mode: a ChatGPT account's GPT model Codex has no entry for,
-		// or a group one is in, gets the tier Codex's own catalog gives its
-		// GPT models
-		if slug, ok := strings.CutPrefix(m.ID, "codex/"); m.Fast || ok && strings.HasPrefix(slug, "gpt-") {
-			e.Tiers = withTiers(own, append(e.Tiers, fastTier), m.Tiers)
-		} else if m.OwnTier && (len(m.Tiers) == 0 || len(ownTiers(own, m)) > 0) {
-			e.Tiers = withTiers(own, ownTiers(own, m), m.Tiers)
-		} else if len(m.Tiers) > 0 {
-			// another magpie's model: the tiers it offers its own Codex
-			// (#1234)
-			e.Tiers = namedTiers(own, m.Tiers)
-		}
-		if slices.ContainsFunc(e.Tiers, func(t tier) bool { return t.ID == "priority" }) {
-			e.SpeedTiers = []string{"fast"}
-		}
-		// an OpenAI model: a ChatGPT account's (codex/), or a group one is
-		// in (Fast, see provider.codexListed), or one a provider that seals
-		// a V2 lead's subagent tasks serves (Seals: a relay of the ChatGPT
-		// backend)
-		if v1 && (strings.HasPrefix(m.ID, "codex/") || m.Fast || m.Seals) {
-			e.MultiAgent = "v1"
-		} else if m.AgentsV2 {
-			e.MultiAgent = "v2"
-		}
-		if m.Images {
-			e.Modalities = append(e.Modalities, "image")
-		} else if !strings.HasPrefix(m.ID, "group/") && !strings.HasPrefix(m.ID, "auto/") { // a routing group, a found one as auto/<model>
-			// Codex turns a pasted image away itself, saying only that the
-			// model doesn't take images; /model says where that is changed
-			// (KimYx0207 on X). The description still ends " via magpie",
-			// which is how its entry is told from Codex's own
-			// (catalog.MagpieAdded)
-			e.Description = m.Name + " (text only: Accepts images is in its provider's Model settings in magpie) via magpie"
-		}
-		if c := m.Context; c > 0 {
-			// the model's or its provider's threshold, else the one for
-			// every model (#876), which by default holds an OpenAI model
-			// to the window Codex's own catalog does (Working: GPT-6.1
-			// Terra's 500K, @flower__daisy on X); one at or above c is
-			// its whole window.
-			// A DeepSeek model too, though DeepSeek's own Codex setup
-			// compacts at none of its 1M: magpie's 272K came of a
-			// DeepSeek report (e950eb080: turns of ~550K waited 70-90s
-			// for a first token), and Full window or the model's own
-			// Compact at gives it the whole window
-			w := Working(work, m.ID, c)
-			if m.Compact > 0 {
-				w = min(c, m.Compact)
-			}
-			e.Context = &c
-			// at the percent of that window the user picked for Codex
-			// (AgentCompactPcts), the whole window's under Full window:
-			// Codex has no percent of its own, only this limit in tokens
-			if p := work.CompactPercent("codex"); p > 0 && p < 100 {
-				w = settings.AtPercent(w, p)
-			}
-			if w < c {
-				e.AutoCompact = &w
-			}
-		} else if w := cmp.Or(m.Compact, unknownWorking(work, m.ID)); w > 0 {
-			// a window magpie doesn't know (a relay listing none, a
-			// model models.dev lacks): Codex compacts at no point on an
-			// entry with neither a window nor a limit, and after the
-			// vendor's "too long" it only errors again until a manual
-			// /compact (jiangguochao666 on X). The threshold alone is
-			// one Codex compacts at (ModelInfo::auto_compact_token_limit)
-			w = settings.AtPercent(w, work.CompactPercent("codex"))
-			e.AutoCompact = &w
-		}
-		e.Truncation.Mode, e.Truncation.Limit = "tokens", 10000
-		if deepSeek(m.ID) {
-			// as DeepSeek's own Codex setup has its models (its
-			// models.json; Rollkey8 on X): shell_command, the one-shot
-			// shell tool of a Codex before 0.16x (0.165 reads it as
-			// unified_exec, its only one); low verbosity;
-			// no reasoning summary asked for (DeepSeek streams its
-			// reasoning as text); Codex's agents in V2; an image at its
-			// original detail. Its prompt (base_instructions) is not
-			// taken: magpie never rewrites a model's Codex prompt.
-			e.Shell = "shell_command"
-			low := "low"
-			e.Verbosity, e.DefVerbosity = true, &low
-			e.Summary = "none"
-			if e.MultiAgent == "" {
-				e.MultiAgent = "v2"
-			}
-			// The original detail only on DeepSeek's own API: a relay's
-			// may refuse it, as OpenCode Go does with 400 "invalid image
-			// detail" (qiu_eth)
-			e.DetailOriginal = m.Images && strings.HasPrefix(m.ID, "deepseek/")
-		}
-		levels := Levels(m)
-		if ultraHere(m) {
-			// Codex's Ultra on a model of another vendor's (pingqipai3
-			// on X): Codex sends the model its own top level for it, max
-			// or the highest it lists below (ModelInfo::
-			// resolve_reasoning_effort), so the model is asked nothing it
-			// doesn't take, and in V2 its lead hands parts of the task to
-			// agents of its own unasked (multi_agents.rs: Proactive at
-			// Ultra, ExplicitRequestOnly otherwise). A magpie-served lead
-			// writes their tasks as text, as Copilot's Ultra does (#656)
-			e.MultiAgent = "v2"
-		}
-		for _, ef := range levels {
-			e.Efforts = append(e.Efforts, level{Effort: ef})
-		}
-		e.AgentsEffort = agentsEffort(own, m)
-		if len(m.Efforts) > 0 {
-			// Ultra chosen for new sessions starts this model at Ultra too,
-			// where it lists it
-			d := ModelDefault(levels, effort)
-			e.DefaultEffort = &d
-			e.Summaries = true
-		}
-		entries = append(entries, &e)
+		entries = append(entries, made())
 	}
 	return entries
+}
+
+// madeEntry is the entry magpie makes for m, at priority, where neither
+// Codex's own cache nor m's vendor gives one: the model as magpie knows it,
+// with every field Codex requires.
+func madeEntry(own map[string]map[string]any, m catalog.Model, priority int, work settings.Settings, autoReview string, v1 bool, effort string) *model {
+	text, msgs := officialFor(own, m.ID)
+	e := model{
+		Slug: m.ID, DisplayName: shownName(m), Description: m.Name + " via magpie",
+		Instructions: text, Messages: msgs, Efforts: []level{},
+		Shell: "unified_exec", Visibility: "list", InAPI: true, Priority: priority,
+		ApplyPatch: "freeform", Tools: []string{}, Modalities: []string{"text"},
+		Tiers: []tier{}, SearchTool: true, Parallel: true,
+		AutoReview: autoReview, EffectivePct: effectivePct,
+	}
+	if e.AutoReview == settings.CodexAutoReviewSession {
+		e.AutoReview = m.ID
+	}
+	// Fast mode: a ChatGPT account's GPT model Codex has no entry for,
+	// or a group one is in, gets the tier Codex's own catalog gives its
+	// GPT models
+	if slug, ok := strings.CutPrefix(m.ID, "codex/"); m.Fast || ok && strings.HasPrefix(slug, "gpt-") {
+		e.Tiers = withTiers(own, append(e.Tiers, fastTier), m.Tiers)
+	} else if m.OwnTier && (len(m.Tiers) == 0 || len(ownTiers(own, m)) > 0) {
+		e.Tiers = withTiers(own, ownTiers(own, m), m.Tiers)
+	} else if len(m.Tiers) > 0 {
+		// another magpie's model: the tiers it offers its own Codex
+		// (#1234)
+		e.Tiers = namedTiers(own, m.Tiers)
+	}
+	if slices.ContainsFunc(e.Tiers, func(t tier) bool { return t.ID == "priority" }) {
+		e.SpeedTiers = []string{"fast"}
+	}
+	// an OpenAI model: a ChatGPT account's (codex/), or a group one is
+	// in (Fast, see provider.codexListed), or one a provider that seals
+	// a V2 lead's subagent tasks serves (Seals: a relay of the ChatGPT
+	// backend)
+	if v1 && (strings.HasPrefix(m.ID, "codex/") || m.Fast || m.Seals) {
+		e.MultiAgent = "v1"
+	} else if m.AgentsV2 {
+		e.MultiAgent = "v2"
+	}
+	if m.Images {
+		e.Modalities = append(e.Modalities, "image")
+	} else if !strings.HasPrefix(m.ID, "group/") && !strings.HasPrefix(m.ID, "auto/") { // a routing group, a found one as auto/<model>
+		// Codex turns a pasted image away itself, saying only that the
+		// model doesn't take images; /model says where that is changed
+		// (KimYx0207 on X). The description still ends " via magpie",
+		// which is how its entry is told from Codex's own
+		// (catalog.MagpieAdded)
+		e.Description = m.Name + " (text only: Accepts images is in its provider's Model settings in magpie) via magpie"
+	}
+	if c := m.Context; c > 0 {
+		// the model's or its provider's threshold, else the one for
+		// every model (#876), which by default holds an OpenAI model
+		// to the window Codex's own catalog does (Working: GPT-6.1
+		// Terra's 500K, @flower__daisy on X); one at or above c is
+		// its whole window.
+		// A DeepSeek model too, though DeepSeek's own Codex setup
+		// compacts at none of its 1M: magpie's 272K came of a
+		// DeepSeek report (e950eb080: turns of ~550K waited 70-90s
+		// for a first token), and Full window or the model's own
+		// Compact at gives it the whole window
+		w := Working(work, m.ID, c)
+		if m.Compact > 0 {
+			w = min(c, m.Compact)
+		}
+		e.Context = &c
+		// at the percent of that window the user picked for Codex
+		// (AgentCompactPcts), the whole window's under Full window:
+		// Codex has no percent of its own, only this limit in tokens
+		if p := work.CompactPercent("codex"); p > 0 && p < 100 {
+			w = settings.AtPercent(w, p)
+		}
+		if w < c {
+			e.AutoCompact = &w
+		}
+	} else if w := cmp.Or(m.Compact, unknownWorking(work, m.ID)); w > 0 {
+		// a window magpie doesn't know (a relay listing none, a
+		// model models.dev lacks): Codex compacts at no point on an
+		// entry with neither a window nor a limit, and after the
+		// vendor's "too long" it only errors again until a manual
+		// /compact (jiangguochao666 on X). The threshold alone is
+		// one Codex compacts at (ModelInfo::auto_compact_token_limit)
+		w = settings.AtPercent(w, work.CompactPercent("codex"))
+		e.AutoCompact = &w
+	}
+	e.Truncation.Mode, e.Truncation.Limit = "tokens", 10000
+	if deepSeek(m.ID) {
+		// as DeepSeek's own Codex setup has its models (its
+		// models.json; Rollkey8 on X): shell_command, the one-shot
+		// shell tool of a Codex before 0.16x (0.165 reads it as
+		// unified_exec, its only one); low verbosity;
+		// no reasoning summary asked for (DeepSeek streams its
+		// reasoning as text); Codex's agents in V2; an image at its
+		// original detail. Its prompt (base_instructions) is not
+		// taken: magpie never rewrites a model's Codex prompt.
+		e.Shell = "shell_command"
+		low := "low"
+		e.Verbosity, e.DefVerbosity = true, &low
+		e.Summary = "none"
+		if e.MultiAgent == "" {
+			e.MultiAgent = "v2"
+		}
+		// The original detail only on DeepSeek's own API: a relay's
+		// may refuse it, as OpenCode Go does with 400 "invalid image
+		// detail" (qiu_eth)
+		e.DetailOriginal = m.Images && strings.HasPrefix(m.ID, "deepseek/")
+	}
+	levels := Levels(m)
+	if ultraHere(m) {
+		// Codex's Ultra on a model of another vendor's (pingqipai3
+		// on X): Codex sends the model its own top level for it, max
+		// or the highest it lists below (ModelInfo::
+		// resolve_reasoning_effort), so the model is asked nothing it
+		// doesn't take, and in V2 its lead hands parts of the task to
+		// agents of its own unasked (multi_agents.rs: Proactive at
+		// Ultra, ExplicitRequestOnly otherwise). A magpie-served lead
+		// writes their tasks as text, as Copilot's Ultra does (#656)
+		e.MultiAgent = "v2"
+	}
+	for _, ef := range levels {
+		e.Efforts = append(e.Efforts, level{Effort: ef})
+	}
+	e.AgentsEffort = agentsEffort(own, m)
+	if len(m.Efforts) > 0 {
+		// Ultra chosen for new sessions starts this model at Ultra too,
+		// where it lists it
+		d := ModelDefault(levels, effort)
+		e.DefaultEffort = &d
+		e.Summaries = true
+	}
+	return &e
 }
 
 // Levels are the efforts magpie's entry for m lists: the model's own, and
@@ -1165,6 +1268,21 @@ func CacheListings() map[string]CacheListing {
 	return out
 }
 
+// CacheVersion is the Codex version models_cache.json's list was asked
+// for (its client_version): the backend lists a model only to a client
+// new enough for it, so a list asked for an older one may lack a model
+// the account has. "" when the file can't be read or says none.
+func CacheVersion() string {
+	v, _ := filememo.Read("codex cache version", catalog.CodexModelsCache(), func(b []byte) (string, error) {
+		var c struct {
+			ClientVersion string `json:"client_version"`
+		}
+		err := json.Unmarshal(b, &c)
+		return c.ClientVersion, err
+	})
+	return v
+}
+
 func parseListings(b []byte) (map[string]CacheListing, error) {
 	var cache struct {
 		ETag string `json:"etag"`
@@ -1357,6 +1475,128 @@ func ownEntry(raw map[string]any, id, name string, priority int) map[string]any 
 		e["base_instructions"] = s
 	}
 	return e
+}
+
+// needed are the fields of an entry Codex reads the whole catalog through,
+// each with what it can read there: every field of ModelInfo that has no
+// serde default (codex-rs protocol/src/openai_models.rs, rust-v0.176.0-
+// alpha.10), which Codex fails the catalog without ("missing field
+// `truncation_policy`", LemonFish233 on X: a relay's /v1/models gave 17
+// fields), and the nullable ones of them (optional), which it fails on
+// only when they hold what it can't read. supports_reasoning_summaries
+// (before 0.145) and supports_parallel_tool_calls (0.147, #298) are those
+// an older Codex required; a later one ignores them. availability_nux and
+// upgrade go (ownEntry), and the instructions are ownEntry's too.
+var needed = []struct {
+	key      string
+	optional bool
+	reads    func(v any) bool
+}{
+	{key: "slug", reads: isString},
+	{key: "display_name", reads: isString},
+	{key: "description", optional: true, reads: nullOr(isString)},
+	{key: "supported_reasoning_levels", reads: readsLevels},
+	{key: "shell_type", reads: oneOf("unified_exec", "disabled", "default", "local", "shell_command")},
+	{key: "visibility", reads: oneOf("list", "hide", "none")},
+	{key: "supported_in_api", reads: isBool},
+	{key: "priority", reads: isInt},
+	{key: "support_verbosity", reads: isBool},
+	{key: "default_verbosity", optional: true, reads: nullOr(oneOf("low", "medium", "high"))},
+	{key: "apply_patch_tool_type", optional: true, reads: nullOr(oneOf("freeform"))},
+	{key: "truncation_policy", reads: readsTruncation},
+	{key: "experimental_supported_tools", reads: readsStrings},
+	{key: "supports_reasoning_summaries", reads: isBool},
+	{key: "supports_parallel_tool_calls", reads: isBool},
+}
+
+// complete gives e, an entry of Codex's cache or of a vendor's list as
+// magpie hands it on, each needed field it lacks or holds in a form Codex
+// can't read, as made, magpie's own entry for the model, says it: one such
+// entry fails Codex's whole catalog, the Codex app's start with it. What
+// the entry says where Codex can read it stays.
+func complete(e map[string]any, made func() *model) {
+	var mine map[string]any
+	for _, f := range needed {
+		v, ok := e[f.key]
+		if ok && f.reads(v) || !ok && f.optional {
+			continue
+		}
+		if mine == nil {
+			// without its instructions, which no needed field is and
+			// which are most of its bytes
+			m := made()
+			m.Instructions, m.Messages = "", nil
+			b, err := json.Marshal(m)
+			if err != nil || json.Unmarshal(b, &mine) != nil {
+				return
+			}
+		}
+		if mv, ok := mine[f.key]; ok {
+			e[f.key] = mv
+		} else {
+			delete(e, f.key)
+		}
+	}
+}
+
+func isString(v any) bool { _, ok := v.(string); return ok }
+func isBool(v any) bool   { _, ok := v.(bool); return ok }
+
+// isInt is a whole number, as an entry decoded from JSON or made here
+// holds one.
+func isInt(v any) bool {
+	switch n := v.(type) {
+	case int:
+		return true
+	case float64:
+		return n == float64(int64(n))
+	case json.Number:
+		_, err := n.Int64()
+		return err == nil
+	}
+	return false
+}
+
+func nullOr(reads func(any) bool) func(any) bool {
+	return func(v any) bool { return v == nil || reads(v) }
+}
+
+func oneOf(words ...string) func(any) bool {
+	return func(v any) bool { s, ok := v.(string); return ok && slices.Contains(words, s) }
+}
+
+func readsStrings(v any) bool {
+	switch xs := v.(type) {
+	case []string:
+		return true
+	case []any:
+		return !slices.ContainsFunc(xs, func(x any) bool { return !isString(x) })
+	}
+	return false
+}
+
+// readsLevels: each level an object with a non-empty effort and its
+// description (Codex 0.166 fails the catalog on a level without one,
+// #5024).
+func readsLevels(v any) bool {
+	xs, ok := v.([]any)
+	if !ok {
+		_, ok = v.([]level)
+		return ok
+	}
+	for _, x := range xs {
+		o, _ := x.(map[string]any)
+		ef, _ := o["effort"].(string)
+		if ef == "" || !isString(o["description"]) {
+			return false
+		}
+	}
+	return true
+}
+
+func readsTruncation(v any) bool {
+	o, _ := v.(map[string]any)
+	return oneOf("bytes", "tokens")(o["mode"]) && isInt(o["limit"])
 }
 
 // shownName is the name Codex's picker shows m by: its Name, with what

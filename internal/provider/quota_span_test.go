@@ -74,8 +74,8 @@ func TestQuotaSpanCarriesEveryWindowField(t *testing.T) {
 		"amountTrend": "the GUI's cumulative usage curve (WithQuotaAmountHistory)",
 		// whether a plugin is installed and signed in is this magpie's,
 		// so a report's reader links none
-		"plugin":      "the Usage page's link to a plugin, by this magpie's plugins (quotaPlugin)",
-		"pluginSays":  "the Usage page's link to a plugin, by this magpie's plugins (quotaPlugin)",
+		"plugin":     "the Usage page's link to a plugin, by this magpie's plugins (quotaPlugin)",
+		"pluginSays": "the Usage page's link to a plugin, by this magpie's plugins (quotaPlugin)",
 	}
 	names := func(t reflect.Type) map[string]bool {
 		out := map[string]bool{}

@@ -2,7 +2,8 @@
 // (freecss on Discord). GitHub and the edge cache are stood in for.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import worker, { served, goTarget, sponsorTarget } from "./worker.js";
+import worker, { served, goTarget, sponsorTarget, tablesAsLines, drawsTables, notes as feedNotes } from "./worker.js";
+import { readFileSync } from "node:fs";
 import { bucket, sha } from "./r2stub.mjs";
 import { ogImage, page as cardPage, titleOf, NAMES } from "./cards.js";
 
@@ -769,6 +770,48 @@ test("seo: the sitemap lists the home pages and every docs page, each its own ca
   }
 });
 
+test("seo: sitemap.xml is current, and each docs page's lastmod moves only when the page changes", async () => {
+  const { readFile, writeFile, mkdtemp, cp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { pathToFileURL } = await import("node:url");
+  const { build } = await import("./sitemap.mjs");
+  const pub = new URL("./public/", import.meta.url);
+  const xml = await readFile(new URL("sitemap.xml", pub), "utf8");
+  // a stale sitemap builds with today's date on what changed, so it differs
+  assert.equal(xml, (await build("1999-01-01")).xml, "public/sitemap.xml is stale: run `node llms-full.mjs` in site/");
+  assert.equal(await readFile(new URL("./sitemap-dates.tsv", import.meta.url), "utf8"), (await build("1999-01-01")).dates);
+  for (const m of xml.matchAll(/<loc>(https:\/\/usemagpie\.ai\/docs\/[^<]+)<\/loc>(<lastmod>[^<]*<\/lastmod>)?/g))
+    assert.match(m[2] ?? "", /^<lastmod>\d{4}-\d{2}-\d{2}<\/lastmod>$/, `${m[1]} has no lastmod`);
+
+  // in a copy of site/: an edited page, and only it, takes the new day
+  const tmp = await mkdtemp(join(tmpdir(), "sitemap-"));
+  try {
+    for (const f of ["sitemap.mjs", "sitemap-dates.tsv"]) await cp(new URL(f, import.meta.url), join(tmp, f));
+    await cp(new URL("./public/docs", import.meta.url), join(tmp, "public/docs"), { recursive: true });
+    await cp(new URL("./public/index.html", import.meta.url), join(tmp, "public/index.html"));
+    const copy = await import(pathToFileURL(join(tmp, "sitemap.mjs")).href);
+    await writeFile(join(tmp, "public/docs/start.html"), (await readFile(join(tmp, "public/docs/start.html"), "utf8")) + "\n");
+    const { xml: after } = await copy.build("2099-12-31");
+    const moved = [...after.matchAll(/<loc>([^<]+)<\/loc><lastmod>2099-12-31</g)].map((m) => m[1]);
+    assert.deepEqual(moved, ["https://usemagpie.ai/docs/start"]);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("seo: indexnow.mjs sends the pages changed since a day, under the key the site serves", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const { key, urls, body } = await import("./indexnow.mjs");
+  const k = await key();
+  assert.equal((await readFile(new URL(`./public/${k}.txt`, import.meta.url), "utf8")).trim(), k);
+  const xml = "<url><loc>https://usemagpie.ai/</loc></url>\n<url><loc>https://usemagpie.ai/docs/a</loc><lastmod>2026-12-01</lastmod></url>\n<url><loc>https://usemagpie.ai/docs/b</loc><lastmod>2026-12-12</lastmod></url>";
+  assert.deepEqual(urls(xml, "2026-12-12"), ["https://usemagpie.ai/docs/b"]);
+  assert.deepEqual(urls(xml, "2026-12-01"), ["https://usemagpie.ai/docs/a", "https://usemagpie.ai/docs/b"]);
+  assert.equal(urls(xml, "all").length, 3);
+  assert.deepEqual(body(k, ["u"]), { host: "usemagpie.ai", key: k, keyLocation: `https://usemagpie.ai/${k}.txt`, urlList: ["u"] });
+});
+
 test("seo: robots.txt names the sitemap and keeps crawlers off the counted links", async () => {
   const { readFile } = await import("node:fs/promises");
   const txt = await readFile(new URL("./public/robots.txt", import.meta.url), "utf8");
@@ -1226,4 +1269,62 @@ test("contributor card: /c/<id> serves the card in the reader's language, escape
   res = await worker.fetch(new Request("https://usemagpie.ai/c/ada", { method: "HEAD" }), env, ctx);
   assert.equal(res.status, 200);
   assert.equal(await res.text(), "");
+});
+
+// WeltAn_X on X: v0.1.6280's notes, asked from an app before 0.1.6070,
+// came as one bullet per table line, header and "| --- |" among them.
+// Such an app draws no table, so it gets each row as a bullet of its own,
+// labelled with the header; an app that says tables=1 gets the table.
+// The body is v0.1.6280's, byte for byte.
+const B6280 = readFileSync(new URL("../internal/gui/tests/fixtures/notes-v0.1.6280.md", import.meta.url), "utf8");
+
+test("notes: a table becomes one labelled bullet a row, in order, for an app that draws none", () => {
+  const zh = tablesAsLines(B6280.slice(B6280.indexOf("<!-- lang:zh -->")));
+  assert.doesNotMatch(zh, /^\|/m);
+  const rows = zh.split("\n").filter((l) => /优化前/.test(l));
+  assert.deepEqual(rows, [
+    "- 一个 424 KB Claude Code 请求的 11 次搜索（Mac，Apple M5 Pro）：优化前 1.27 ms · 优化后 0.78 ms · 变化 **−39%**",
+    "- 300 个这样的请求花在搜索上的 CPU（Mac，Apple M5 Pro）：优化前 0.60 s · 优化后 0.36 s · 变化 **−40%**",
+    "- 整条网关路径每个请求的进程 CPU（Mac，Apple M5 Pro，8 轮）：优化前 14.29 ms · 优化后 13.54 ms · 变化 **−5.2%**",
+    "- 2 MB 的 Responses 请求（Mac，Apple M5 Pro）：优化前 41.8 ms · 优化后 37.1 ms · 变化 **−11%**",
+  ]);
+  // the paragraph before it and the section after it are kept as they were
+  assert.match(zh, /真正最少见的字节上。\n\n- 一个 424 KB/);
+  assert.match(zh, /−11%\*\*\n\n### 安装/);
+  const en = tablesAsLines(B6280.slice(0, B6280.indexOf("<!-- lang:zh -->")));
+  assert.match(en, /^- 2 MB Responses request \(Mac, Apple M5 Pro\): Before 41\.8 ms · After 37\.1 ms · Change \*\*−11%\*\*$/m);
+  // notes with no table are left alone
+  assert.equal(tablesAsLines(EN), EN);
+});
+
+test("notes: tables go as tables to 0.1.6070 on, and to an app that says tables=1", () => {
+  assert.equal(drawsTables("0.1.6000", "0.1.6280", false), false);
+  assert.equal(drawsTables("0.1.6069", "", false), false);
+  assert.equal(drawsTables("", "0.1.6000", false), false);
+  assert.equal(drawsTables("0.1.6070", "0.1.6280", false), true);
+  assert.equal(drawsTables("0.1.6000", "0.1.6280", true), true);
+  assert.equal(drawsTables("", "", false), true);
+});
+
+test("notes: /api/notes sends v0.1.6280's table as rows to an old app, whole with tables=1", async () => {
+  store.clear();
+  BODIES["v0.1.6280"] = B6280;
+  try {
+    const old = (await get("/api/notes?after=0.1.6000&upto=0.1.6280&lang=zh")).body.releases[0];
+    assert.equal(old.version, "0.1.6280");
+    assert.doesNotMatch(old.notes, /^\|/m);
+    assert.match(old.notes, /^- 一个 424 KB Claude Code 请求的 11 次搜索/m);
+    for (const q of ["after=0.1.6000&upto=0.1.6280&lang=zh&tables=1", "after=0.1.6279&upto=0.1.6280&lang=zh"]) {
+      const now = (await get("/api/notes?" + q)).body.releases[0];
+      assert.match(now.notes, /^\| 指标 \| 优化前 \| 优化后 \| 变化 \|\n\| --- \| --- \| --- \| --- \|$/m, q);
+    }
+  } finally {
+    delete BODIES["v0.1.6280"];
+    store.clear();
+  }
+});
+
+test("notes: the releases feed keeps a table, with its alignment", () => {
+  const html = '<h3>性能</h3>\n<p>Before.</p>\n<markdown-accessiblity-table><table>\n<thead>\n<tr>\n<th>指标</th>\n<th align="right">优化前</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>a <code>x|y</code></td>\n<td align="right"><strong>−39%</strong></td>\n</tr>\n</tbody>\n</table></markdown-accessiblity-table>\n<ul>\n<li>after</li>\n</ul>';
+  assert.equal(feedNotes(html), "### 性能\n\nBefore.\n\n| 指标 | 优化前 |\n| --- | ---: |\n| a `x\\|y` | **−39%** |\n\n- after");
 });
