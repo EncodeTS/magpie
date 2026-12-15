@@ -22,6 +22,7 @@ func TestSettingsSaveKeepsCorruptFile(t *testing.T) {
 		{"/api/settings/quota-left", `{"on":true}`},
 		{"/api/settings/panel-art", `{"hidden":true}`},
 		{"/api/settings/savings", `{"on":false}`},
+		{"/api/settings/claude-code-download", `{"on":false}`},
 		{"/api/plugin-pages/fold", `{"folded":true}`},
 		{"/api/nav/fold", `{"group":"models","folded":true}`},
 		{"/api/providers/groups", `{"groups":[{"id":"g1","name":"Relays","members":["relay"]}]}`},
@@ -123,6 +124,7 @@ func TestSettingsSaveKeepsWhatItDoesNotSend(t *testing.T) {
 		PickedModels:            map[string][]string{"opencode": {"p/m"}},
 		OwnModelsHidden:         []string{"dsh"},
 		OwnModelsShown:          []string{"codex"},
+		PickerTiersHidden:       []string{"claude"},
 		PicksJoin:               []string{"opencode"},
 		OrderedModels:           map[string][]string{"codex": {"group/g", "p/n"}},
 		FastPicks:               map[string][]string{"codex": {"p/n"}},
@@ -133,6 +135,8 @@ func TestSettingsSaveKeepsWhatItDoesNotSend(t *testing.T) {
 		CheckinAtOf:             map[string]string{"relay:relay": "07:30"},
 		PluginOptions:           map[string]map[string]bool{"fakeco": {"auto": true}},
 		CheckinOff:              []string{"workbuddy|u1"},
+		CheckinAllOff:           []string{"trae|u2"},
+		CheckinAllOffBy:         []string{"plugin:fakeco"},
 		ModelNames:              map[string]string{"p/m": "Mine"},
 		ModelEfforts:            map[string][]string{"p/m": {"low"}},
 		ModelReasonless:         map[string]bool{"p/n": true},
@@ -261,6 +265,8 @@ func TestSettingsSaveKeepsWhatItDoesNotSend(t *testing.T) {
 	was.ProxyCustom = "http://me:secret@proxy.example:8080"
 	was.PluginProxyCustom = "http://me:secret@plugins.example:8080"
 	was.UpdateProxyCustom = "http://me:secret@updates.example:8080"
+	was.SyncProxyCustom = "http://me:secret@sync.example:8080"
+	was.SyncProxy = "direct" // Sync and backup's own row sends it alone
 	was.PanelShortcut = "Ctrl+Alt+K"
 	was.Proxies = []settings.NamedProxy{{ID: "p1", Name: "Office", URL: "http://proxy.example:8080"}} // their own routes, /api/proxies/*
 	was.ProxyNames = map[string]string{"p1": "Office"}
@@ -316,6 +322,9 @@ func TestSettingsSaveKeepsWhatItDoesNotSend(t *testing.T) {
 	was.NoGroupSavings = true // a group's saving line's Hide this line, settings/savings
 	was.NoGroupTokens = true  // a group's Tokens row's Hide this line, settings/group-tokens
 	was.OpenInTray = true     // General's Advanced Show window when magpie opens, settings/open-window
+	was.TranslateOK = true    // the listings' Translate, and Translation's Automatic, each sent alone (freefcw on X)
+	// the Claude subscription's Advanced › Download Claude Code automatically, settings/claude-code-download
+	was.ClaudeCodeNoDownload = true
 	if err := settings.Save(was); err != nil {
 		t.Fatal(err)
 	}

@@ -19,6 +19,7 @@ import (
 
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/catalog"
+	"github.com/yetone/magpie/internal/codexcat"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/gateway"
@@ -148,6 +149,10 @@ func init() {
 		at := here(home)
 		return claudeRouted(at, filepath.Join(at.claudeDir(), "settings.json"))
 	}
+	provider.ClaudeFolderThroughMagpie = func(dir string) bool {
+		home, _ := homes()
+		return claudeRouted(place{home: home, dir: dir}, filepath.Join(dir, "settings.json"))
+	}
 	// and the codex the Codex app and the editor extensions carry, which
 	// the backend's model list is asked for too: the app runs ahead of
 	// npm's latest, and lists models no release asks for yet
@@ -160,6 +165,12 @@ func init() {
 			}
 		}
 		return out
+	}
+	// and whether every Codex that reads the catalogs magpie writes here
+	// knows "audio" as an input kind (codexAudioAt)
+	codexcat.ReadersTakeAudio = func() bool {
+		home, _ := homes()
+		return codexAudioAt(here(home))
 	}
 	provider.CodexHoldMatters = func() bool {
 		home, _ := homes()

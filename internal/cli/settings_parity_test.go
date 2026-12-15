@@ -24,7 +24,13 @@ func guiSettingsKeys(t *testing.T) []string {
 	t.Helper()
 	assets := filepath.Join("..", "gui", "assets")
 	key := regexp.MustCompile(`[{,]\s*([A-Za-z_]\w*)\s*[:,}]`)
-	var keys []string
+	// a proxy row (app.js's proxyRow) saves its own key, as
+	// savePrefs({ ...keep, [o.key]: … }): the keys pluginproxy.js draws its
+	// rows for, each ["key", itsState, …] (#10120: syncProxy is sent by its
+	// row alone, out of prefsKeep)
+	rowKey := regexp.MustCompile(`\[\s*"([A-Za-z_]\w*)",\s*\w+State\b`)
+	var keys, rows []string
+	rowsSave := false
 	add := func(src string) {
 		for _, m := range key.FindAllStringSubmatch(src, -1) {
 			keys = append(keys, m[1])
@@ -39,6 +45,12 @@ func guiSettingsKeys(t *testing.T) []string {
 			return err
 		}
 		src := string(b)
+		rowsSave = rowsSave || strings.Contains(src, "savePrefs({ ...keep, [o.key]:")
+		if strings.Contains(src, "proxyRow(") {
+			for _, m := range rowKey.FindAllStringSubmatch(src, -1) {
+				rows = append(rows, m[1])
+			}
+		}
 		if i := strings.Index(src, "function prefsKeep(s) {"); i >= 0 {
 			body := src[i:]
 			body = body[strings.Index(body, "return {")+len("return"):]
@@ -57,6 +69,10 @@ func guiSettingsKeys(t *testing.T) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !rowsSave {
+		t.Fatalf("proxyRow no longer saves its row's key as savePrefs({ ...keep, [o.key]: … }): read its rows' keys where it saves them (%v)", rows)
+	}
+	keys = append(keys, rows...)
 	slices.Sort(keys)
 	keys = slices.Compact(keys)
 	if len(keys) < 60 {
@@ -257,6 +273,10 @@ var cliForRoute = map[string]string{
 	"GET /api/model-price":                 "magpie model price",
 	"POST /api/model-price":                "magpie model price",
 	"GET /api/model-price/models":          "magpie model price <model> like",
+
+	// the Claude subscription's Advanced › Download Claude Code automatically
+	"POST /api/settings/claude-code-download": "magpie claude-code auto",
+	"POST /api/claude-code/remove":            "magpie claude-code remove",
 }
 
 var notYet = map[string]string{
@@ -315,6 +335,7 @@ var notYet = map[string]string{
 	"POST /api/settings/bare-ids":                S2, // api.go
 	"POST /api/settings/busy-load":               S2, // api.go
 	"POST /api/settings/checkin-account":         S2, // api.go
+	"POST /api/settings/checkin-all":             S2, // api.go: what Check in all leaves out (#9907); `magpie accounts checkin` leaves it out too
 	"GET /api/settings/claude-options/{id}":      S2, // prompt cache and commit trailer for a selected Claude Code instance
 	"POST /api/settings/claude-cache":            S2, // tune.go
 	"POST /api/settings/claude-attribution":      S2, // tune.go
@@ -439,6 +460,7 @@ var notYet = map[string]string{
 	"POST /api/masking/allow":                    S2, // masking.go
 	"POST /api/masking/clear":                    U,  // masking.go
 	"POST /api/masking/import":                   S2, // masking.go
+	"POST /api/masking/words/export":             W,  // masking.go: Save as a file; `magpie settings list` says the words
 	"POST /api/masking/preview":                  U,  // masking.go
 	"POST /api/masking/values":                   U,  // masking.go
 	"GET /api/library/bili":                      L,  // library.go
@@ -476,6 +498,7 @@ var notYet = map[string]string{
 	"POST /api/library/mcp-signin/{id}/cancel":   L,  // library.go
 	"POST /api/library/mcp-signout":              L,  // library.go
 	"POST /api/library/mcp/check":                L,  // library.go
+	"POST /api/library/mcp/reconnect":            L,  // library.go: a server connected to anew, then checked; no command yet
 	"POST /api/library/mcp/config":               L,  // library.go
 	"POST /api/library/omp":                      L,  // library.go
 	"POST /api/library/omp/install":              L,  // library.go

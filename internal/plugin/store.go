@@ -28,6 +28,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -81,6 +82,11 @@ type List struct {
 }
 
 var listMu sync.Mutex
+
+// On Windows a steady stream of Load calls can keep plugins.json
+// open through every rename attempt (#10207). Give a pending writer
+// a turn. This is separate from listMu: a mutator reads under it.
+var listIOMu sync.RWMutex
 
 // listFileMu is held through every read a change is made from and its
 // write of plugins.json (the mutators below): the gateway that runs all
@@ -218,7 +224,13 @@ func readList() (List, error) {
 	path := listPath()
 	// one a crash left all zero (#1505) is its last good generation: the
 	// plugins installed are unknown, never none
+	if runtime.GOOS == "windows" {
+		listIOMu.RLock()
+	}
 	b, err := readListFile(path, lastgood.JSON)
+	if runtime.GOOS == "windows" {
+		listIOMu.RUnlock()
+	}
 	if errors.Is(err, fs.ErrNotExist) {
 		return List{}, nil
 	}
@@ -346,6 +358,10 @@ func saveUnseen(l List) error {
 	// the list an older version kept with a token is the .bak now
 	defer leaveUsersOutOfBak()
 	defer filememo.Forget() // what follows plugins.json looks again (Written)
+	if runtime.GOOS == "windows" {
+		listIOMu.Lock()
+		defer listIOMu.Unlock()
+	}
 	if err := writeWhole(listPath(), append(b, '\n')); err != nil {
 		return err
 	}
@@ -403,14 +419,18 @@ func hostPart() string {
 // without touching plugins.json (#952: a terminal's update to 0.1.18 left
 // the app's host answering with 0.1.17 until it was killed).
 func listStamp() string {
-	var b strings.Builder
-	for _, p := range []string{listPath(), filepath.Join(Dir(), "package.json"), filepath.Join(Dir(), "bun.lock"), filepath.Join(Dir(), "bun.lockb")} {
+	dir := Dir()
+	var buf [128]byte
+	b := buf[:0]
+	for _, p := range [...]string{listPath(), filepath.Join(dir, "package.json"), filepath.Join(dir, "bun.lock"), filepath.Join(dir, "bun.lockb")} {
 		if fi, err := os.Stat(p); err == nil {
-			fmt.Fprint(&b, fi.ModTime().UnixNano(), " ", fi.Size())
+			b = strconv.AppendInt(b, fi.ModTime().UnixNano(), 10)
+			b = append(b, ' ')
+			b = strconv.AppendInt(b, fi.Size(), 10)
 		}
-		b.WriteString(";")
+		b = append(b, ';')
 	}
-	return b.String()
+	return string(b)
 }
 
 // installedPart is all of a seenStamp except plugins.json's own stamp:

@@ -43,9 +43,11 @@ type gPart struct {
 		Output  string `json:"output,omitempty"`
 	} `json:"codeExecutionResult,omitempty"`
 	FunctionCall *struct {
-		ID   string          `json:"id,omitempty"`
-		Name string          `json:"name"`
-		Args json.RawMessage `json:"args,omitempty"`
+		ID           string          `json:"id,omitempty"`
+		Name         string          `json:"name"`
+		Args         json.RawMessage `json:"args,omitempty"`
+		PartialArgs  json.RawMessage `json:"partialArgs,omitempty"`
+		WillContinue bool            `json:"willContinue,omitempty"`
 	} `json:"functionCall,omitempty"`
 	FunctionResponse *struct {
 		ID       string          `json:"id,omitempty"`
@@ -153,7 +155,9 @@ func geminiRequest(r *Request, model, agent string) (map[string]any, error) {
 	var wrap struct {
 		Request map[string]any `json:"request"`
 	}
-	if err := json.Unmarshal(buildCodeAssistSent(r, model, agent), &wrap); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(buildCodeAssistSent(r, model, agent)))
+	dec.UseNumber()
+	if err := dec.Decode(&wrap); err != nil {
 		return nil, err
 	}
 	if wrap.Request == nil {
@@ -163,6 +167,14 @@ func geminiRequest(r *Request, model, agent string) (map[string]any, error) {
 		delete(si, "role")
 	}
 	delete(wrap.Request, "stream")
+	if r.streamFunctionCallArguments && geminiGeneration(model) >= 3 &&
+		!strings.Contains(strings.ToLower(model), "gemini-3.1-flash-lite") {
+		if tc, ok := wrap.Request["toolConfig"].(map[string]any); ok {
+			if fc, ok := tc["functionCallingConfig"].(map[string]any); ok {
+				fc["streamFunctionCallArguments"] = true
+			}
+		}
+	}
 	// the rest of what a Gemini client asked, as it sent it (#3937): the
 	// Gemini API and Vertex AI speak the request's own shape, so their
 	// generationConfig carries what magpie doesn't read beside what it
@@ -788,7 +800,7 @@ func (e *geminiEncoder) chunk(parts []map[string]any, finish string, usage map[s
 	if finish != "" {
 		cand["finishReason"] = finish
 	}
-	msg := map[string]any{"candidates": []map[string]any{cand}, "modelVersion": e.model, "responseId": e.id}
+	msg := map[string]any{"candidates": []map[string]any{cand}, "modelVersion": e.w.modelName(e.model), "responseId": e.id}
 	if usage != nil {
 		msg["usageMetadata"] = usage
 	}
@@ -858,7 +870,7 @@ func (e *geminiEncoder) event(ev Event) {
 		e.flushTool()
 		if g := grounding([]Part{{Kind: Search, Text: ev.Text, Hits: ev.Hits}}); g != nil {
 			e.w.event("", map[string]any{"candidates": []map[string]any{{"content": map[string]any{"role": "model", "parts": []map[string]any{}},
-				"index": 0, "groundingMetadata": g}}, "modelVersion": e.model, "responseId": e.id})
+				"index": 0, "groundingMetadata": g}}, "modelVersion": e.w.modelName(e.model), "responseId": e.id})
 		}
 	case KError:
 		code := cmp.Or(ev.Status, 502)

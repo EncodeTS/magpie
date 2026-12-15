@@ -687,6 +687,16 @@ says its auto check-in is off. The choice is kept in `checkinOff` in
 (`workbuddy|<uid>`), and set with `POST /api/settings/checkin-account
 {key, on}`.
 
+*Check in all* (the Usage page's, `magpie accounts checkin` and the TUI's
+`c`) can leave a vendor's check-in out, or one of its accounts (#9907):
+*Take part in Check in all*, the last row of each check-in list in the
+provider's editor, is Off/On for one account and, for two or more, a menu
+of the ones it takes. The daily check-in and *Check in now* still check
+them in. The choice is kept in `checkinAllOffBy` (by the check-in's key:
+`workbuddy`, `trae`, `plugin:<provider>`, `relay:<provider>`) and
+`checkinAllOff` (by account, as `checkinOff`), and set with `POST
+/api/settings/checkin-all {by, off, skip}`.
+
 A plugin whose `auth` hook has `checkin` checks its own accounts in the same
 way: once a day while its switch under **Settings → Usage → Plugins** is on,
 with the result on each account's Usage card. A check-in the vendor wants a
@@ -765,6 +775,7 @@ magpie gateway-key mcp <id> none        # no MCP server (all: every one)
 magpie gateway-key quotas <id> on      # told the quotas of what it may use
 magpie gateway-key kinds <id> all      # /v1/models lists its image, video, embedding and rerank models too (chat: chat models alone)
 magpie gateway-key admin <id> local     # may manage magpie through /v1/magpie/admin/, from this computer (any: from the network too; off)
+magpie gateway-key library <id> any     # may write the Library's instructions and skills through /v1/magpie/admin/library/, and nothing else there (local; off)
 ```
 
 Each gateway key can have its own **limit**: a token total, an estimated
@@ -1337,6 +1348,34 @@ reached loopback under another name (a rebound page's GET has neither).
 Answers are `Cache-Control: no-store`. The import and export of sign-ins
 is left out on purpose: it would hand a script every account's secrets
 ([#6307](https://github.com/yetone/magpie/issues/6307)).
+
+#### The Library's instructions and skills
+
+A key can be let write the Library's instructions (what agents are given
+as their system prompt) and its skills from a script, with no Git sync
+(new_niu_ma on X), and with it nothing else of magpie's:
+
+| Route | What it does |
+| --- | --- |
+| `GET library/instructions` | the instructions, as the Library page shows them |
+| `POST library/instructions/save` | the page's own save (`shared`, `sets`, `agents`, …) |
+| `GET library/skills` | `skills`, and `autoUpdateSkills` (Update by themselves) |
+| `POST library/skills/{action}` | `install` (`source`), `update` (`name`), `update-all`, `remove` (`name`), `auto-update` (`on`) |
+
+Who may call them: a key set with `magpie gateway-key library <id>
+local|any`, or in the app from the key's menu, Advanced, Library API; such
+a key says Writes the Library in its row. It is apart from `admin`: a
+Library key gets 403 on every other route, and a key that manages magpie
+gets 403 here, since what these write goes into every agent's prompt.
+Who can hold it, `local` and `any`, Origin and rebinding are as above,
+and neither the API nor a managing key can set it, rotate or remove such
+a key. A skill is installed only from a repository over https (a GitHub
+`owner/repo`, or an `https://` git address): a folder on this computer, a
+`file://` or SSH address (which git reaches with this computer's own key)
+and a project's folder (`dir`) are 400. The answers carry the
+instructions or the skills alone, never the MCP servers and their keys,
+which stay out, as do skill files one by one, plugins, hooks and
+subagents.
 
 ### Embeddings and rerank
 
@@ -3434,10 +3473,12 @@ Its owner can let such a key be told the quotas of what it may use
 (#2216): the **Quotas** badge on the key's row (on hover; it reads
 *Quotas shown* while on), or `magpie gateway-key quotas <id> on` (`off`
 again, or no argument to see which). The four quota routes then tell it
-the cards of the providers whose every model it may use — a key held to
-some of a provider's models is told nothing of that provider, since the
-models it may not use spend the same quota — and of those only the
-accounts and keys it may use, account names and balances included. A
+the cards of the accounts and keys that serve a model it may use, by
+the model's id or through a routing group it may use (a key held to one
+model is told the cards of the accounts that serve that model, and of no
+other provider; one held to a group, only those of the accounts the
+group sends it on), and of those only the accounts and keys it may use,
+account names and balances included. A
 card it isn't told is refused a refresh (403 `gateway_key_held`), and a
 refresh that names none reads again only the cards it is told. A key
 told none of the cards is answered `/v1/magpie/quotas/cards` 403
@@ -4015,20 +4056,29 @@ asked this way; the update downloads as usual.
 
 ### Plugin links
 
-A plugin's author, or a page that lists plugins, can link to one:
+A plugin's author, a page that lists plugins, or the *Share* button on a
+plugin's detail sheet can link to one:
 
 ```
+https://usemagpie.ai/p/opencode-acme-auth
+https://usemagpie.ai/p/@magpie-community/opencode-zed-auth
+https://usemagpie.ai/p/github/owner/repo
 magpie://plugin?name=opencode-acme-auth
 magpie://plugin?name=%40magpie-community%2Fopencode-zed-auth
+magpie://plugin?name=github%3Aowner%2Frepo
 ```
 
-Opening one brings up magpie's Plugins on the package's sheet: its README,
-publisher, license and *Install*. Nothing is installed until you press
-*Install*. A package magpie's list doesn't have says that nobody at magpie
-has reviewed it. Only an npm package's name is taken (no version, path,
-git repository or URL), and a link that comes within two seconds of the
-last is dropped. `magpie import <link>` prints the package and the
-`magpie plugin add` command for it, and installs nothing.
+Opening a `usemagpie.ai/p/…` share link in a browser automatically launches
+the matching `magpie://plugin?name=…` link (with *Open in magpie* and
+*Download* buttons if the browser needs a click or magpie isn't installed).
+Opening the `magpie://plugin` link brings up magpie's Plugins on the
+plugin's sheet: its README, publisher, license and *Install*. Nothing is
+installed until you press *Install*. A plugin magpie's list doesn't have
+says that nobody at magpie has reviewed it. Only an npm package's name or
+`github:owner/repo` is taken (no version, ref, path, other git host or URL),
+and a link that comes within two seconds of the last is dropped.
+`magpie import <link>` prints the plugin and the `magpie plugin add` command
+for it, and installs nothing.
 
 A plugin's own page asks the same with `magpie.openPlugin(name)`
 ([Pages in the window](https://usemagpie.ai/docs/plugins#pages)).
@@ -5367,6 +5417,9 @@ The gateway and usage:
 - `quotas.json` — the last allowance each account reported
 - `quota-history.json`, `balance-history.json` — allowance and balance
   readings over time, for the Usage page's charts
+- `quota-misses.json` — each account's stretches with no new allowance
+  reading and why (a failed read, a cached reading that stood in), for the
+  Usage page's charts
 - `usage-alerts.json` — the usage alerts already shown, so a restart
   doesn't show them again
 - `client-shapes.json` — the headers the gateway last let through for each

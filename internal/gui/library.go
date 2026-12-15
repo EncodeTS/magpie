@@ -424,6 +424,17 @@ func libraryRoutes(mux *http.ServeMux, w Windows) {
 			writeJSON(rw, map[string]any{"texts": make([]string, len(in.Items))})
 			return
 		}
+		if translateAsks() {
+			// not asked yet: shown as written, and the page asks whether
+			// to translate them with the model it would be (none: nothing
+			// to ask)
+			out := map[string]any{"texts": make([]string, len(in.Items))}
+			if m, _ := translateAuto(); m != "" {
+				out["ask"] = map[string]string{"model": m}
+			}
+			writeJSON(rw, out)
+			return
+		}
 		writeJSON(rw, map[string]any{"texts": library.TranslateAbouts(r.Context(), in.Lang, in.Items)})
 	})
 	mux.HandleFunc("GET /api/library/icon", func(rw http.ResponseWriter, r *http.Request) {
@@ -1146,6 +1157,34 @@ func libraryRoutes(mux *http.ServeMux, w Windows) {
 		}
 		writeJSON(rw, map[string]any{"servers": m})
 	})
+	// Reconnect: the server connected to anew where magpie holds it (the
+	// router, Codex's sessions), so a change in its tools reaches the
+	// agents without a restart (zhao_jiaxi_3261 on X), then checked afresh
+	// for the page. The connections are the gateway's: in the magpie
+	// serving it when that isn't this one.
+	mux.HandleFunc("POST /api/library/mcp/reconnect", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct{ Name string }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Name == "" {
+			http.Error(rw, "name the server to reconnect", http.StatusBadRequest)
+			return
+		}
+		var err error
+		if served.Load() != nil {
+			err = library.ReconnectServer(r.Context(), in.Name)
+		} else {
+			err = ownerReconnect(r.Context(), in.Name)
+		}
+		m, cerr := library.CheckServers(r.Context(), []string{in.Name}, true)
+		if cerr != nil {
+			fail(rw, cerr)
+			return
+		}
+		out := map[string]any{"servers": m}
+		if err != nil {
+			out["error"] = err.Error()
+		}
+		writeJSON(rw, out)
+	})
 	// the servers as an agent's project file has them, for the user to
 	// paste into a project magpie doesn't keep (#1478); nothing is written
 	mux.HandleFunc("POST /api/library/mcp/config", func(rw http.ResponseWriter, r *http.Request) {
@@ -1474,6 +1513,12 @@ func libraryRoutes(mux *http.ServeMux, w Windows) {
 			res, err = library.TakeOverSkills(in.Names)
 		case "skills/leave-found":
 			err = library.LeaveFoundSkills(in.Names)
+		case "skills/found-skip":
+			// agents whose skills aren't looked for (windy on Discord);
+			// a result, so the page says what changed
+			if err = library.SetFoundSkip(in.Agents); err == nil {
+				res = &library.Result{Changed: []string{}, Problems: []library.Problem{}}
+			}
 		case "skills/hand-over":
 			// out of ~/.agents/skills, into the library's own folder (tnt1223)
 			res, err = library.HandOverSkills(oneOrMore(in.Name, in.Names))

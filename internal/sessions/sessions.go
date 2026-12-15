@@ -3303,19 +3303,16 @@ func priceOf(s settings.Settings, model string) (catalog.Price, bool) {
 			return provider.AgyScoped(m, pr), true
 		}
 	}
-	// a Claude id models.dev doesn't price under its name, at Anthropic's
-	// own price as Usage counts it (MakerPrice): what Anthropic told the
-	// user's Claude Code it costs, or a Mythos at its Fable's. PricedName
-	// above gives such an id back as it is once Claude Code has priced it,
-	// and models.dev has no entry for it: Claude Code's claude-mythos-5-2
-	// sessions were unpriced here while Usage priced their calls
-	// (shangyuan0818 on X). Only a Claude id: another maker's bare id is
-	// priced by the catalog above alone, as before.
-	for _, id := range []string{bare, dated.ReplaceAllString(bare, "")} {
-		if !strings.HasPrefix(id, "claude-") {
-			continue
-		}
+	// a model whose maker isn't in makers() above (Tencent's hy4, StepFun,
+	// Xiaomi MiMo, LongCat, ByteDance…) or a Claude id models.dev doesn't
+	// list under its name (claude-mythos-5-2, shangyuan0818 on X): ask
+	// provider.MakerPrice, the same unified maker catalog Usage and
+	// /api/model-price use (Kelen_Yc on X: Sessions marked hy4 unpriced
+	// while /api/model-price returned its maker price and hid the price
+	// link controls).
+	for _, id := range []string{bare, dated.ReplaceAllString(bare, ""), provider.PricedName(bare)} {
 		if pr, ok := provider.MakerPrice(id); ok {
+			pr.Peak = provider.MakerPeak(id, pr)
 			return provider.AgyScoped(m, pr), true
 		}
 	}
@@ -3377,10 +3374,21 @@ func resumeCommand(distro, agent, id, cwd, path string) string {
 	}
 	var run string
 	switch agent {
-	case "claude":
-		run = "claude --resume " + id
+	case "claude", ClaudeMagpie:
+		// claude-magpie is Claude Code on magpie's gateway, its launcher
+		// passing the arguments on (carry_claude.go). Either finds the
+		// session only in the config folder it is kept in (claude_folder.go)
+		run = agent + " --resume " + id
+		if dir := claudeResumeFolder(path); dir != "" && distro == "" {
+			home, _ := os.UserHomeDir()
+			run = ClaudeFolderLine(dir, agent, home, runtime.GOOS) + " --resume " + id
+		}
 	case "codex":
 		run = "codex resume " + id
+		if dir := codexResumeFolder(path); dir != "" && distro == "" {
+			home, _ := os.UserHomeDir()
+			run = folderLine("CODEX_HOME", dir, "codex", home, runtime.GOOS) + " resume " + id
+		}
 	case "opencode":
 		run = "opencode --session " + id
 	case "pi":

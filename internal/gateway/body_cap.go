@@ -70,6 +70,30 @@ func byteCapRefusal(status int, errBody []byte) bool {
 	return status == http.StatusRequestEntityTooLarge || bodyCapWords.MatchString(words)
 }
 
+// bedrockByteCapLeast is the least a request weighs before Amazon Bedrock's
+// HTTP 400 "Input is too long." is read as a refusal of its bytes rather than
+// the model's context window (hohopat1 on X: Codex + Amazon Bedrock GPT-6.3
+// Astra succeeded on 207 requests up to 31,999,899 bytes and failed all 5 over
+// 32,000,228 bytes with HTTP 400 "Input is too long."). Bedrock's runtime caps
+// a request at 25 MB and Mantle at 32,000,000 bytes, answering both with the
+// same 400 wording as a token overflow, which hits tooLongRe so byteCapRefusal
+// returns false. A smaller request with that wording stays a context overflow.
+const (
+	bedrockByteCapLeast   = 20_000_000
+	bedrockByteCapCeiling = 25_000_000
+)
+
+var bedrockInputTooLongRe = lazyre.New(`(?i)\binput is too long\b`)
+
+// bedrockByteCapRefusal reports whether Amazon Bedrock refused a large request
+// with HTTP 400 "Input is too long.".
+func bedrockByteCapRefusal(p provider.Provider, status int, errBody []byte, sent int) bool {
+	if !p.IsBedrock() || status != http.StatusBadRequest || sent < bedrockByteCapLeast {
+		return false
+	}
+	return bedrockInputTooLongRe.Match(wordsOf(errBody))
+}
+
 // pageCapLeast is the least a request weighs before a proxy's page in
 // place of the API's answer is read as a refusal of its bytes.
 const pageCapLeast = 4 << 20
@@ -103,8 +127,9 @@ func pageOverSize(status int, errBody []byte, sent int) bool {
 }
 
 // capSizes are the sizes a refusal names: "33554432 bytes", "32 MB",
-// "32MiB", "40.1 MB".
-var capSizes = lazyre.New(`(?i)(\d+(?:\.\d+)?)\s*(bytes|b|kb|kib|mb|mib|gb|gib)\b`)
+// "32MiB", "40.1 MB". A leading word boundary keeps hex tokens such as a
+// Cloudflare Ray ID ("9f8a1363148b") from reading as a byte count.
+var capSizes = lazyre.New(`(?i)\b(\d+(?:\.\d+)?)\s*(bytes|b|kb|kib|mb|mib|gb|gib)\b`)
 
 // statedCap is the cap a refusal names: the smallest size in its words
 // under what was sent (the body's own size is often named beside it). A
@@ -143,13 +168,14 @@ func statedCapExact(errBody []byte, sent int) (int, bool) {
 	return least, exact
 }
 
-// bodyCaps are the caps providers refused requests over, bytes by
-// provider id (or a model's images, image_cap.go), for as long as magpie
-// runs.
+// bodyCaps are the caps providers refused requests over, and the largest
+// request body each provider has already accepted, bytes by provider id (or a
+// model's images, image_cap.go), for as long as magpie runs.
 type bodyCaps struct {
-	mu    sync.Mutex
-	m     map[string]int
-	exact map[string]bool
+	mu       sync.Mutex
+	m        map[string]int
+	exact    map[string]bool
+	accepted map[string]int
 }
 
 func (c *bodyCaps) of(id string) int {
@@ -192,6 +218,38 @@ func (c *bodyCaps) learnCap(id string, n int, isExact bool) (int, bool) {
 	c.m[id] = n
 	c.exact[id] = isExact
 	return n, isExact
+}
+
+// noteAccepted remembers the largest request body id has accepted (<400),
+// so a later transient 502/520 proxy page on a request of the same scale is
+// not mistaken for a fixed proxy byte cap.
+func (c *bodyCaps) noteAccepted(id string, n int) {
+	if id == "" || n <= 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.accepted == nil {
+		c.accepted = map[string]int{}
+	}
+	if n > c.accepted[id] {
+		c.accepted[id] = n
+	}
+}
+
+func (c *bodyCaps) acceptedOf(id string) int {
+	if id == "" {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.accepted[id]
+}
+
+// acceptedPageSize reports whether sent is within (or within a 5% turn-to-turn
+// margin of) the largest request body already accepted by the provider.
+func acceptedPageSize(accepted, sent int) bool {
+	return accepted > 0 && sent <= accepted+accepted/20
 }
 
 // capRoom is what a request is fitted to under a cap: three quarters of
@@ -407,10 +465,11 @@ func (s *Server) capFit(ctx context.Context, p provider.Provider, to provider.Pr
 }
 
 // refitOverCap is forward's answer to res, a refusal of body for its
-// bytes (byteCapRefusal): the cap learned, and the request sent again
-// after compressing/fitting images or leaving oldest history images out.
-// When nothing more can go, the refusal is said as a 413 that names the
-// size, the cap and what was kept.
+// bytes (byteCapRefusal, a large request's proxy page, or Bedrock's 400
+// "Input is too long." over its byte cap): the cap learned, and the request
+// sent again after compressing/fitting images or leaving oldest history
+// images out. When nothing more can go, the refusal is said as a 413 that
+// names the size, the cap and what was kept.
 func (s *Server) refitOverCap(ctx context.Context, p provider.Provider, to provider.Protocol, path string, body []byte, in http.Header, res *http.Response) (*http.Response, error) {
 	var err error
 	key := bodyCapKey(p, to)
@@ -418,12 +477,19 @@ func (s *Server) refitOverCap(ctx context.Context, p provider.Provider, to provi
 	if capAttemptOf(ctx) == nil {
 		ctx = withCapAttemptState(ctx)
 	}
+	cur := body
+	learned := false
+	var bedrockCap int
 	for range 3 {
 		if res.StatusCode < 400 || countsTokens(path) {
-			return res, nil
+			break
 		}
 		b := peekError(res)
-		page := !byteCapRefusal(res.StatusCode, b)
+		// cur as it came is never smaller than what was sent: a small
+		// request's Bedrock 400 is ruled out before body is fitted
+		explicit := byteCapRefusal(res.StatusCode, b)
+		bedrock := !explicit && bedrockByteCapRefusal(p, res.StatusCode, b, len(cur))
+		page := !explicit && !bedrock
 		if page && !pageOverSize(res.StatusCode, b, pageCapLeast) {
 			return res, nil
 		}
@@ -443,23 +509,39 @@ func (s *Server) refitOverCap(ctx context.Context, p provider.Provider, to provi
 		if sent == 0 {
 			sent = s.capSent(ctx, p, to, path, convKey, body)
 		}
+		if bedrock && sent < bedrockByteCapLeast {
+			return res, nil
+		}
 		if page && sent < pageCapLeast {
 			return res, nil
 		}
-		stated, statedExact := statedCapExact(b, sent)
+		// A provider that has already accepted a request of this scale does
+		// not have a fixed proxy byte cap below it; a non-413 HTML error
+		// page (such as a Cloudflare 502/520 hiccup) stays the gateway error
+		// it was so callers can retry instead of misreading context overflow.
+		if page && res.StatusCode != http.StatusRequestEntityTooLarge && acceptedPageSize(s.bodyCaps.acceptedOf(p.ID), sent) {
+			return res, nil
+		}
+		stated, statedExact := 0, false
+		if !page {
+			stated, statedExact = statedCapExact(b, sent)
+		}
 		n := stated
-		exact := !page && statedExact
+		exact := explicit && statedExact
 		if n == 0 {
 			n = sent
 		}
-		if page {
-			// a page is a guess at a cap, not a vendor's word: it isn't
-			// kept for the provider's later requests
+		switch {
+		case page, bedrock:
+			// a page is a guess at a cap, not a vendor's word, and Bedrock
+			// says the same words for a context overflow: neither is kept
+			// for the provider's later requests until a smaller one answers
 			if k, ke := s.bodyCaps.ofCap(key); k > 0 && k < n {
 				n, exact = k, ke
 			}
-		} else {
+		default:
 			n, exact = s.bodyCaps.learnCap(key, n, exact)
+			learned = true
 		}
 		fitBody, fitCtx := s.withinImageCapCtx(ctx, p, to, path, body)
 		fitBody = normalizeChatMedia(fitCtx, p, to, path, fitBody)
@@ -494,12 +576,20 @@ func (s *Server) refitOverCap(ctx context.Context, p provider.Provider, to provi
 		fitted, left, updates, nextProv, ok := fitImageBudgetWithProvenance(to, fitBody, opts)
 		spendMandatoryBudget(fitCtx, time.Since(fitStart))
 		if !ok || len(fitted) >= len(fitBody) || len(fitted)+overhead >= sent {
+			if bedrock && sent < bedrockByteCapCeiling {
+				// nothing to leave out under Bedrock's ceiling: the 400
+				// stays the context overflow it may well be
+				return res, nil
+			}
 			res.Body.Close()
 			reqSize := sent
 			if reqSize == 0 {
 				reqSize = len(fitBody)
 			}
-			capVal := statedCap(b, reqSize)
+			capVal := 0
+			if !page {
+				capVal = statedCap(b, reqSize)
+			}
 			if capVal == 0 {
 				capVal = knownBodyCap(p, to, fitBody)
 			}
@@ -511,6 +601,10 @@ func (s *Server) refitOverCap(ctx context.Context, p provider.Provider, to provi
 			log.Printf("%s refused a request of %s (HTTP %d: %s); asking again with fitted images (%s)", p.Name, mb(sent), res.StatusCode, provider.APIError(b, ""), mb(len(fitted)))
 		}
 		res.Body.Close()
+		cur = fitted
+		if bedrock {
+			bedrockCap = n
+		}
 		// fitted is under capNear already, so forwardOnce sends it as it is
 		if nextProv != nil {
 			fitCtx = withImageProvenance(fitCtx, nextProv)
@@ -525,14 +619,25 @@ func (s *Server) refitOverCap(ctx context.Context, p provider.Provider, to provi
 			s.imageStickies.commit(p.ID, to, convKey, updates)
 		}
 	}
-	if res.StatusCode >= 400 {
+	if res.StatusCode < 400 {
+		if bedrockCap > 0 && !learned {
+			s.bodyCaps.learn(key, bedrockCap)
+		}
+		return res, nil
+	}
+	if !countsTokens(path) {
 		b := peekError(res)
-		page := !byteCapRefusal(res.StatusCode, b)
+		explicit := byteCapRefusal(res.StatusCode, b)
+		bedrock := !explicit && bedrockByteCapRefusal(p, res.StatusCode, b, len(cur))
+		page := !explicit && !bedrock
 		sent := sentLenOf(ctx)
 		if sent == 0 {
 			sent = s.capSent(ctx, p, to, path, convKey, body)
 		}
-		if !page || pageOverSize(res.StatusCode, b, sent) {
+		if page && res.StatusCode != http.StatusRequestEntityTooLarge && acceptedPageSize(s.bodyCaps.acceptedOf(p.ID), sent) {
+			return res, nil
+		}
+		if explicit || bedrock && sent >= bedrockByteCapCeiling || page && pageOverSize(res.StatusCode, b, sent) {
 			// refused as often as it was asked smaller: said as a 413, so
 			// Codex's compaction asks as text (summaryTooLarge)
 			res.Body.Close()
@@ -540,7 +645,10 @@ func (s *Server) refitOverCap(ctx context.Context, p provider.Provider, to provi
 			if reqSize == 0 {
 				reqSize = len(body)
 			}
-			capVal := statedCap(b, reqSize)
+			capVal := 0
+			if !page {
+				capVal = statedCap(b, reqSize)
+			}
 			if capVal == 0 {
 				capVal = knownBodyCap(p, to, body)
 			}
@@ -554,7 +662,7 @@ func (s *Server) refitOverCap(ctx context.Context, p provider.Provider, to provi
 
 // capSent is how many bytes forwardOnce sent for body.
 func (s *Server) capSent(ctx context.Context, p provider.Provider, to provider.Protocol, path, convKey string, body []byte) int {
-	fitBody, fitCtx := s.withinImageCapCtx(ctx, p, to, path, codexImagesFit(p, to, body))
+	fitBody, fitCtx := s.withinImageCapCtx(ctx, p, to, path, imagesShrunk(p, to, codexImagesFit(p, to, body)))
 	fitBody = normalizeChatMedia(fitCtx, p, to, path, fitBody)
 	was, _, _ := s.capFit(fitCtx, p, to, path, convKey, fitBody)
 	return len(was)
@@ -704,26 +812,35 @@ func historyImages(to provider.Protocol, body []byte) []capImage {
 // least bytes or more, with what said would put in its place; the latest
 // user message's only with all.
 func bodyImages(to provider.Protocol, body []byte, least int, all bool, said string) []capImage {
+	var out []capImage
+	historyParts(to, body, historyOf(to), all, func(v gjson.Result) {
+		end := v.Index + len(v.Raw)
+		if len(v.Raw) >= least && v.Index > 0 && end <= len(body) && string(body[v.Index:end]) == v.Raw {
+			out = append(out, capImage{at: v.Index, end: end, with: imageWithText(to, v, said)})
+		}
+	})
+	return out
+}
+
+// historyParts calls fn with each image part of the history at path in
+// body, read as kind's parts are, oldest first, wherever it sits in an
+// item (a tool's result's images too); the latest user message's only
+// with all.
+func historyParts(kind provider.Protocol, body []byte, path string, all bool, fn func(part gjson.Result)) {
 	var items []gjson.Result
-	getIn(body, historyOf(to)).ForEach(func(_, it gjson.Result) bool {
+	getIn(body, path).ForEach(func(_, it gjson.Result) bool {
 		items = append(items, it)
 		return true
 	})
-	keep := latestUser(to, items)
-	var out []capImage
+	keep := latestUser(kind, items)
 	var walk func(v gjson.Result, depth int)
 	walk = func(v gjson.Result, depth int) {
 		if depth > 6 || !v.IsObject() && !v.IsArray() {
 			return
 		}
-		if v.IsObject() {
-			if with := imageWithText(to, v, said); with != "" {
-				end := v.Index + len(v.Raw)
-				if len(v.Raw) >= least && v.Index > 0 && end <= len(body) && string(body[v.Index:end]) == v.Raw {
-					out = append(out, capImage{at: v.Index, end: end, with: with})
-				}
-				return
-			}
+		if v.IsObject() && imageWithText(kind, v, "") != "" {
+			fn(v)
+			return
 		}
 		v.ForEach(func(_, c gjson.Result) bool {
 			walk(c, depth+1)
@@ -735,7 +852,6 @@ func bodyImages(to provider.Protocol, body []byte, least int, all bool, said str
 			walk(it, 0)
 		}
 	}
-	return out
 }
 
 // images counts what historyImages finds.

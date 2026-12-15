@@ -6,8 +6,8 @@
 // What only is of note stays folded. A source's picks carry a tag that
 // shows its findings under the row without ticking it. A market card's
 // Add checks first: a skill that warns opens its sheet with the findings
-// instead of being added, a clean one is added at once. English and
-// Chinese, Chromium and WebKit, 520 wide. No backend: the API is faked
+// instead of being added, a clean one is added at once. Every language,
+// Chromium and WebKit, 520 wide. No backend: the API is faked
 // here, the findings as library.ScanSkill gives them for
 // internal/skillscan's testdata.
 const assert = require("node:assert/strict");
@@ -93,13 +93,13 @@ function serve(lang, calls) {
 }
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
-  for (const lang of ["en", "zh"]) {
+  for (const lang of ["en", "zh", "zh-TW", "ja", "de"]) {
     test(`${engine} ${lang}: a skill's check, in the library, its picks and the market`, async (t) => {
       const w = (s) => tr(lang, s);
       const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
       const context = await browser.newContext({ viewport: { width: 520, height: 760 }, reducedMotion: "reduce" });
       const page = await context.newPage();
-      page.setDefaultTimeout(5000);
+      page.setDefaultTimeout(15000);
       page.setDefaultNavigationTimeout(60000);
       const errors = [], calls = [];
       page.on("pageerror", (e) => errors.push(e.message));
@@ -127,6 +127,12 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.equal(await scan.locator(".lib-scanlist:not([hidden]) .lib-scanitem.warn").count(), 3);
       assert.deepEqual(await scan.locator(".lib-scanitem.warn .lib-scanat").allTextContents(), ["SKILL.md:23", ".bin/setup.sh:2", "SKILL.md:9"]);
       assert.match(await scan.locator(".lib-scanitem.warn .lib-scantext").nth(2).textContent(), /⟦U\+200B⟧/);
+      // POM_JUMPING on X: the check reads words, so it says on its face, not
+      // in a tooltip, that a finding may be harmless
+      const hint = scan.locator(".lib-scanhint");
+      assert.equal((await hint.textContent()).trim(), w("Each is worth a look, not a verdict: some may be fine."));
+      assert.equal(await hint.isVisible(), true);
+      assert.equal(await scan.locator(".lib-scantitle b").getAttribute("title"), w("Read on this computer, nothing sent."));
       // what is only of note, folded until asked for
       const notes = scan.locator(".lib-scannotes");
       assert.equal((await notes.textContent()).trim(), w("Of note ({n})").replace("{n}", "1"));
@@ -178,6 +184,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const sheet = page.locator("#modal .mk-sheet");
       await sheet.locator(".lib-scan").waitFor();
       assert.equal(await sheet.locator(".lib-scanitem.warn").count(), 3);
+      assert.equal(calls.filter((c) => c[0] === "mkscan" && c[1] === "dash").length, 1, "re-checked a market skill already checked on Add");
       assert.equal(calls.filter((c) => c[0] === "add").length, 0, "added a skill that warns");
       await page.keyboard.press("Escape");
       await sheet.waitFor({ state: "detached" });

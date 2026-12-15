@@ -1303,7 +1303,8 @@ var (
 // already today, or why not. A shared magpie's accounts are checked in
 // on that magpie, from its own app, TUI or CLI.
 func checkinCmd() tea.Msg {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	// Check in all's: what the user left out of it stays out (#9907)
+	ctx, cancel := context.WithTimeout(provider.ForCheckinAll(context.Background()), 2*time.Minute)
 	defer cancel()
 	var parts []string
 	failed := 0
@@ -1488,6 +1489,23 @@ func whyHint(r provider.WorkBuddyCheckin) string {
 // checkinCell is a WorkBuddy (China) or Trae CN account's check-in on its
 // line: today's
 // done, with the credits, or not yet; empty for an account without one.
+// signInEndCell is a Claude account's "sign-in ends in N days", or "sign-in
+// ran out", as its card in the app says it: within a week of the end
+// (SignInEnds); "" otherwise, and on a card that tells an error already.
+func signInEndCell(q provider.SubscriptionQuota, now time.Time) string {
+	if q.SignInEnds == nil || q.Error != "" {
+		return ""
+	}
+	switch n := provider.SignInEndDays(*q.SignInEnds, now); n {
+	case 0:
+		return sBad.Render(tr("sign-in ran out"))
+	case 1:
+		return sBad.Render(tr("sign-in ends in 1 day"))
+	default:
+		return sBad.Render(trf("sign-in ends in %d days", n))
+	}
+}
+
 func checkinCell(q provider.SubscriptionQuota, now time.Time) string {
 	if !q.Checkins {
 		return ""
@@ -1885,6 +1903,10 @@ func quotaLines(qs []provider.SubscriptionQuota, asked, left bool, width int, no
 		ci := checkinCell(q, now)
 		if ci != "" {
 			ci = "   " + ci
+		}
+		// a Claude account's sign-in that ends within a week (DIYgod on X)
+		if s := signInEndCell(q, now); s != "" {
+			ci = "   " + s + ci
 		}
 		// and the buttons a plugin's card names, a lists them
 		if len(q.Actions) > 0 {

@@ -80,7 +80,7 @@
     if (ws.length) {
       const head = el("div", "lib-scantitle");
       const h = el("b", "", title || t("Found in its files"));
-      h.title = t("Read on this computer, nothing sent. Each is a thing to look at, not a verdict.");
+      h.title = t("Read on this computer, nothing sent.");
       head.append(h, el("span", "grow"));
       if (remove) {
         const b = el("button", "text danger lib-scanremove", t("Remove…"));
@@ -88,7 +88,8 @@
         b.onclick = (e) => { e.stopPropagation(); remove(); };
         head.append(b);
       }
-      box.append(head, items(ws, open));
+      // the check reads words, so say plainly a finding may be harmless
+      box.append(head, el("div", "note lib-scanhint", t("Each is worth a look, not a verdict: some may be fine.")), items(ws, open));
     }
     if (notes.length) {
       const more = el("button", "lib-scannotes");
@@ -207,19 +208,23 @@
     market: (x, job) => api("library/check/market", { source: x.source, id: x.skillId, job }),
     warns: (r) => warns(r).length,
     // download, when given, shows the files coming, with × and Try again
-    // (client.js); stopped, the box is left empty
-    marketSection(x, box, download) {
+    // (client.js); stopped, the box is left empty. checked is a check made
+    // already (the card's Add), drawn before the sheet opens without fetching
+    // the skill a second time (#10234).
+    marketSection(x, box, download, checked) {
       const draw = (r) => {
-        if (!box.isConnected || !r) return box.replaceChildren();
+        if (!r) return box.replaceChildren();
         const s = section(r);
         if (s) return box.replaceChildren(s);
         const ok = el("div", "note lib-scanclean");
         ok.append(el("span", "", t("Nothing of note found in its files")));
         box.replaceChildren(ok);
       };
-      if (download) return download(box, (job) => this.market(x, job)).then(draw);
+      if (checked) { draw(checked); return Promise.resolve(checked); }
+      const show = (r) => { if (box.isConnected) draw(r); };
+      if (download) return download(box, (job) => this.market(x, job)).then(show);
       box.replaceChildren(el("div", "note lib-scanwait", t("Checking its files…")));
-      this.market(x).then(draw, (e) => {
+      this.market(x).then(show, (e) => {
         if (box.isConnected) box.replaceChildren(el("div", "note lib-scanerr", t("Couldn't check its files: {error}", { error: e.message })));
       });
     },

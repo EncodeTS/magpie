@@ -58,6 +58,7 @@ const libraryUsage = `magpie library                     what the library gives 
   magpie library skill how default <agent>     the agent goes the library's way again
   magpie library skill where agents|shared     skills go to the agents ticked, or also into ~/.agents/skills for every agent and tool that reads it
   magpie library skill auto-update on|off      fetch each skill from GitHub or git again by itself when it changes there (one changed here stays)
+  magpie library skill skip-found <agent,…>|none   the agents whose own skills aren't listed or offered to take over (none: every agent's are)
   magpie library skill use-library <name> <agent>   an agent's own skill by that name is in the way: set it aside, link the library's
   magpie library skill keep-own <name> <agent>      …or keep the agent's, and take the agent off the library's
   magpie library skill own-way keep|library|ask     from now on, an agent's own skill by a library skill's name is kept (the library's
@@ -319,6 +320,27 @@ func libraryCmd(args []string) error {
 			res, err = library.SetSkillsWhere(rest[1])
 		case len(rest) == 2 && rest[0] == "auto-update" && (rest[1] == "on" || rest[1] == "off"):
 			res, err = library.SetAutoUpdateSkills(rest[1] == "on")
+		case len(rest) == 2 && rest[0] == "skip-found" && !strings.HasPrefix(rest[1], "-"):
+			// agents whose skills aren't looked for (windy on Discord)
+			var ids []string
+			if rest[1] != "none" {
+				for _, q := range strings.Split(rest[1], ",") {
+					id, err := library.Takes(strings.TrimSpace(q), "skills")
+					if err != nil {
+						return err
+					}
+					ids = append(ids, id)
+				}
+			}
+			if err := library.SetFoundSkip(ids); err != nil {
+				return err
+			}
+			if len(ids) == 0 {
+				fmt.Println(green.Render("✓"), "skills are looked for in every agent")
+			} else {
+				fmt.Println(green.Render("✓"), "skills aren't looked for in:", strings.Join(ids, ", "))
+			}
+			return nil
 		default:
 			return fmt.Errorf("usage:\n  %s", libraryUsage)
 		}
@@ -550,6 +572,30 @@ func libraryStatus() error {
 		}
 		return strings.Join(ids, ", ")
 	}
+	// a skill's or server's agents as the page lists them (windy on
+	// Discord): those here, and one not installed here only while it still
+	// holds that kind, to be taken out. A tick for an agent that isn't
+	// here is kept in the library for the day it is, and not listed.
+	listed := map[string]library.AgentView{}
+	for _, a := range v.Agents {
+		listed[a.ID] = a
+	}
+	here := func(ids []string, holds func(library.AgentView) string) []string {
+		out := []string{}
+		for _, id := range ids {
+			a, ok := listed[id]
+			switch {
+			case !ok:
+			case !a.Gone:
+				out = append(out, id)
+			case holds(a) != "":
+				out = append(out, id+muted.Render(" (not installed here)"))
+			}
+		}
+		return out
+	}
+	skillsOf := func(a library.AgentView) string { return a.Skills }
+	mcpOf := func(a library.AgentView) string { return a.MCP }
 	fmt.Println(bold.Render("Instructions"))
 	var to []string
 	for _, a := range v.Instructions.Agents {
@@ -576,7 +622,7 @@ func libraryStatus() error {
 		if s.Command != "" {
 			what = strings.TrimSpace(s.Command + " " + strings.Join(s.Args, " "))
 		}
-		fmt.Printf("  %s %s → %s\n", bold.Render(s.Name), muted.Render(what), on(s.Agents))
+		fmt.Printf("  %s %s → %s\n", bold.Render(s.Name), muted.Render(what), on(here(s.Agents, mcpOf)))
 		if s.Local {
 			fmt.Println("   ", muted.Render("not synced: a sync never carries it to your other computers · magpie library mcp local "+s.Name+" off"))
 		}
@@ -635,7 +681,7 @@ func libraryStatus() error {
 		fmt.Println(" ", muted.Render("none yet"))
 	}
 	for _, s := range v.Skills {
-		fmt.Printf("  %s → %s\n", bold.Render(s.Name), on(s.Agents))
+		fmt.Printf("  %s → %s\n", bold.Render(s.Name), on(here(s.Agents, skillsOf)))
 		if s.Missing {
 			fmt.Println("   ", amber.Render("!"), muted.Render("its folder is gone"))
 		}
