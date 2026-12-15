@@ -1077,6 +1077,28 @@ value makes a request local: a client behind a tunnel can write
 another (a tunnel into nginx with `X-Forwarded-For $remote_addr`) puts
 loopback in it for everyone.
 
+On loopback the gateway takes any token, since only this computer reaches
+it there. To ask a key of this computer's own programs too (another
+account on a shared computer, a container on the host's network), turn on
+**Settings → Network and sharing → Advanced → Require a key on this
+computer** (`magpie lan localkey on`; off by default). magpie makes a
+random key once, keeps it in its folder (`local-key`, readable by you
+alone), and writes it into every agent it connected, in its key or, for an
+agent it writes no key for, first in its address
+(`http://127.0.0.1:3425/local-…/v1`); its MCP router entries, the servers
+Codex is given through it, plugins (`MAGPIE_KEY`) and magpie's own
+commands send it too. A request on loopback is then answered only with that
+key or an enabled gateway key, on every route: the model APIs,
+`count_tokens`, `/v1/models`, quotas, the MCP router and plugins' paths. A
+request without one is refused 401, with a reason that names the setting.
+What carries a proof of its own is still answered without a key, as from
+another computer: the key and join pages, magpie's CA, an image link, an
+artifact's page and its runtime's calls, and `GET /` and `/v1`, which
+only say which magpie answers. Claude Code signed in with claude.ai is
+given the key while the setting is on, in place of its sign-in; connect
+it to its own account again after turning the setting off. Turning it off
+writes every agent back without the key.
+
 To let other computers in only from some addresses, list them as IPs and
 CIDR ranges in **Settings → Network and sharing → Allowed addresses**, or in
 `MAGPIE_ALLOW_IPS` (`203.0.113.7,10.0.0.0/8,2001:db8::/32`), which comes
@@ -1290,6 +1312,16 @@ the `ark-beta-systemone-api: true` header magpie adds on Ark's host, and its
 one decision model `doubao-seed-2-1-lite-260915`. The Coding and Agent
 Plans' paths don't serve it, so it bills as pay as you go.
 
+Perplexity's deciders are `perplexity-decision`: a Perplexity API key (made
+at console.perplexity.ai), asked at `https://api.perplexity.ai/v1/decisions`
+with `pplx-decider-v1.3` or `pplx-decider-flash-v1.3`. `/v1/systemone` sends
+them the state, the questions and `images` (as image parts of the state).
+An NVIDIA NIM provider (`integrate.api.nvidia.com`) decides with
+`perplexity-ai/pplx-decider-v1.3` on its own key with nothing to set; it
+takes text only, so an object state goes as its JSON text. A System One URL
+you give ending in `/systemone` or `/decisions` is asked as it is; any other
+has `/systemone` added.
+
 A Google Gemini provider with an AI Studio key (the `google` preset) decides
 with `google/gemini-decision-1` on Google's Decisions API, on the same keys.
 `/v1/systemone` sends it the state, the questions, and `images` and `audio`,
@@ -1442,6 +1474,9 @@ model isn't a Clef, a tool call or its output, another field such as
 `reasoning`) is refused with a 400 that names it, and nothing is sent. The
 other way, `/v1/systemone` with a model only the Decisions API serves
 (`openai/gpt-6-luna`) is asked there and answered as System One answers.
+A body in System One's shape (`state` and a map of `questions`, as
+Perplexity's SDK sends) is taken at `/v1/decisions` too, and answered as
+`/v1/systemone` answers it.
 
 ```sh
 curl localhost:3425/v1/decisions -H "Authorization: Bearer $MAGPIE_KEY" \
