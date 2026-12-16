@@ -19,7 +19,7 @@ on:
         description: 'macOS arm64 runner pool'
         required: false
         type: choice
-        default: 'macos-15'
+        default: 'macos-26'
         options:
           - macos-15
           - macos-26
@@ -98,7 +98,7 @@ jobs:
   darwin-arm64:
     needs: prepare
     if: needs.prepare.outputs.include_macos == 'true'
-    runs-on: ${{ github.event.inputs.macos_runner == 'self-hosted-macos-arm64' && fromJSON('["self-hosted","macOS","ARM64","fork-macos-arm64"]') || github.event.inputs.macos_runner || 'macos-15' }}
+    runs-on: ${{ github.event.inputs.macos_runner == 'self-hosted-macos-arm64' && fromJSON('["self-hosted","macOS","ARM64","fork-macos-arm64"]') || github.event.inputs.macos_runner || 'macos-26' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
@@ -169,8 +169,7 @@ jobs:
           set -euo pipefail
           VERSION="${{ needs.prepare.outputs.version }}"
           WINVER=$(echo "$VERSION" | sed -E 's/^v//; s/[^0-9.].*//')
-          go run ./build/assetpack internal/gui/assets internal/gui/assets.zip
-          go run ./build/datapack
+          make assets-pack
           go run ./build/conpty
           mkdir -p dist
           go run github.com/tc-hib/go-winres@v0.3.3 make --in build/windows/winres.json --arch amd64 --out rsrc \
@@ -205,8 +204,7 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${{ needs.prepare.outputs.version }}"
-          go run ./build/assetpack internal/gui/assets internal/gui/assets.zip
-          go run ./build/datapack
+          make assets-pack
           mkdir -p dist
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
             -tags nogui,packedassets,grpcnotrace -trimpath \
