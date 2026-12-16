@@ -275,7 +275,7 @@ func readChat(body []byte, facts bool) (*Request, error) {
 	r.System = strings.Join(sys, "\n\n")
 	r.WebSearch = len(c.WebSearchOptions) > 0 && string(c.WebSearchOptions) != "null"
 	for i, t := range c.Tools {
-		if strings.HasPrefix(t.Type, "web_search") {
+		if strings.HasPrefix(t.Type, "web_search") || t.Type == "openrouter:web_search" {
 			r.WebSearch = true
 		}
 		if t.Function.Name == "" {
@@ -1013,19 +1013,28 @@ func buildChatWithProvenance(r *Request, model, host string, rejectTemp bool) ([
 	} else if r.ThinkOff && r.OffLevel != "" {
 		out["reasoning_effort"] = r.OffLevel
 	}
-	if len(r.Tools) > 0 {
-		var tools []map[string]any
-		for _, t := range r.Tools {
-			fn := map[string]any{"name": t.Name, "description": t.Description}
-			if len(t.Schema) > 0 {
-				fn["parameters"] = t.Schema
-			}
-			if r.strictSaid {
-				fn["strict"] = t.Strict
-			}
-			tools = append(tools, map[string]any{"type": "function", "function": fn})
+	openRouterWeb := r.WebSearch && host == "openrouter.ai" && !webAccessFalse(r.WebAccess) && r.ToolChoice != "none"
+	var tools []map[string]any
+	for _, t := range r.Tools {
+		fn := map[string]any{"name": t.Name, "description": t.Description}
+		if len(t.Schema) > 0 {
+			fn["parameters"] = t.Schema
 		}
+		if r.strictSaid {
+			fn["strict"] = t.Strict
+		}
+		tools = append(tools, map[string]any{"type": "function", "function": fn})
+	}
+	if openRouterWeb {
+		// OpenRouter's on-demand web search server tool replaces the legacy
+		// plugins:[{"id":"web"}] which ran Exa unconditionally every turn,
+		// charging per turn and invalidating KV prompt caches in agent loops.
+		tools = append(tools, map[string]any{"type": "openrouter:web_search"})
+	}
+	if len(tools) > 0 {
 		out["tools"] = tools
+	}
+	if len(r.Tools) > 0 {
 		switch {
 		case r.ToolChoice == "auto" || r.ToolChoice == "none" || r.ToolChoice == "required":
 			out["tool_choice"] = r.ToolChoice
@@ -1039,15 +1048,17 @@ func buildChatWithProvenance(r *Request, model, host string, rejectTemp bool) ([
 	if r.Format != nil {
 		out["response_format"] = r.Format.chat()
 	}
-	if r.WebSearch && host == "openrouter.ai" {
-		// OpenRouter's own search, for any of its models
-		out["plugins"] = []map[string]any{{"id": "web"}}
-	}
 	b, _ := marshalBody(out, "messages")
 	if r.openCodeOut > 0 {
 		b = openCodeChatBody(b, r.openCodeOut)
 	}
 	return b, prov
+}
+
+// webAccessFalse reports whether external_web_access was explicitly false
+// (Codex's cache-only search mode, #9438).
+func webAccessFalse(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("false"))
 }
 
 // pairToolMessages mends the tool exchange of a Chat request's messages

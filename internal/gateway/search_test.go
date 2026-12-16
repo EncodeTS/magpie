@@ -325,10 +325,10 @@ func TestWebSearchAskedOfEachAPI(t *testing.T) {
 	if b := string(buildResponses(r, "m", "", false)); !strings.Contains(b, `"tools":[{"type":"web_search"}]`) {
 		t.Errorf("responses: %s", b)
 	}
-	if b := string(buildChat(r, "m", "openrouter.ai", false)); !strings.Contains(b, `"plugins":[{"id":"web"}]`) {
+	if b := string(buildChat(r, "m", "openrouter.ai", false)); !strings.Contains(b, `"tools":[{"type":"openrouter:web_search"}]`) || strings.Contains(b, `"plugins"`) {
 		t.Errorf("openrouter: %s", b)
 	}
-	if b := string(buildChat(r, "m", "api.deepseek.com", false)); strings.Contains(b, "plugins") {
+	if b := string(buildChat(r, "m", "api.deepseek.com", false)); strings.Contains(b, "plugins") || strings.Contains(b, "openrouter:web_search") {
 		t.Errorf("deepseek: %s", b)
 	}
 	if b := string(buildAnthropic(r, "m")); !strings.Contains(b, `"web_search_20250305"`) {
