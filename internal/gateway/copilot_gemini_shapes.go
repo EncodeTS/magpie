@@ -60,7 +60,10 @@ func copilotGeminiToolShapes(p provider.Provider, to provider.Protocol, body []b
 		}
 		for _, k := range []string{"parameters", "input_schema"} {
 			if root, ok := m[k].(map[string]any); ok {
-				changed = shapeForGemini(root, true, root) || changed
+				if shapeForGemini(root, true, root) {
+					pruneRequired(root)
+					changed = true
+				}
 			}
 		}
 	}
@@ -278,9 +281,17 @@ func mergeUnion(s map[string]any, key string, alts []any, top map[string]any) bo
 	if len(typed) == 0 || len(typed) == 1 && nullable {
 		// a nullable single schema is what Copilot's Gemini takes, but not
 		// with a type written beside the union (400 invalid request body)
-		if _, has := s["type"]; has && len(typed) == 1 {
-			delete(s, "type")
-			return true
+		if len(typed) == 1 {
+			changed := false
+			if _, has := s["type"]; has {
+				delete(s, "type")
+				changed = true
+			}
+			if own, ok := s["properties"].(map[string]any); ok && len(own) == 0 {
+				delete(s, "properties")
+				changed = true
+			}
+			return changed
 		}
 		return false
 	}
@@ -333,8 +344,30 @@ func mergeUnion(s map[string]any, key string, alts []any, top map[string]any) bo
 	}
 	delete(s, key)
 	for k, v := range merged {
-		if _, has := s[k]; !has {
-			s[k] = v
+		switch k {
+		case "properties":
+			mergedProps, _ := v.(map[string]any)
+			if own, ok := s[k].(map[string]any); ok {
+				for n, pv := range mergedProps {
+					if have, has := own[n]; !has {
+						own[n] = pv
+					} else {
+						own[n] = joinEnums(have, pv)
+					}
+				}
+			} else {
+				s[k] = v
+			}
+		case "required":
+			if ownReq, ok := s[k].([]any); ok {
+				s[k] = unionRequired(ownReq, asList(v))
+			} else {
+				s[k] = v
+			}
+		default:
+			if _, has := s[k]; !has {
+				s[k] = v
+			}
 		}
 	}
 	if nullable {
@@ -365,6 +398,25 @@ func commonRequired(typed []map[string]any) []any {
 	for n, c := range count {
 		if c == len(typed) {
 			names = append(names, n)
+		}
+	}
+	sort.Strings(names)
+	out := make([]any, len(names))
+	for i, n := range names {
+		out[i] = n
+	}
+	return out
+}
+
+func unionRequired(a, b []any) []any {
+	seen := map[string]bool{}
+	var names []string
+	for _, list := range [][]any{a, b} {
+		for _, r := range list {
+			if n, ok := r.(string); ok && !seen[n] {
+				seen[n] = true
+				names = append(names, n)
+			}
 		}
 	}
 	sort.Strings(names)
