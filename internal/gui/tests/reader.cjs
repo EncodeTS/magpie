@@ -429,12 +429,45 @@ async function openPage(page, view) {
 // WebKit reports a fixture's /api read that a navigation or reload cut off
 // as an access-control page error. Which reads are still out when it does
 // depends on timing (autobackup and datafolder, passkeys, update?lang=…),
-// so any /api read is let off, in WebKit only.
+// so any of the fixture's own magpie.test /api reads is let off, in WebKit
+// only. Another origin's, and every other error, is kept.
 function recordNavigationErrors(page, engine, errors, onError = (e) => errors.push(e.message)) {
   page.on("pageerror", (e) => {
-    if (engine === "webkit" && /due to access control checks/.test(`${e.message}\n${e.stack || ""}`)) return;
+    const cutOff = /(?:^|\s)(?:https?:\/|\/)?\/magpie\.test\/api\/\S+ due to access control checks/m;
+    if (engine === "webkit" && cutOff.test(`${e.message}\n${e.stack || ""}`)) return;
     onError(e);
   });
 }
 
-module.exports = { openPage, openRequest, closeRequest, provPrefsProviders, openProvPrefs, inEditor, settled, scrollStill, inView, reach, wheelTo, click, openPart, openLibTab, watchSettingsReads, settingsDrawn, agentRow, openAgentSettings, pickItem, recordNavigationErrors };
+// saidWhole: what a change to agent id said: the status line's own words,
+// and past a short line the rest, kept in the agent's Details and opened
+// from the status line's Details (agentnote.js; keshen754041 on X).
+async function saidWhole(page, id) {
+  await page.waitForFunction(() => document.querySelector("#status")?.textContent.trim());
+  const line = await page.evaluate(() => [...document.querySelector("#status").childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join("").trim());
+  const more = page.locator("#status .status-act");
+  if (!(await more.count())) return line;
+  await more.click();
+  const note = page.locator(`.row.agent[data-id="${id}"] .ag-said p`);
+  await note.first().waitFor();
+  return line + " " + (await note.allTextContents()).join(" ");
+}
+
+// The status timer clears the text but leaves the title behind.
+async function expectStatus(page, want, { timeout, trim = false, posts } = {}) {
+  try {
+    await page.waitForFunction(({ want, trim }) => {
+      const text = document.querySelector("#status")?.textContent;
+      return (trim ? text?.trim() : text) === want;
+    }, { want, trim }, { timeout });
+  } catch (error) {
+    if (error.name !== "TimeoutError") throw error;
+    const status = await page.evaluate(() => {
+      const line = document.querySelector("#status");
+      return line && { text: line.textContent, title: line.title };
+    });
+    throw new Error(`Waiting for #status ${JSON.stringify({ want, status, posts })}`, { cause: error });
+  }
+}
+
+module.exports = { saidWhole, openPage, openRequest, closeRequest, provPrefsProviders, openProvPrefs, inEditor, settled, scrollStill, inView, reach, wheelTo, click, openPart, openLibTab, watchSettingsReads, settingsDrawn, agentRow, openAgentSettings, pickItem, recordNavigationErrors, expectStatus };

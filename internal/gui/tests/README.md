@@ -153,6 +153,17 @@ Chromium and WebKit. It covers hooks, service, both and pure pages, with
 and without reads, in the sidebar and replacing a built-in page. All APIs
 are fixtures; no plugin host or local service runs.
 
+`plugin-page-busy.test.cjs` checks the header pill for a plugin page at work
+that the reader left (chen on Discord: a chat left mid-answer). The page
+says it is busy with the bare `busy` message page-chat sends, or through the
+bridge's `magpie.busy`. The pill shows only on other pages, names the page in
+the window's language, sits whole in the header, and takes the reader back
+on a click. A page at work keeps its frame past the 10 idle minutes, and is
+let go once done. German runs with reduced motion: the pill still fades and
+its spinner stands still. All five languages, at 1100px and 420px in the
+desktop window and 390px in a phone's browser, on Chromium and WebKit, with a
+fake clock and API. `MAGPIE_ASSETS` selects older assets to see it fail.
+
 `routing-shared-groups.test.cjs` renders actual Handler trace fixtures for
 #7221's four groups, whose Review group shares all its models with earlier
 siblings, and a nested rule through Outer → Review → Inner. It checks all
@@ -425,7 +436,8 @@ Japanese and German, at 900px and 440px. Run with
 `node --test internal/gui/tests/local-address.test.cjs`.
 
 `purpose-filter.test.cjs` checks Usage and Routing purpose filters (#742) in
-English and Chinese on Chromium and WebKit. It covers title aliases, literal
+English and Chinese on Chromium and WebKit. It covers title aliases, Codex's
+commit and PR text and thread summary named (CyberCaius on Discord), literal
 unknown names, unmarked records, pagination and totals, combined failure
 filters and CSV export, route navigation, session grouping, historical days
 and the narrow layout. Routing also covers keyboard dismissal and clearing
@@ -451,7 +463,7 @@ completed requests kept in the selected list. Run with
 
 Request-kind aliases and English labels live in `internal/usage/purpose.go`.
 After changing them, run `go generate ./internal/usage` to update
-`assets/purposes.js`; `TestPurposeAssetMatchesUsage` rejects a stale asset.
+`assets/plugins/routing/purposes.js`; `TestPurposeAssetMatchesUsage` rejects a stale asset.
 
 `routing-sealed-task.test.cjs` checks that routing explains why an encrypted
 subagent task excludes non-ChatGPT providers and why the parent account goes
@@ -1248,6 +1260,15 @@ command starting agy on magpie: the command in its tooltip, a click copying
 it with the page left where it was, none on other agents, in the tray
 panel's opened row too, in English and Chinese.
 
+`agent-connect-short-toast.test.cjs` connects Antigravity CLI on Windows
+and sets it to another model, and connects Qwen Code with zsh's and fish's
+profiles (keshen754041 on X): the status line says one short line, with
+no profile paths or command, and a Details that opens the agent's own
+Details, where why it is on that model, the profiles and the command for a
+terminal open now are kept, selectable, with a Copy. A change whose words
+fit a short line says them whole, with no Details. In the window at a wide
+and a narrow width and in the tray panel, every language, both engines.
+
 `currency.test.cjs` shows a cost in dollars by default and in yuan, at
 magpie's cached exchange rate, once the Settings page's Currency row picks
 cny (#212): the Usage page's total converts, the row's tooltip carries the
@@ -1602,17 +1623,32 @@ with those built-ins deleted, the panel's tabs and the window's pages are
 drawn with no page error. It cannot run an old engine, so syntax is judged
 by the parse, not by running it.
 
-`add-button.test.cjs` keeps the Providers page's "Add provider" at the
-view's foot over a long list, at the top and at the end alike; one click
-with the list scrolled to its end opens the sheet under the list and takes
-the view down to it (in WebKit too); the button steps aside while the sheet's
-head is in sight and, scrolled back up, takes the view to the sheet again; a
-dialog opened and closed over the page keeps every logo it drew rather than
-making them afresh; and the sheet closed by its Close, twice over, or by
-Escape leaves no blank under the list, the focus back on "Add provider"
-(#433 made it a dialog over the list for that blank; it unrolls under the
-list again, the editor being the only layer over the page); in English and
-Chinese.
+`add-button.test.cjs` puts the Providers page's "Add provider" at the right
+end of the page's head, a filled button as Routing's "New group" is, in one
+place whatever the list's length and with no provider at all (chen on
+Discord); scrolled down, the head's tools (the search, Select, Hide
+accounts, Add provider) show in the title bar beside the sidebar and stay at
+the view's top in a narrow window, and the search still finds from there;
+one click glides to the top and unrolls the sheet under the head; a dialog
+opened and closed over the page keeps every logo it drew; and the sheet
+closed by its Close, twice over, or by Escape leaves no blank under the
+list, the focus back on "Add provider"; in both engines, English and
+Chinese, wide, app-sized and narrow.
+
+`provider-back.test.cjs` is the way back from what opens under Providers
+(chen on Discord): beside the sidebar the header's path names the Add sheet
+or the provider whose editor is open, and its "Providers" closes it; the
+editor's head leads "‹ Providers" back to the list, or "‹ Add a provider"
+back to the sheet it was picked in; Back (Command-[ or Alt+←) closes the
+sheet; in both engines, every language, wide and narrow.
+
+`provider-foot-add.test.cjs` is Settings › General › Advanced's "Add
+button under the provider list" (chen on Discord): off, as it starts,
+Providers has the head's Add provider alone; on, the list's foot has its
+own as well, which unrolls the Add sheet under the list with the view
+going down to it, Close giving it the focus back, and the head's button
+still opens the sheet under the head; boot.js keeps it across a reload,
+and Off takes it away; in both engines, every language, wide and narrow.
 
 `usage-ledger.test.cjs` opens the Usage page's Requests, a row per request
 from a faked `/api/usage/requests`: the columns, the model asked for, the
@@ -2482,6 +2518,12 @@ one says so before it answered; English and Chinese, Chromium and WebKit.
 may ban the account, as Command Code's does, and asks nothing of the backend
 until "Sign in anyway"; the click moves nothing, no left-border accent.
 English and Chinese, Chromium and WebKit.
+
+`claude-download-signin.test.cjs` checks Claude's sign-in, with no Claude
+subscription yet, offers "Download Claude Code automatically" under its
+proxy, posts settings/claude-code-download on each click, and with it off
+fails "Sign in anyway" with "install Claude Code first" instead of hanging.
+Every language, 900 and 420 wide, Chromium and WebKit.
 
 `signin-proxy-first.test.cjs` checks Claude's Add another account asks
 where, with the proxy and its Test, before anything starts (YaCo on

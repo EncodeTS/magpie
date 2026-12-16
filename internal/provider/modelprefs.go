@@ -3,6 +3,7 @@ package provider
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -853,6 +854,23 @@ func setModelSame(ref, same string) (bool, error) {
 	return true, nil
 }
 
+// priceLinksKey names the models the user said a model is the same as or
+// priced like (settings' ModelSameAs: the provider editor's Same as and
+// Usage's Set price…), "" with none. A model no list prices is counted at
+// that one's whole price, cache read and write included (SamePriceIn), so
+// a cache of costs keyed on it prices past calls again when a link is
+// made, changed or taken away: Usage → Requests kept such calls unpriced
+// (StudyingPython on X). It is in KeyRatesKey, as the request index's own
+// files are what its disk cache is named by (rowSource).
+func priceLinksKey() string {
+	same := settings.Shared().ModelSameAs
+	if len(same) == 0 {
+		return ""
+	}
+	b, _ := json.Marshal(same)
+	return "|same:" + string(b)
+}
+
 // SetPriceLike says a model from any provider costs what another model's
 // maker sells it at: the Usage page's Set price… for a model a relay
 // renamed, which no list prices (Kelen_Yc on X: gemini-4-neon-cc-format,
@@ -1414,6 +1432,18 @@ func SetCodexAutoReview(id string) error {
 	}
 	catalog.Touched()
 	return nil
+}
+
+// SetCodexImages sets settings.CodexImages, where Codex's own image tool
+// draws: "" on the ChatGPT accounts, settings.CodexImagesSession on the
+// conversation's provider, or an image model's id.
+func SetCodexImages(id string) error {
+	s := settings.Load()
+	if s.CodexImages == id {
+		return nil
+	}
+	s.CodexImages = id
+	return settings.Save(s)
 }
 
 // SetCodexAsyncCompact sets Codex's background compaction

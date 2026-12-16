@@ -30,7 +30,7 @@ type Method struct {
 	Type  string `json:"type"`
 	Label string `json:"label"`
 	// Labels is Label by the window's language ("zh", "zh-TW", "ja",
-	// "de"), magpie's own field beside OpenCode's (host.js byLang)
+	// "de", "ko"), magpie's own field beside OpenCode's (host.js byLang)
 	Labels map[string]string `json:"labels,omitempty"`
 	// Placeholder is the hint an "api" method gives in its key's field
 	// (magpie's own field: OpenCode's says "API key")
@@ -310,7 +310,7 @@ type Option struct {
 	// says turning it on does something the user should agree to
 	Confirm string `json:"confirm,omitempty"`
 	// Labels, Descriptions and Confirms are the same words in the window's
-	// other languages, by its language ("zh", "zh-TW", "ja", "de"), as a
+	// other languages, by its language ("zh", "zh-TW", "ja", "de", "ko"), as a
 	// page's Titles are (plugins#590); the plain ones are the fallback
 	Labels       map[string]string `json:"labels,omitempty"`
 	Descriptions map[string]string `json:"descriptions,omitempty"`
@@ -1301,6 +1301,43 @@ func Settle() {
 	// nor a Bun download, which writes in the test's folder
 	endBunFetches()
 	SetEfficiencyMode(false)
+}
+
+// CachedBySpec returns the last known providers for every plugin in
+// plugins.json, including plugins currently switched off, with sign-ins
+// refreshed from plugin-auth.json and without starting the host.
+func CachedBySpec() map[string][]Provider {
+	checkList()
+	l := list()
+	if len(l.Plugins) == 0 {
+		return nil
+	}
+	provMu.Lock()
+	ps := provCache
+	provMu.Unlock()
+	if ps == nil {
+		ps = savedProviders()
+	}
+	have := map[string]bool{}
+	for _, e := range l.Plugins {
+		have[e.Spec] = true
+	}
+	auth := readAuth()
+	out := map[string][]Provider{}
+	for _, p := range ps {
+		if !have[p.Spec] {
+			continue
+		}
+		p.Accounts = accountsOf(auth, p.ID)
+		p.SignedIn = len(p.Accounts) > 0
+		p.AuthType = ""
+		if p.SignedIn {
+			p.AuthType = p.Accounts[0].Type
+			p.AccountID = p.Accounts[0].AccountID
+		}
+		out[p.Spec] = append(out[p.Spec], p)
+	}
+	return out
 }
 
 // Cached is the plugins' providers as last asked, without starting the

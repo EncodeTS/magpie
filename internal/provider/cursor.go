@@ -15,9 +15,11 @@ package provider
 // (plugin_accounts.go) read, and the contexts of Cursor's models.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -35,19 +37,44 @@ import (
 )
 
 // CursorExecutable finds the cursor-agent CLI; a var so tests can fake it.
+// One that runs Grok Build's agent host is none (CursorRunsGrok).
 var CursorExecutable = func() string {
 	for _, name := range []string{"cursor-agent", "agent"} {
-		if p, err := proc.LookPath(name); err == nil && (name == "cursor-agent" || isCursorAgent(p)) {
+		if p, err := proc.LookPath(name); err == nil && (name == "cursor-agent" || isCursorAgent(p)) && !CursorRunsGrok(p) {
 			return p
 		}
 	}
 	home, _ := os.UserHomeDir()
 	for _, p := range append([]string{filepath.Join(home, ".local", "bin", "cursor-agent")}, proc.SystemDirs("/usr/local/bin/cursor-agent", "/opt/homebrew/bin/cursor-agent")...) {
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() && !CursorRunsGrok(p) {
 			return p
 		}
 	}
 	return ""
+}
+
+// CursorRunsGrok reports whether the cursor-agent at p is Grok Build's
+// agent host, as Cursor CLI's switch to Grok Build 2.x leaves it
+// (`cursor-agent update --channel grok`, #8460): a link to
+// $GROK_HOME/bin/agent-host (agent-host-<version>-<platform>), or the
+// cursor-agent.cmd naming agent-host.exe it writes on Windows. It is Grok
+// Build, not Cursor CLI: `cursor-agent about` would run xAI's program,
+// which keeps no Cursor sign-in, and its config is Grok Build's
+// $GROK_HOME/config.toml (humorce on Discord).
+func CursorRunsGrok(p string) bool {
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		p = r
+	}
+	if strings.HasPrefix(strings.ToLower(filepath.Base(p)), "agent-host") {
+		return true
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	b, _ := io.ReadAll(io.LimitReader(f, 8<<10))
+	return bytes.Contains(bytes.ToLower(b), []byte("agent-host"))
 }
 
 // isCursorAgent tells Cursor's `agent` from any other program by that name.
@@ -143,7 +170,27 @@ func parseCursorAbout(out []byte) (user, plan string, said bool) {
 
 // cursorSignedOut is cursor-agent keeping no token, which is signed out
 // whatever about said; a var so tests can fake it.
-var cursorSignedOut = func() bool { return readCursorToken() == "" }
+var cursorSignedOut = func() bool { return readCursorToken() == "" && !cursorStoredInOS() }
+
+// cursorStoredInOS is cursor-agent keeping its sign-in in the system's
+// secret store (Windows' DPAPI-sealed auth.dpapi or Credential Manager,
+// Linux's Secret Service), which magpie doesn't read: auth.json then says
+// only where it is, and isn't signed out until it says so (plugins#2598).
+// About says who is signed in.
+func cursorStoredInOS() bool {
+	b, err := readAccountFile(cursorAuthFile())
+	if err != nil {
+		return false
+	}
+	var a struct {
+		StoredIn  string `json:"storedIn"`
+		SignedOut bool   `json:"signedOut"`
+	}
+	if json.Unmarshal(b, &a) != nil {
+		return false
+	}
+	return a.StoredIn != "" && !a.SignedOut
+}
 
 var ansi = lazyre.New(`\x1b\[[0-9;?]*[A-Za-z]`)
 

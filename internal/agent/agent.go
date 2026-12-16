@@ -266,8 +266,8 @@ type Agent struct {
 	// its sign-in only as it opens, sends nothing on it till it is opened
 	// again (MasterYi on Discord).
 	AppOut func() bool
-	// AppOutOff reports the user has turned the takeover (AppOut) off:
-	// Codex's sign-in set to Always ChatGPT, or Codex not connected. The
+	// AppOutOff reports the takeover (AppOut) is off: Codex's sign-in set
+	// to anything but ChatGPT, magpie at the limit, or Codex not connected. The
 	// takeover ending so is the user's change, not the reset's, and the
 	// Codex app's app-server is restarted for it (CodexTakeoverOff).
 	AppOutOff func() bool
@@ -281,8 +281,15 @@ type Agent struct {
 	// or can't be read: an app-server started on it is left for a later
 	// naming of the same models (CodexAppDeskList, plugins#1884).
 	DeskList func() string
+	// DeskMissing reports that the Codex app should have magpie's list
+	// (Codex beside its ChatGPT sign-in, with the app here) but its config
+	// doesn't name it, or names a file that is gone: the app's picker
+	// shows ChatGPT's own models alone (hh0592821 on Discord).
+	// CodexDeskMissing has the gateway's loop write it again.
+	DeskMissing func() bool
 	// HoldMatters reports Codex takes magpie's models beside a ChatGPT
-	// sign-in, so that magpie is its provider while the Codex app holds
+	// sign-in set to ChatGPT, magpie at the limit, so that magpie is its
+	// provider while the Codex app holds
 	// the account (out), or is that already: what the app holds is read
 	// for it even with Codex switched off in magpie
 	// (provider.CodexHoldMatters).
@@ -479,6 +486,10 @@ type Agent struct {
 	// the gateway behind a proxy's prefix ("" for the gateway itself):
 	// Hermes's, through billion-context's /bili/ (HermesThrough)
 	through func(prefix string) error
+	// offSeen, while set, has setUp look past the user's switch-off
+	// (Disconnected): Apply asks whether a value the user picked by hand
+	// put the agent on magpie again
+	offSeen bool
 	// dirShared says Dir is a folder another agent keeps its files in too
 	// (omp's, when PI_CODING_AGENT_DIR points it at Pi's): that it is there
 	// says nothing of this agent.

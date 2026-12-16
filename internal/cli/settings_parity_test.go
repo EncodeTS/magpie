@@ -289,6 +289,7 @@ var notYet = map[string]string{
 	"GET /api/agents/cli":                        A,  // api.go
 	"GET /api/agents/install":                    A,  // api.go
 	"GET /api/agents/preview/{id}":               A,  // api.go
+	"GET /api/agents/remote":                     U,  // remote_agents.go: other computers' callers, read from the usage log `magpie usage` lists
 	"GET /api/cli":                               A,  // api.go
 	"GET /api/drift":                             A,  // api.go
 	"GET /api/notices":                           W,  // api.go
@@ -341,6 +342,7 @@ var notYet = map[string]string{
 	"GET /api/settings/claude-options/{id}":      S2, // prompt cache and commit trailer for a selected Claude Code instance
 	"POST /api/settings/claude-cache":            S2, // tune.go
 	"POST /api/settings/claude-attribution":      S2, // tune.go
+	"POST /api/settings/claude-warm-at":          S2, // api.go
 	"POST /api/settings/codex-agents-v1":         S2, // api.go
 	"POST /api/settings/codex-async-compact":     S2, // api.go
 	"POST /api/settings/codex-service-tier":      S2, // api.go
@@ -350,6 +352,7 @@ var notYet = map[string]string{
 	"POST /api/settings/codex-compact-held/drop": S2, // api.go
 	"POST /api/settings/codex-credits":           S2, // api.go
 	"POST /api/settings/codex-descriptions":      S2, // api.go
+	"POST /api/settings/codex-images":            S2, // api.go
 	"POST /api/settings/codex-open":              S2, // api.go
 	"POST /api/settings/codex-predictions":       S2, // api.go
 	"POST /api/settings/codex-reset-lead":        S2, // api.go
@@ -391,6 +394,8 @@ var notYet = map[string]string{
 	"POST /api/settings/reveal":                  W,  // api.go
 	"POST /api/settings/open-window":             S2, // api.go: whether a plain open of magpie shows its window, General's Advanced
 	"POST /api/settings/group-tokens":            S2, // api.go: every routing group's Tokens row, hidden by its right-click Hide this line
+	"POST /api/settings/providers-foot-add":      S2, // api.go: General's Advanced Add button under the provider list
+	"POST /api/settings/name-links":              S2, // api.go: whether Routing's names open their settings, General's Advanced
 	"POST /api/settings/savings":                 S2, // api.go: what the routing groups saved, its small cards alone, turned off by their ×, and the Routing groups page's panel alone, by its Hide
 	"POST /api/settings/search-all":              S2, // api.go
 	"POST /api/settings/search-fetch":            S2, // api.go
@@ -400,6 +405,8 @@ var notYet = map[string]string{
 	"POST /api/settings/trae-checkin":            S2, // api.go
 	"POST /api/settings/update-skip":             S2, // api.go
 	"POST /api/settings/workbuddy-checkin":       S2, // api.go
+	"POST /api/served/stats":                     P,  // servedcheck.go: which model answered each account, the marks on its row
+	"POST /api/served/check":                     P,  // servedcheck.go: a small count check on every account that is on, from a model's menu
 	"POST /api/usage/arrange":                    W,  // api.go
 	"POST /api/warm-all":                         A,  // api.go: All accounts warms every account in use (5bd41301b)
 	"POST /api/warm-now":                         A,  // api.go
@@ -447,6 +454,7 @@ var notYet = map[string]string{
 	"GET /api/groups/draft":                      W,  // group_draft.go: how far a Smart create draft under way has got, polled while it waits
 	"POST /api/groups/replay":                    W,  // group_draft.go: Smart create's "Try on recent requests", a draft run over the routing history; saves nothing
 	"POST /api/groups/plan":                      W,  // group_draft.go: a group editor's preview of where requests would go now under the routing picked, a dry plan; saves and moves nothing
+	"POST /api/groups/patterns":                  W,  // group_draft.go: what the gateway makes of the patterns typed into a group's editor, kept form or refusal and the models each matches now; `magpie group add` refuses and keeps them the same way
 	"GET /api/groups/saved":                      U,  // group_savings.go: what every group saved over a period, in the sidebar, the tray panel and over the Routing groups page
 	"GET /api/groups/saved/proof":                U,  // group_savings.go: how one group's saved figure was worked out, unfolded under its row on the Routing groups page
 	"GET /api/importapps":                        P,  // importapps.go
@@ -477,6 +485,7 @@ var notYet = map[string]string{
 	"GET /api/library/plugin-tags":               L,  // library.go: the newer release tags a pinned plugin is offered; plugins have no update command yet
 	"GET /api/library/mcp-signin/{id}":           L,  // library.go
 	"GET /api/library/omp":                       L,  // library.go
+	"GET /api/library/servers/unused":            L,  // library_unused.go: the MCP page's 30-day line; `magpie library mcp off` turns one off
 	"GET /api/library/pi":                        L,  // library.go
 	"GET /api/library/rtk":                       L,  // library.go
 	"GET /api/library/share/state":               L,  // library_share.go: what is shared from here; the market has no command yet

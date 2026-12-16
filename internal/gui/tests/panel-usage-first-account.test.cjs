@@ -13,6 +13,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
+const { expectStatus } = require("./reader.cjs");
 const { chromium, webkit } = require("playwright");
 
 const assets = path.resolve(process.env.MAGPIE_ASSETS || path.join(__dirname, "../assets"));
@@ -118,8 +119,7 @@ async function open(browser, lang, width, w) {
 }
 
 async function said(page, want) {
-  await page.waitForFunction((w) => document.querySelector("#status")?.textContent === w, want).catch(() => {});
-  assert.equal(await page.locator("#status").textContent(), want);
+  await expectStatus(page, want);
 }
 
 // waits out a redraw: the list read draws the group again
@@ -169,7 +169,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           for (let i = 0; i < 100 && !log.some((x) => x.startsWith("/api/login/switch")); i++) await page.waitForTimeout(20);
           const sw = log.filter((x) => x.startsWith("/api/login/switch"));
           assert.equal(sw.length, 1, `switches: ${log}`);
-          assert.deepEqual(JSON.parse(sw[0].slice(sw[0].indexOf(" ") + 1)), { agent: "codex", user: "c@example.com" });
+          assert.deepEqual(JSON.parse(sw[0].slice(sw[0].indexOf(" ") + 1)), { agent: "codex", user: "c@example.com", first: true });
           await said(page, await tr(K.signed, { agent: "Codex", user: "c@example.com" }));
           // the menu ticks the new first
           await pick.click();

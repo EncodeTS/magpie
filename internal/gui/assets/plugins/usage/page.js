@@ -188,6 +188,12 @@ function usageZone() {
   try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch { return ""; }
 }
 const usageZoneQ = () => (usageZone() ? "&tz=" + encodeURIComponent(usageZone()) : "");
+// Whether the Overview counts local agents' own session-file calls (not through
+// magpie) beside gateway calls, aligning with the Requests tab (ming_li52905 on X).
+const USAGE_VIAS = [["all", "All"], ["through", "Through magpie"]];
+let usageVia = "all";
+try { const v = localStorage.getItem("magpie.usageVia"); if (v === "all" || v === "through") usageVia = v; } catch {}
+const usageViaQ = () => (usageVia === "all" ? "&via=all" : "");
 
 // asked: the reader opened the page, so a Claude account's usage is read
 // at once, by running Claude Code's own /usage, rather than when its last
@@ -217,15 +223,15 @@ async function loadUsage(asked, range) {
   // a range picked reads its own figures alone: the allowances go by
   // each provider's own periods
   if (!asked && !(range && quotas)) loadQuotas();
-  const p = period, k = usageKey(), read = ++usageRead;
-  const next = await readOnce("usage?period=" + encodeURIComponent(p) + usageZoneQ());
-  if (read !== usageRead || view !== "usage" || usageTab !== "usage" || period !== p) return;
+  const p = period, v = usageVia, k = usageKey(), read = ++usageRead;
+  const next = await readOnce("usage?period=" + encodeURIComponent(p) + usageViaQ() + usageZoneQ());
+  if (read !== usageRead || view !== "usage" || usageTab !== "usage" || period !== p || usageVia !== v) return;
   usage = next; usageFor = k;
   renderUsage();
 }
-// usageFor: the period and zone the figures on hand (usage) were read for
+// usageFor: the period, scope and zone the figures on hand (usage) were read for
 let usageFor = "";
-const usageKey = () => period + usageZoneQ();
+const usageKey = () => period + usageViaQ() + usageZoneQ();
 // A read past a moment shows as one: the refresh turns (on the Overview each
 // card's with it), and nothing on the page is taken out (jiabubu on Discord)
 const readingN = new WeakMap();
@@ -1206,7 +1212,7 @@ const OWN_ASKS = {
   group_draft: ["models", "#groupDraftRow", "Advanced", "Group drafting"],
   vision: ["models", "#visionRow", "Image recognition"],
   web_search: ["models", "#searcherRow", "Web search"],
-  web_fetch: ["models", "#searchReaderRow", "Web search", "Advanced", "Read pages with"],
+  web_fetch: ["models", "#searchReaderRow", "Advanced", "Read pages with"],
 };
 function ownAsk(r) {
   // a page whose feature is switched off has no link
@@ -1310,7 +1316,10 @@ function renderUsage() {
   const stats = $("#stats");
   stats.replaceChildren();
   const empty = !u.calls;
-  // an empty period says the same itself, beside why it is empty
+  // an empty period says the same itself, beside why it is empty; keep the
+  // scope toggle visible when narrowed to "Through magpie" so the reader can
+  // switch back to All even with 0 gateway calls
+  $("#usageScopeBar").hidden = empty && usageVia === "all";
   $("#usageScope").hidden = empty;
   $("#chart").hidden = empty;
   for (const id of ["usageAgents", "usageModels"]) $("#" + id).hidden = empty;
@@ -1322,7 +1331,10 @@ function renderUsage() {
   if (empty) {
     stats.classList.add("empty");
     const none = noCallsIn(period);
-    stats.append(el("div", "none", t(none, { n: periodHours(period) }) + " " + t("Calls through magpie are counted here. Agents' own calls are under Requests › not through magpie.")));
+    const why = usageVia === "all"
+      ? t("Calls through magpie and agents' own session files are counted here.")
+      : t("Calls through magpie are counted here. Agents' own calls are under Requests › not through magpie.");
+    stats.append(el("div", "none", t(none, { n: periodHours(period) }) + " " + why));
     readsNote(stats);
     $("#usageNote").textContent = "";
     $("#usageClear").hidden = true;
@@ -1407,7 +1419,7 @@ function renderUsage() {
     return !p || !(decideOnly(p) || g.model && decidesModel(p, g.model));
   };
   const row = (id, g, act) => {
-    const r = el("div", "row stat");
+    const r = el("div", "row stat us-bars");
     r.dataset.id = g.id || "";
     r.append(icon(g.icon || "generic"));
     const who = el("div", "who");
@@ -1417,7 +1429,7 @@ function renderUsage() {
     const own = id === "usageKeys" || id === "usageAccounts" && !!g.account && !!accountNameOf(provById(g.provider), g.account);
     who.append(el("div", "name" + (g.name ? own ? " own-name" : "" : " faint"), g.name || t("account not recorded")));
     const sub = [];
-    if (g.sub) sub.push(g.sub);
+    if (g.sub) sub.push(g.provider === "session-unknown" && g.sub === "Local session" ? t("Local session") : g.sub);
     sub.push(t(g.calls === 1 ? "{n} call" : "{n} calls", { n: g.calls }));
     // what the calls cost in their plan's credits, as the replies said
     // (WorkBuddy's 积分): an account's, a model's, an agent's (lcyksp
@@ -1581,7 +1593,10 @@ function renderUsage() {
   });
   list("usageAccounts", usageSorted(u.accounts || [], "accounts"));
   list("usageKeys", usageSorted(u.callerKeys || [], "keys"));
-  $("#usageNote").textContent = t("Counted from the providers' own usage reports on every call through the gateway · {path}", { path: u.path });
+  usageLineUp();
+  $("#usageNote").textContent = t(usageVia === "all"
+    ? "Counted from gateway usage reports and agents' own session files · {path}"
+    : "Counted from the providers' own usage reports on every call through the gateway · {path}", { path: u.path });
   const clear = $("#usageClear");
   clear.hidden = false;
   clear.onclick = () => clearUsage();
@@ -1601,7 +1616,7 @@ async function clearUsage(g) {
   const ok = await confirmAction(
     g ? t("Clear the usage of {model}?", { model: g.name || g.model }) : t("Clear all usage?"),
     (g
-      ? t("Every call to {model} at {provider} so far stops being counted on the Usage page: its requests, tokens, cost, speed and cache, in every period, on this computer and those it syncs with.", { model: g.name || g.model, provider: (g.sub || g.provider || "").split(" · ")[0] })
+      ? t("Every call to {model} at {provider} so far stops being counted on the Usage page: its requests, tokens, cost, speed and cache, in every period, on this computer and those it syncs with.", { model: g.name || g.model, provider: ((g.provider === "session-unknown" && g.sub === "Local session" ? t("Local session") : g.sub) || g.provider || "").split(" · ")[0] })
       : t("Every call so far stops being counted on the Usage page: the requests, tokens, cost, speed and cache of every agent and model, in every period, on this computer and those it syncs with."))
       + " " + t("Gateway keys' spending limits and the allowances still count these calls. This can't be undone."),
     t("Clear"),
@@ -1633,9 +1648,13 @@ async function setModelPrice(model) {
   ed.append(head, el("p", "lib-confirm", t("What {model} costs from every provider that has no price of its own for it. The Usage and Sessions pages count its calls at it, past ones too.", { model })));
   const box = el("div", "price-ask-parts");
   box.append(el("span", "price-ask-unit", t("Price, $ / 1M tokens")));
+  // what an empty box counts at, shown greyed: the maker's list price,
+  // else the price of the model it is counted like, its cache read and
+  // write too (StudyingPython on X)
+  const base = now.maker || now.like?.price || null;
   const cells = [["input", "Input"], ["output", "Output"], ["cache_read", "Cache read"], ["cache_write", "Cache write"]].map(([k, l]) => {
     const part = el("label", "mpart");
-    const i = input(now.price ? shown(now.price[k]) : "", now.maker ? shown(now.maker[k]) : "");
+    const i = input(now.price ? shown(now.price[k]) : "", base ? shown(base[k] || 0) : "");
     i.inputMode = "decimal";
     i.dataset.part = k;
     part.append(el("span", "", t(l)), i);
@@ -1665,14 +1684,16 @@ async function setModelPrice(model) {
     if (typed.every((v) => !v)) return now.price ? send(null, t("{model} is counted at its list price again", { model })) : closeConfirmAsk();
     const price = {};
     for (const [n, i] of cells.entries()) {
-      const k = i.dataset.part, v = typed[n] ? decimalOf(typed[n]) : now.maker ? now.maker[k] : n < 2 ? NaN : 0;
+      const k = i.dataset.part, v = typed[n] ? decimalOf(typed[n]) : base ? base[k] || 0 : n < 2 ? NaN : 0;
       if (!(v >= 0)) {
-        bad.textContent = typed[n] || now.maker ? t("A price is a number of dollars, 0 or more") : t("{id} has no list price: give its input and output prices", { id: model });
+        bad.textContent = typed[n] || base ? t("A price is a number of dollars, 0 or more") : t("{id} has no list price: give its input and output prices", { id: model });
         bad.hidden = false;
         return i.focus(NO_SCROLL);
       }
       price[k] = v;
     }
+    // a cache write taken from it takes its hour-long one with it
+    if (!typed[3] && base?.cache_write_1h) price.cache_write_1h = base.cache_write_1h;
     send(price, t("{model} is counted at the price you set", { model }));
   };
   for (const i of cells) i.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter") go.click(); else if (e.key === "Escape") closeConfirmAsk(); };
@@ -3115,7 +3136,8 @@ function ledDetail(r) {
   // from the cache is told from one that missed it, whose input is the
   // whole of it, where the row's cache columns are out of sight (#1839).
   // In leaves the cache out, as Anthropic counts it.
-  if (r.in || r.out || r.cache_read || r.cache_write || !ledFailed_(r)) {
+  if (r.usage_unknown) add("Tokens", t("The reply didn't say how many tokens it used"), "led-tokens");
+  else if (r.in || r.out || r.cache_read || r.cache_write || !ledFailed_(r)) {
     add("Tokens", t("{i} in · {o} out · {r} cache read · {w} cache creation", { i: ledNum(r.in || 0), o: ledNum(r.out || 0), r: ledNum(r.cache_read || 0), w: ledNum(r.cache_write || 0) }) + cacheTTLs(r, ledNum) + (r.cache_unknown ? " · " + t("The vendor doesn't count the cache") : ""), "led-tokens");
   }
   if (r.priced) add("Cost", fmtCost({ cost: r.cost, unpriced: 0 }, r.provider));
@@ -3825,10 +3847,13 @@ async function ledFlowTick() {
   try { x = await api("usage/traffic"); } catch { x = null; } finally { ledFlow.reading = false; }
   if (!ledFlow.timer) return;
   if (!(x?.up >= 0 && x?.down >= 0)) { ledFlow.samples = []; return ledFlowShow(""); }
-  const now = performance.now(), ss = ledFlow.samples;
+  // Measure between counter reads, including when the replies arrive unevenly
+  const stamped = Number.isFinite(x.sampled_ms);
+  const now = stamped ? x.sampled_ms : performance.now(), ss = ledFlow.samples;
+  if (ss.length && (ss.at(-1).stamped !== stamped || now <= ss.at(-1).at)) ss.length = 0;
   // a gateway started again counts from 0: what came before is gone
   if (ss.length && (x.up < ss.at(-1).up || x.down < ss.at(-1).down)) ss.length = 0;
-  ss.push({ at: now, up: x.up, down: x.down });
+  ss.push({ at: now, stamped, up: x.up, down: x.down });
   while (ss.length > 2 && now - ss[1].at >= LED_FLOW_SPAN) ss.shift();
   const a = ss[0], dt = (now - a.at) / 1000;
   const up = dt > 0 ? (x.up - a.up) / dt : 0, down = dt > 0 ? (x.down - a.down) / dt : 0;
@@ -4936,16 +4961,19 @@ function renderLedger() {
     // Settings › Usage › In without cache keeps it the vendor's in
     // everywhere, as it was before (JonahFu on X)
     const cachedIn = r.cache_unknown || uncachedIn ? 0 : (r.cache_read || 0) + (r.cache_write || 0);
-    if (cachedIn > 0) {
+    // a reply that counted nothing used tokens we don't know of, not none (#6060)
+    const unknownUse = r.usage_unknown ? t("The reply didn't say how many tokens it used") : "";
+    if (unknownUse) for (let i = 0; i < 2; i++) td("—", "n faint", unknownUse);
+    else if (cachedIn > 0) {
       const whole = (r.in || 0) + cachedIn;
       // the whole is drawn from data-all (app.css), so the cell's text
       // stays the vendor's in, as every other count's does
       const c = td(el("span", "in-own", fmtN(r.in || 0)), "n in-split", tipOf(ledNum(r.in || 0), t("Prompt {all}: {in} new · {read} cache read · {write} cache write", { all: ledNum(whole), in: ledNum(r.in || 0), read: ledNum(r.cache_read || 0), write: ledNum(r.cache_write || 0) })));
       c.dataset.all = fmtN(whole);
     } else td(fmtN(r.in || 0), "n", exactN(r.in));
-    td(fmtN(r.out || 0), "n", tipOf(exactN(r.out), r.reasoning ? t("{n} reasoning, inside output", { n: ledNum(r.reasoning) }) : ""));
+    if (!unknownUse) td(fmtN(r.out || 0), "n", tipOf(exactN(r.out), r.reasoning ? t("{n} reasoning, inside output", { n: ledNum(r.reasoning) }) : ""));
     // a vendor that counts no cache wrote and read none we know of, not 0 (#3464)
-    if (r.cache_unknown) for (let i = 0; i < 2; i++) td("—", "n faint", t("The vendor doesn't count the cache"));
+    if (r.cache_unknown || unknownUse) for (let i = 0; i < 2; i++) td("—", "n faint", unknownUse || t("The vendor doesn't count the cache"));
     else {
       td(fmtN(r.cache_write || 0), "n" + (r.cache_write ? "" : " faint"), tipOf(exactN(r.cache_write), cacheTTLs(r, ledNum).replace(/^ · /, "")));
       td(fmtN(r.cache_read || 0), "n" + (r.cache_read ? "" : " faint"), exactN(r.cache_read));
@@ -5267,15 +5295,37 @@ let sessTopOpen = ""; // the top session opened to its details
 let sessListOpen = ""; // with the Sessions page switched off, the listed session opened here to its details (#2311)
 const sessFull = new Map(); // a top session's key → the session read whole, or "…" while it is read
 
-// What the Overview counts, said where its figures begin, with a way to
-// the calls it leaves out: the three tabs count differently by design, and
-// a reader comparing them took it for a bug (Langanpaibian on X)
+// What the Overview counts, said where its figures begin, with a switch
+// between all calls (including local agents' own session files, matching
+// Requests: ming_li52905 on X) and calls through magpie alone (Langanpaibian on X)
 function renderUsageScope() {
-  const [pre, post] = t("Calls through magpie, and those reported by apps. Agents' own calls are under {link}. Local rejections are excluded from totals.").split("{link}");
-  const go = el("button", "link", t("Requests") + " › " + t("not through magpie"));
-  go.type = "button";
-  go.onclick = openNotThrough;
-  $("#usageScope").replaceChildren(pre, go, post || "");
+  const scope = $("#usageScope");
+  if (usageVia === "all") {
+    scope.textContent = t("Calls through magpie or not; local rejections excluded from totals.");
+  } else {
+    const [pre, post] = t("Calls through magpie, and those reported by apps. Agents' own calls are under {link}. Local rejections are excluded from totals.").split("{link}");
+    const go = el("button", "link", t("Requests") + " › " + t("not through magpie"));
+    go.type = "button";
+    go.onclick = openNotThrough;
+    scope.replaceChildren(pre, go, post || "");
+  }
+  const seg = $("#usageVia");
+  if (!seg) return;
+  seg.replaceChildren();
+  for (const [id, name] of USAGE_VIAS) {
+    const b = el("button", "opt" + (id === usageVia ? " on" : ""), t(name));
+    b.type = "button";
+    b.dataset.seg = id;
+    b.onclick = () => {
+      if (id === usageVia) return;
+      usageVia = id;
+      try { localStorage.setItem("magpie.usageVia", id); } catch {}
+      renderUsageScope();
+      loadUsage(false, true).catch((e) => status(e.message, "err"));
+    };
+    seg.append(b);
+  }
+  slide(seg, "usageVia");
 }
 // the Requests not through magpie over the same period, the filter lent
 // so it goes once the Requests are left, as a click in their chart's does
@@ -5472,7 +5522,7 @@ function sessWatchIndex() {
 // sessIndexHero is the show put on while the session files are read: the
 // words and how far it has got on the left, on the right a field of dots, the
 // heatmap's cells, that light up as the files land, a wave running through
-// them; a hairline along the foot. Still with reduced motion.
+// them. Still with reduced motion.
 const SESS_TIPS = [
   "Read once, kept: after this the page opens from the index in a blink",
   "Only what changed is read again, from where it was left",
@@ -5495,10 +5545,7 @@ function sessIndexHero() {
   const line = el("div", "si-line", t("Looking for session files…"));
   const tip = el("div", "si-tip", t(SESS_TIPS[0]));
   words.append(head, pct, line, tip);
-  const bar = el("div", "si-bar");
-  const fill = el("i", "");
-  bar.append(fill);
-  hero.append(words, field, bar);
+  hero.append(words, field);
 
   const reduced = calm();
   let frac = 0, shown = 0, known = false, tipAt = Date.now(), tipI = 0, rate = 0, last = null;
@@ -5510,7 +5557,6 @@ function sessIndexHero() {
       if (!done) {
         done = true;
         frac = 1;
-        fill.style.width = "100%";
         hero.classList.add("done");
         line.textContent = t("Indexed · putting the page together…");
       }
@@ -5527,7 +5573,6 @@ function sessIndexHero() {
     if (known) last = { read: p.read, at: Date.now() };
     frac = Math.max(frac, f);
     hero.classList.toggle("known", known);
-    fill.style.width = known ? (frac * 100).toFixed(1) + "%" : "";
     if (known) {
       line.textContent = t("{done} of {files} files · {read} of {bytes}", { done: fmtN(p.done), files: fmtN(p.files), read: fmtBytes(p.read), bytes: fmtBytes(p.bytes) });
       const left = rate > 0 ? (p.bytes - p.read) / rate : 0;
@@ -6479,6 +6524,55 @@ function renderSessSkills() {
   sessLineUp(body);
 }
 
+// every bar of a Usage list starts at one place and is one width, as a bar
+// chart's do (Guanran928 on X). A row is a grid of its own (.us-bars): the
+// logo, the name's column, the bar, the figures, the cost and the actions.
+// Laid out one by one, each row's bar ended where its own figures began,
+// so a long "… cached · hit rate" line had a short bar. The figures' columns
+// are now as wide as the list's widest (--us-num, --us-cost, --us-act),
+// measured here once the rows are drawn and again when the list's width
+// changes; the Agents list and the hidden ones opened under it are one.
+// A list with no room for the name's column, a bar of 5em and the figures
+// in one line, and magpie web on a phone, puts the figures and the bar
+// under the name (.us-stack): there each bar is the row's width
+const USAGE_BAR_LISTS = [["#usageAgents", "#usageAgentsHid .list"], ["#usageModels"], ["#usageAccounts"], ["#usageKeys"]];
+const USAGE_PHONE = "(max-width: 760px), (pointer: coarse) and (max-width: 1024px)";
+const usageBarsResized = new ResizeObserver((es) => {
+  if (es.some((e) => Math.abs(e.contentRect.width - (e.target.usW || 0)) > 0.5)) usageLineUp();
+});
+function usageLineUp() {
+  const groups = USAGE_BAR_LISTS.map((g) => g.map((s) => $(s)).filter((b) => b?.isConnected));
+  // every list's columns unset, then all read, then all set: a layout or
+  // two for all of them, not one for each row
+  for (const b of groups.flat()) {
+    usageBarsResized.observe(b);
+    b.classList.remove("us-stack");
+    for (const v of ["--us-num", "--us-cost", "--us-act"]) b.style.removeProperty(v);
+  }
+  const phone = document.body.classList.contains("web") && matchMedia(USAGE_PHONE).matches;
+  const set = groups.map((boxes) => {
+    const w = { num: 0, cost: 0, act: 0 }, rows = [];
+    for (const b of boxes) {
+      b.usW = b.offsetWidth;
+      if (!b.usW) continue;
+      const own = [...b.querySelectorAll(".row.us-bars")];
+      rows.push(...own.slice(0, 1));
+      for (const r of own) {
+        for (const c of r.children) {
+          const k = c.classList.contains("num") ? "num" : c.classList.contains("cost") ? "cost" : getComputedStyle(c).gridColumnStart === "6" ? "act" : "";
+          if (k) w[k] = Math.max(w[k], c.getBoundingClientRect().width);
+        }
+      }
+    }
+    return { boxes, w, rows };
+  }).filter((g) => g.rows.length);
+  for (const { boxes, w } of set) for (const b of boxes) for (const k in w) b.style.setProperty("--us-" + k, Math.ceil(w[k]) + "px");
+  // a row wider than its list has no room for its bar's 5em
+  for (const { boxes, rows } of set) {
+    if (phone || rows.some((r) => r.scrollWidth > r.clientWidth + 0.5)) for (const b of boxes) b.classList.add("us-stack");
+  }
+}
+
 // sessLineUp gives every row of a card of bars the columns of the widest:
 // each row is a grid of its own (#3955), so each column's width is read
 // with the rows at their natural width and set on the card as --sb<i>. The
@@ -6736,9 +6830,9 @@ function refreshUsage(now = false) {
         if (want) { quotasAsked = performance.now(); q = loadQuotas("all"); }
         else if (usage && performance.now() - quotasAsked > 60e3) { quotasAsked = performance.now(); loadQuotas(); }
         if (usage) {
-          const p = period, k = usageKey(), read = ++usageRead;
-          const u = await readOnce("usage?period=" + encodeURIComponent(p) + usageZoneQ());
-          if (read === usageRead && view === "usage" && usageTab === "usage" && p === period) {
+          const p = period, v = usageVia, k = usageKey(), read = ++usageRead;
+          const u = await readOnce("usage?period=" + encodeURIComponent(p) + usageViaQ() + usageZoneQ());
+          if (read === usageRead && view === "usage" && usageTab === "usage" && p === period && v === usageVia) {
             usageFor = k;
             if (JSON.stringify(u) !== JSON.stringify(usage)) { usage = u; renderUsage(); }
             // this read claimed the newest one: a pick it superseded had put the

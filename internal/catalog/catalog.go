@@ -658,7 +658,8 @@ var (
 	images map[string]bool
 	// inputs are what the models take, by bare id, as most of the
 	// providers serving them list it: Gemini's audio, video and pdf beside
-	// text and images
+	// text and images, with the audio and video its maker's lab file lists
+	// (labMedia)
 	inputs map[string][]string
 	// windows are the models' context windows, by bare id, as most of the
 	// providers serving them give it
@@ -760,7 +761,7 @@ func loadGen() (map[string]mdProvider, int) {
 					shareCatalog(m)
 					mdev = m
 					votes, reasons := map[string]int{}, map[string]int{}
-					named := map[string]map[string]int{}
+					named, stale := map[string]map[string]int{}, map[string]map[string]int{}
 					dated := map[string]map[string]int{}
 					sizes, outs := map[string]map[int]int{}, map[string]map[int]int{}
 					whole := map[string]map[int]map[int]int{}
@@ -786,10 +787,21 @@ func loadGen() (map[string]mdProvider, int) {
 						// maker's name with the router's prefix (kilo,
 						// helicone): counted as the name it prefixes
 						if n := unrouted(x.Name); n != "" && n != own && n != who {
-							if named[who] == nil {
-								named[who] = map[string]int{}
+							// a name that says a release its id doesn't
+							// (lyceum's "DeepSeek V4.1 Flash 1017" for
+							// deepseek-v4.1-flash) is the model's name
+							// without it, and counts only where no entry
+							// names the model without one
+							to := named
+							if c, ok := overdated(who, n); ok {
+								to, n = stale, c
 							}
-							named[who][n]++
+							if n != own && n != who {
+								if to[who] == nil {
+									to[who] = map[string]int{}
+								}
+								to[who][n]++
+							}
 						}
 						if x.ReleaseDate != "" {
 							if dated[who] == nil {
@@ -926,6 +938,7 @@ func loadGen() (map[string]mdProvider, int) {
 							inputs[id] = strings.Split(l, ",")
 						}
 					}
+					labMedia(inputs, labFile)
 					efforts = map[string][]string{}
 					for id, by := range levels {
 						efforts[id] = strings.Split(mostListed(by), ",")
@@ -940,6 +953,11 @@ func loadGen() (map[string]mdProvider, int) {
 					names = map[string]string{}
 					for id, by := range named {
 						names[id] = mostNamed(by)
+					}
+					for id, by := range stale {
+						if _, ok := names[id]; !ok {
+							names[id] = mostNamed(by)
+						}
 					}
 					// the lab's name is its maker's, over what the
 					// providers serving the model call it: OpenAI's
@@ -958,6 +976,9 @@ func loadGen() (map[string]mdProvider, int) {
 								continue
 							}
 							if n, ok := lab[SameModel(id)]; ok && n != "" {
+								if c, ok := overdated(id, n); ok {
+									n = c
+								}
 								names[id] = n
 							} else if ok {
 								delete(names, id)
@@ -1634,8 +1655,17 @@ func Thinks(id string) bool {
 // NameOf is the name models.dev gives a model of this id, as most of the
 // providers it lists serving it do, matched as SeesImages matches it:
 // without a vendor's prefix, in any case. "" when no provider names it
-// other than by its id.
+// other than by its id. Never a release the id doesn't say (overdated):
+// one spelling's name is read for another's.
 func NameOf(id string) string {
+	n := nameOf(id)
+	if c, ok := overdated(id, n); ok {
+		return c
+	}
+	return n
+}
+
+func nameOf(id string) string {
 	load()
 	b := bareID(id)
 	if n, ok := found(b, names); ok {
@@ -1706,6 +1736,15 @@ func NamedOwned(ms []Model, reserved ...Model) []Model {
 			// the maker's name, as a list writes it its own way:
 			// Codex's "GPT-6.2-Sol" is GPT-6.2 Sol, Kimi's "K3" Kimi K3
 			fallback[i] = n
+		} else if c, ok := overdated(m.ID, m.Name); ok {
+			// a name that says a release its id doesn't (OpenCode
+			// Go's "DeepSeek V4.1 Flash 1214" for deepseek-v4.1-flash,
+			// which goes stale when the alias moves on) is the
+			// model's, or the list's without that release
+			if n := NameFor(m.ID); n != "" {
+				c = n
+			}
+			fallback[i] = c
 		}
 	}
 	fillNames(out, fallback, true, reserved...)
@@ -1787,9 +1826,12 @@ func fillNames(ms []Model, fallback []string, judged bool, reserved ...Model) {
 			// the list's own name, or the id for one it didn't name, or
 			// named by an id (Volcengine's deepseek-v4-1-flash for its
 			// deepseek-v4-1-flash-261017), which would read as that one,
-			// or one that hides the id's date
+			// or one that hides the id's date or says one it doesn't
 			name = ms[i].Name
 			if name == "" || idLike(name) || hid != nil && hid[i] {
+				name = ms[i].ID
+			} else if _, ok := overdated(ms[i].ID, name); ok {
+				// nor one that says a release the id doesn't
 				name = ms[i].ID
 			}
 		}
@@ -1832,10 +1874,26 @@ func keepers(ms []Model, fallback []string, reserved []Model, collisions map[str
 		fixed(m.ID, m.ID)
 		fixed(m.Name, m.ID)
 	}
+	var cut []int
 	for i, m := range ms {
 		fixed(m.ID, m.ID)
 		if fallback[i] == "" {
 			fixed(m.Name, m.ID)
+		} else if c, ok := overdated(m.ID, m.Name); ok && judged && nameKey(c) == nameKey(fallback[i]) {
+			cut = append(cut, i)
+		}
+	}
+	// the list's own name without a release the id doesn't say is
+	// still the list's (OpenCode Go's "DeepSeek V4.1 Flash 1214" for
+	// deepseek-v4.1-flash, beside DeepSeek's unnamed deepseek-flash),
+	// where no model has it as written
+	written := map[string]bool{}
+	for name, c := range by {
+		written[name] = c.fixed != ""
+	}
+	for _, i := range cut {
+		if !written[fallback[i]] {
+			fixed(fallback[i], ms[i].ID)
 		}
 	}
 	seen := map[string]map[string]bool{}
@@ -2053,12 +2111,46 @@ func ReleasedOf(id string) string {
 
 // InputsOf is what models.dev says a model of this id takes (text, image,
 // audio, video, pdf), as most of the providers it lists serving it do,
-// found as SeesImages finds it; nil when it doesn't know the model. The
-// list is shared: the caller only reads it.
+// and the audio and video its maker's lab file lists (labMedia), found as
+// SeesImages finds it; nil when it doesn't know the model. The list is
+// shared: the caller only reads it.
 func InputsOf(id string) []string {
 	load()
 	v, _ := lookup(id, inputs)
 	return v
+}
+
+// labMedia adds to inputs, by bare id, the audio and video the model's
+// maker lists it taking (models.dev's lab file, models.json) that most of
+// the providers serving it leave out. Relays copy a model's kinds in part,
+// so a vote of them lost what the model takes: GPT-6.3 Astra Healthcare's
+// audio went to one relay's "text" against OpenAI's own list, and
+// Phi-4-multimodal's to nano-gpt's (ZtqLoXBN9yuE on X: Astra takes audio,
+// and magpie said images and text only). Only audio and video are
+// added, the kinds a model's media are read as (the gateway's audioOn and
+// videoInput, the GUI's chips): images have their own vote (SeesImages),
+// and a pdf is lost to a translated request (#5452), so more of them is
+// not the vendor's word made good. A model no provider lists kinds for
+// is left as it is, with no list to add to; one only its lab lists has
+// the lab's list already (load).
+func labMedia(inputs map[string][]string, labFile map[string]mdModel) {
+	for id, x := range labFile {
+		b := bareID(id)
+		have, ok := inputs[b]
+		if !ok {
+			continue
+		}
+		lab := Kinds(x.Modalities.Input)
+		var add []string
+		for _, k := range []string{"audio", "video"} {
+			if slices.Contains(lab, k) && !slices.Contains(have, k) {
+				add = append(add, k)
+			}
+		}
+		if len(add) > 0 {
+			inputs[b] = kindOrder(append(slices.Clone(have), add...))
+		}
+	}
 }
 
 // kindOrder is a list of kinds in one order, text, image, audio, video
@@ -2850,7 +2942,8 @@ func ServesOf(id string) string {
 		return ServesRerank
 	case strings.Contains(id, "embed") || strings.HasPrefix(id, "bge-") || strings.HasPrefix(id, "voyage-"):
 		return ServesEmbedding
-	case strings.Contains(id, "whisper") || strings.Contains(id, "transcribe"):
+	case strings.Contains(id, "whisper") || strings.Contains(id, "transcribe") ||
+		(strings.HasPrefix(id, "mimo-") && (strings.HasSuffix(id, "-asr") || strings.Contains(id, "-asr-"))):
 		return ServesTranscription
 	case strings.HasPrefix(id, "tts-") || strings.Contains(id, "-tts"):
 		return ServesSpeech

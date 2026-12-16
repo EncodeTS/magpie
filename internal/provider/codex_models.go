@@ -416,6 +416,9 @@ func (a *Account) Lists(model string) bool {
 	if a.plugin != nil {
 		return a.pluginLists(model)
 	}
+	if a.Agent == "codex" && model == CodexTranscriber {
+		return true
+	}
 	if a.Agent == "claude" {
 		// what the account's Claude Code was told it has: a gated model
 		// (Claude Mythos 5.1) goes to the accounts entitled to it
@@ -926,7 +929,7 @@ func CodexNativePicked() (map[string]bool, bool) {
 		// (codexOwnUsageOnly): the list left whole
 		return nil, codexOwnUsageOnly()
 	}
-	if len(p.Models) == 0 && p.BestInFamily {
+	if !p.picking() && p.BestInFamily {
 		// Best in family: the newest of each family the account lists
 		keep := map[string]bool{}
 		for _, m := range catalog.BestInFamily(p.Available()) {
@@ -935,7 +938,7 @@ func CodexNativePicked() (map[string]bool, bool) {
 		// with no list known, the account's own is left whole
 		return keep, len(keep) > 0
 	}
-	if len(p.Models) == 0 && p.FreeOnly {
+	if !p.picking() && p.FreeOnly {
 		// Free only: the models the account lists free, none when it lists
 		// none free, as Exposed has it; with no list known, the account's
 		// own is left whole
@@ -946,10 +949,10 @@ func CodexNativePicked() (map[string]bool, bool) {
 		}
 		return keep, len(avail) > 0
 	}
-	if len(p.Models) == 0 {
+	if !p.picking() {
 		return nil, false
 	}
-	picks := p.Picks()
+	picks := p.ChosenOf(p.Available())
 	keep := make(map[string]bool, len(picks))
 	for _, id := range picks {
 		keep[id] = true

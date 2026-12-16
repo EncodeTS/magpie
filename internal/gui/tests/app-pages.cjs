@@ -41,7 +41,10 @@ const FOLD_LIB = {
   rules: [{ name: "api", paths: ["src/api/**"], body: "Keep handlers small.", agents: ["claude"], files: ["/u/.claude/rules/api.md"] }],
   ruleAgents: [{ id: "claude", dir: "/u/.claude/rules", paths: true }],
 };
-const BILI = { path: "/u/.local/bin/bili", version: "0.1.213", url: "https://github.com/ranxianglei/billion-context", agents: [{ id: "claude", name: "Claude Code", icon: "", on: true }] };
+// a distro's own copy, and one in a distro that isn't running: a card each
+// under the page's own (Guanran928 on X: they touched it)
+const WSL = (path, version) => [{ name: "Ubuntu", path, version }, { name: "NixOS", asleep: true }];
+const BILI = { path: "/u/.local/bin/bili", version: "0.1.213", url: "https://github.com/ranxianglei/billion-context", agents: [{ id: "claude", name: "Claude Code", icon: "", on: true }], wsl: WSL("/home/u/.local/bin/bili", "0.1.213") };
 const BILI_SET = {
   path: "/u/.config/billion-context/billion-context.json", growth: 0, nudge: false, summary: false, targets: [], recipes: ["claude/claude-haiku"],
   philosophy: "", risk: false, markers: true, running: 1, models: [{ id: "gpt-5.4-mini", name: "GPT-5.4 mini", provider: "codex", providerName: "Codex" }],
@@ -53,12 +56,17 @@ const MEMORY = {
   suggestions: [{ key: "skill:m1", to: "skill", ids: ["m1"], text: "Use pnpm, never npm, in this repo", uses: 6 }],
 };
 // RTK's and context-mode's tabs (card-gap)
-const RTK = { path: "/u/.local/bin/rtk", version: "0.51.0", url: "https://www.rtk-ai.app", agents: [{ id: "claude", name: "Claude Code", icon: "", on: true }], gain: { commands: 42, input: 9000, saved: 8000, pct: 88.9 } };
+const RTK = { path: "/u/.local/bin/rtk", version: "0.51.0", url: "https://www.rtk-ai.app", agents: [{ id: "claude", name: "Claude Code", icon: "", on: true }], gain: { commands: 42, input: 9000, saved: 8000, pct: 88.9 }, wsl: WSL("/home/u/.local/bin/rtk", "0.51.0") };
 const CTXMODE = {
   stats: { calls: 2, produced: 8000, returned: 2000, saved: 6000, projects: 1, last: now - 6e4, days: [], agents: { claude: { calls: 2, saved: 6000, last: now - 6e4 } } },
   node: "24.15.0", nodeMin: "24.15.0", nodeOK: true, url: "https://github.com/mksglu/context-mode", latest: "2.2.17",
   agents: [{ id: "claude", name: "Claude Code", icon: "", on: true, version: "2.2.17" }],
 };
+// the Agents page's Other computers: two devices, an agent and a read-only caller
+const REMOTE = { agents: [
+  { addr: "192.168.1.11", device: "192.168.1.11", agent: "python-httpx", name: "python-httpx", keyName: "memory-svc", last: new Date(now - 3e5).toISOString(), model: "gpt-5-mini", provider: "openai", calls: 4, readOnly: true },
+  { addr: "192.168.1.10", device: "studio", agent: "claude", name: "Claude Code", icon: "claudecode-color", keyName: "team", last: new Date(now - 6e5).toISOString(), model: "claude-opus-4-5", provider: "anthropic", calls: 9 },
+] };
 const DISTILL = { on: false, model: "", auto: "", running: false, efforts: [], effort: "", days: 0, ranges: [7, 30], models: [] };
 const SEMANTIC = { on: false, installed: false, size: 135137323, downloading: false, done: 0, read: 0, of: 0, reading: false };
 
@@ -98,6 +106,7 @@ function server(lang, { folds } = {}) {
     if (url.pathname === "/api/usage/quotas") return json(QUOTAS);
     if (url.pathname === "/api/usage/requests") return json(ledger(url.searchParams.get("period")));
     if (url.pathname === "/api/usage") return json({ calls: 7, errors: 0, input: 23100, output: 859, cache_read: 0, cache_write: 0, reasoning: 0, cost: 0.004, unpriced: 0, accounts, callerKeys: [], agents, models, series: [], bucket: "day", path: "~/.config/magpie/usage.jsonl" });
+    if (url.pathname === "/api/agents/remote") return json(REMOTE);
     if (url.pathname === "/api/library") return json(lib);
     if (folds && url.pathname === "/api/library/bili") return json(BILI);
     if (folds && url.pathname === "/api/library/bili/settings") return json(BILI_SET);
@@ -161,4 +170,4 @@ async function visitPages(page, each) {
     await each(view);
   }
 }
-module.exports = { server, PAGES, visitPages };
+module.exports = { server, PAGES, visitPages, BILI, RTK, CTXMODE };

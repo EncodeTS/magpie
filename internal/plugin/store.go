@@ -63,6 +63,10 @@ type Entry struct {
 	// AutoUpdate is the user's own choice of whether magpie updates it by
 	// itself: "on", "off", or "" for magpie's default (AutoUpdates).
 	AutoUpdate string `json:"autoUpdate,omitempty"`
+	// AddedAt is when the plugin was first added to plugins.json (UTC).
+	// Preserved across updates/re-adds; empty for plugins installed before
+	// this field was recorded (see InstalledAt).
+	AddedAt time.Time `json:"addedAt,omitzero"`
 }
 
 // List is plugins.json.
@@ -729,6 +733,7 @@ func add(ctx context.Context, spec, version string) (Entry, error) {
 		// whether it updates by itself
 		e.Off = l.Plugins[i].Off
 		e.AutoUpdate = l.Plugins[i].AutoUpdate
+		e.AddedAt = l.Plugins[i].AddedAt
 		// a provider id the user picked it for stays its (another version,
 		// or its package from a git repository in place of npm's)
 		for id, s := range l.Prefer {
@@ -741,6 +746,7 @@ func add(ctx context.Context, spec, version string) (Entry, error) {
 		}
 		l.Plugins[i] = e
 	} else {
+		e.AddedAt = time.Now().UTC()
 		l.Plugins = append(l.Plugins, e)
 	}
 	if err := save(l); err != nil {
@@ -992,9 +998,49 @@ func RegisterOptionsValidator(check func(target string, opts map[string]any) err
 	optionsValidators = append(optionsValidators, check)
 }
 
+// MaxOptions is the most a plugin's options may weigh, as compact JSON.
+// Every way of setting them takes the same (a page's options.set, the
+// Plugins page's Options editor, `magpie plugin options`, a backup put
+// back), so none saves what another refuses. A page has no other place to
+// keep what it is set up with, and 64 KiB was too little for a few long
+// prompts (#5688).
+const MaxOptions = 1 << 20
+
+// OptionsTooLargeError is options over MaxOptions. Size is how much they
+// weigh, 0 when the request bringing them was cut off unread.
+type OptionsTooLargeError struct{ Size int }
+
+func (e *OptionsTooLargeError) Error() string {
+	if e.Size > 0 {
+		return fmt.Sprintf("a plugin's options can be at most 1 MiB, and these are %.1f MiB", float64(e.Size)/(1<<20))
+	}
+	return "a plugin's options can be at most 1 MiB"
+}
+
+// optionsFit is whether opts are within MaxOptions, weighed as they are
+// sent: compact, with < > & as written.
+func optionsFit(opts map[string]any) error {
+	if len(opts) == 0 {
+		return nil
+	}
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(opts); err != nil {
+		return err
+	}
+	if n := b.Len() - 1; n > MaxOptions { // Encode ends with a newline
+		return &OptionsTooLargeError{Size: n}
+	}
+	return nil
+}
+
 // SetOptions sets the options a plugin is handed (a middleware's
 // ctx.options); nil takes them away.
 func SetOptions(name string, opts map[string]any) error {
+	if err := optionsFit(opts); err != nil {
+		return err
+	}
 	listFileMu.Lock()
 	listMu.Lock()
 	defer listMu.Unlock()
@@ -1506,6 +1552,26 @@ func env() []string { return netproxy.Env(os.Environ()) }
 // remove, git): plugin downloads' proxy where Settings sets one
 // (netproxy.EnvDownloads), never the one a plugin's requests take.
 func dlEnv() []string { return netproxy.EnvDownloads(os.Environ()) }
+
+// InstalledAt is a best-effort install time for a plugin whose Entry.AddedAt
+// wasn't recorded yet: the older of its target folder/file and package.json
+// mtime. Zero when unavailable.
+func InstalledAt(spec string) time.Time {
+	t := Target(spec)
+	if t == "" {
+		return time.Time{}
+	}
+	var best time.Time
+	for _, p := range []string{t, filepath.Join(t, "package.json")} {
+		if info, err := os.Stat(p); err == nil {
+			mt := info.ModTime().UTC()
+			if !mt.IsZero() && (best.IsZero() || mt.Before(best)) {
+				best = mt
+			}
+		}
+	}
+	return best
+}
 
 // Version is the version of the package spec installed (or checked out
 // at its path), "" when there is none.

@@ -233,15 +233,23 @@ func (p Provider) PluginProvider() string {
 func (p Provider) DropsOutputCap() bool { return p.Account != nil && p.Account.uncapped }
 
 // OpenAIBase is where p takes the OpenAI-shaped requests that are no chat
-// (embeddings, rerank, speech, transcriptions): its Chat base, and a
-// plugin's fetch under plugin://<id>/v1 whatever API its chat models are
-// spoken on, for the plugin to answer or put in its vendor's shape
-// (XYenon's Google AI Studio plugin: Gemini's embedContent, its TTS).
+// (embeddings, rerank, speech, transcriptions): its Chat base, or its
+// Responses base for a key provider with no Chat URL and no protocol
+// restriction (#10274), and a plugin's fetch under plugin://<id>/v1 whatever
+// API its chat models are spoken on, for the plugin to answer or put in its
+// vendor's shape (XYenon's Google AI Studio plugin: Gemini's embedContent,
+// its TTS).
 func (p Provider) OpenAIBase() string {
 	if p.IsPlugin() {
 		return pluginBase + p.Account.plugin.ID + "/v1"
 	}
-	return p.Base(Chat)
+	if b := p.Base(Chat); b != "" {
+		return b
+	}
+	if p.Account == nil && p.KeyProtocol == "" {
+		return p.Base(Responses)
+	}
+	return ""
 }
 
 // PluginOpenAICompatible is whether p is a plugin's provider that speaks
@@ -442,7 +450,10 @@ func pluginTierOn(provider string, m plugin.Model, tier string) bool {
 func pluginCatalog(pp plugin.Provider) []catalog.Model {
 	out := make([]catalog.Model, 0, len(pp.Models))
 	for _, m := range pp.Models {
-		if !pluginTalks(m) {
+		// a decision model gives answers, not text (magpie-bohr's dp-kev
+		// says output {text: false}, #10344): kept where its provider
+		// serves a decision API, as a decision model, never one to talk with
+		if !pluginTalks(m) && !(pp.Decide && m.Decides) {
 			continue
 		}
 		c := catalog.Model{
