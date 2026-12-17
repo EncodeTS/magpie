@@ -23,9 +23,6 @@ const (
 	copilotChatSoftCap = copilotChatHardCap * 4 / 5 // 4,194,304 B (80%) hysteresis target leaving ~1 MiB text room
 	copilotAutoReserve = 256                        // room for copilot_auto model rewrite
 
-	budgetCacheMaxByte       = 64 << 20
-	budgetCacheEntryOverhead = 256
-
 	stickyTierMaxEntries           = 4096
 	stickyTierTTL                  = 2 * time.Hour
 	budgetHistoryDeadline          = 2 * time.Second
@@ -59,97 +56,41 @@ const (
 	budgetCacheNoShrink
 )
 
-type budgetCacheKey struct {
-	sum  [sha256.Size]byte
-	spec string
+func budgetCacheFitKey(sum [sha256.Size]byte, spec string) [32]byte {
+	h := sha256.New()
+	h.Write([]byte("fork-budget-v1:"))
+	h.Write(sum[:])
+	h.Write([]byte{0})
+	h.Write([]byte(spec))
+	var k [32]byte
+	h.Sum(k[:0])
+	return k
 }
 
-type budgetCacheValue struct {
-	mime     string
-	raw      []byte
-	noShrink bool
-}
-
-func budgetCacheEntryBytes(v budgetCacheValue) int64 {
-	return int64(len(v.raw)) + budgetCacheEntryOverhead
-}
-
-type budgetCacheEntry struct {
-	key budgetCacheKey
-	val budgetCacheValue
-}
-
-var imageBudgetCache = struct {
-	mu    sync.Mutex
-	ll    *list.List
-	m     map[budgetCacheKey]*list.Element
-	bytes int64
-}{
-	m: map[budgetCacheKey]*list.Element{},
-}
-
+// budgetCacheGet/Put/PutNoShrink share upstream's bounded LRU fitted cache
+// (codex_images.go: 256 MiB / 8,192 entries / 1h idle) using domain-separated
+// SHA-256 keys, avoiding a second parallel image byte cache.
 func budgetCacheGet(sum [sha256.Size]byte, spec string) ([]byte, string, budgetCacheState) {
-	key := budgetCacheKey{sum: sum, spec: spec}
-	imageBudgetCache.mu.Lock()
-	defer imageBudgetCache.mu.Unlock()
-	if imageBudgetCache.ll == nil {
-		return nil, "", budgetCacheMiss
-	}
-	el, ok := imageBudgetCache.m[key]
+	fitted.letGo()
+	e, ok := fitted.get(budgetCacheFitKey(sum, spec))
 	if !ok {
 		return nil, "", budgetCacheMiss
 	}
-	ent := el.Value.(*budgetCacheEntry)
-	imageBudgetCache.ll.MoveToFront(el)
-	if ent.val.noShrink {
+	if len(e.data) == 0 || e.mime == "" {
 		return nil, "", budgetCacheNoShrink
 	}
-	if len(ent.val.raw) == 0 || ent.val.mime == "" {
-		return nil, "", budgetCacheMiss
-	}
-	return ent.val.raw, ent.val.mime, budgetCacheHit
-}
-
-func budgetCacheStore(sum [sha256.Size]byte, spec string, val budgetCacheValue) {
-	key := budgetCacheKey{sum: sum, spec: spec}
-	imageBudgetCache.mu.Lock()
-	defer imageBudgetCache.mu.Unlock()
-	if imageBudgetCache.ll == nil {
-		imageBudgetCache.ll = list.New()
-	}
-	if el, ok := imageBudgetCache.m[key]; ok {
-		ent := el.Value.(*budgetCacheEntry)
-		imageBudgetCache.bytes -= budgetCacheEntryBytes(ent.val)
-		ent.val = val
-		imageBudgetCache.bytes += budgetCacheEntryBytes(val)
-		imageBudgetCache.ll.MoveToFront(el)
-	} else {
-		ent := &budgetCacheEntry{key: key, val: val}
-		el := imageBudgetCache.ll.PushFront(ent)
-		imageBudgetCache.m[key] = el
-		imageBudgetCache.bytes += budgetCacheEntryBytes(val)
-	}
-	for imageBudgetCache.bytes > budgetCacheMaxByte {
-		back := imageBudgetCache.ll.Back()
-		if back == nil {
-			break
-		}
-		ent := back.Value.(*budgetCacheEntry)
-		imageBudgetCache.bytes -= budgetCacheEntryBytes(ent.val)
-		imageBudgetCache.ll.Remove(back)
-		delete(imageBudgetCache.m, ent.key)
-	}
+	return e.data, e.mime, budgetCacheHit
 }
 
 func budgetCachePut(sum [sha256.Size]byte, spec string, raw []byte, mime string) {
-	if len(raw) == 0 || mime == "" || int64(len(raw)) > budgetCacheMaxByte/4 {
+	if len(raw) == 0 || mime == "" || len(raw) > fittedBudget/4 {
 		return
 	}
-	budgetCacheStore(sum, spec, budgetCacheValue{mime: mime, raw: bytes.Clone(raw)})
+	fitted.put(budgetCacheFitKey(sum, spec), fitEntry{mime: mime, data: bytes.Clone(raw)})
 }
 
 func budgetCachePutNoShrink(sum [sha256.Size]byte, spec string) {
-	budgetCacheStore(sum, spec, budgetCacheValue{noShrink: true})
+	fitted.put(budgetCacheFitKey(sum, spec), fitEntry{})
 }
 
 type stickyConvKey struct {

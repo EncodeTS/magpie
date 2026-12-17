@@ -262,12 +262,14 @@ func bodyCapKey(p provider.Provider, to provider.Protocol) string {
 }
 
 type capAttemptState struct {
-	entryLen      int
-	imgCapDelta   int
-	preCapLen     int
-	fittedLen     int
-	sentLen       int
-	mandRemaining time.Duration
+	entryLen       int
+	imgCapDelta    int
+	preCapLen      int
+	fittedLen      int
+	sentLen        int
+	mandRemaining  time.Duration
+	effectiveModel string
+	effectiveCtx   context.Context
 }
 
 type capAttemptKey struct{}
@@ -333,6 +335,20 @@ func sentLenOf(ctx context.Context) int {
 		return st.sentLen
 	}
 	return 0
+}
+
+func noteAutoRepick(ctx context.Context, model string, nextCtx context.Context) {
+	if st := capAttemptOf(ctx); st != nil && model != "" {
+		st.effectiveModel = model
+		st.effectiveCtx = nextCtx
+	}
+}
+
+func autoRepickOf(ctx context.Context) (string, context.Context) {
+	if st := capAttemptOf(ctx); st != nil && st.effectiveModel != "" {
+		return st.effectiveModel, st.effectiveCtx
+	}
+	return "", nil
 }
 
 func minPositive(a, b int) int {
@@ -477,6 +493,12 @@ func (s *Server) refitOverCap(ctx context.Context, p provider.Provider, to provi
 	if capAttemptOf(ctx) == nil {
 		ctx = withCapAttemptState(ctx)
 	}
+	if effModel, effCtx := autoRepickOf(ctx); effModel != "" {
+		body = rewriteModel(body, effModel)
+		if effCtx != nil {
+			ctx = effCtx
+		}
+	}
 	cur := body
 	learned := false
 	var bedrockCap int
@@ -519,7 +541,7 @@ func (s *Server) refitOverCap(ctx context.Context, p provider.Provider, to provi
 		// not have a fixed proxy byte cap below it; a non-413 HTML error
 		// page (such as a Cloudflare 502/520 hiccup) stays the gateway error
 		// it was so callers can retry instead of misreading context overflow.
-		if page && res.StatusCode != http.StatusRequestEntityTooLarge && acceptedPageSize(s.bodyCaps.acceptedOf(p.ID), sent) {
+		if page && res.StatusCode != http.StatusRequestEntityTooLarge && acceptedPageSize(s.bodyCaps.acceptedOf(key), sent) {
 			return res, nil
 		}
 		stated, statedExact := 0, false
@@ -634,7 +656,7 @@ func (s *Server) refitOverCap(ctx context.Context, p provider.Provider, to provi
 		if sent == 0 {
 			sent = s.capSent(ctx, p, to, path, convKey, body)
 		}
-		if page && res.StatusCode != http.StatusRequestEntityTooLarge && acceptedPageSize(s.bodyCaps.acceptedOf(p.ID), sent) {
+		if page && res.StatusCode != http.StatusRequestEntityTooLarge && acceptedPageSize(s.bodyCaps.acceptedOf(key), sent) {
 			return res, nil
 		}
 		if explicit || bedrock && sent >= bedrockByteCapCeiling || page && pageOverSize(res.StatusCode, b, sent) {

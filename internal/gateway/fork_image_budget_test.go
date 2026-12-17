@@ -32,11 +32,11 @@ import (
 )
 
 func resetImageBudgetCacheForTest() {
-	imageBudgetCache.mu.Lock()
-	imageBudgetCache.ll = nil
-	imageBudgetCache.m = map[budgetCacheKey]*list.Element{}
-	imageBudgetCache.bytes = 0
-	imageBudgetCache.mu.Unlock()
+	fitted.Lock()
+	fitted.m = map[[32]byte]*list.Element{}
+	fitted.order.Init()
+	fitted.bytes = 0
+	fitted.Unlock()
 }
 
 func makeRawPNGChunk(typ string, data []byte) []byte {
@@ -2690,10 +2690,126 @@ func TestForkImageBudgetNegativeCacheSkipsBase64DecodeOnWarmTurns(t *testing.T) 
 	if im2.origLoaded {
 		t.Fatalf("expected warm negative cache hit to skip base64 ensureOrig")
 	}
-	imageBudgetCache.mu.Lock()
-	cachedBytes := imageBudgetCache.bytes
-	imageBudgetCache.mu.Unlock()
-	if cachedBytes < budgetCacheEntryOverhead {
-		t.Fatalf("expected cache overhead accounted (>= %d), got %d", budgetCacheEntryOverhead, cachedBytes)
+	fitted.Lock()
+	_, accounted := fitted.m[budgetCacheFitKey(sum, "t2-q85")]
+	fittedCount := len(fitted.m)
+	fitted.Unlock()
+	if !accounted || fittedCount == 0 {
+		t.Fatalf("expected negative cache entry accounted in shared fitted LRU (accounted=%v count=%d)", accounted, fittedCount)
+	}
+}
+
+func TestForkCopilotAutoSigningRepickToGemini413Refit(t *testing.T) {
+	resetImageBudgetCacheForTest()
+	const modelsJSON = `{"data":[
+		{"id":"gpt-4.1","name":"GPT-4.1","model_picker_enabled":true,"is_chat_default":true,"policy":{"state":"enabled"},"supported_endpoints":["/chat/completions"],"capabilities":{"type":"chat"}},
+		{"id":"gemini-4-neon","name":"Gemini 4 Neon","model_picker_enabled":true,"policy":{"state":"enabled"},"supported_endpoints":["/chat/completions"],"capabilities":{"type":"chat"}}
+	]}`
+	gifURL := toDataURL("image/gif", makeTestGIF(t, 24, 24, 2))
+	histPNG := toDataURL("image/png", makeTestOpaquePNG(900, 800, 0x33, png.NoCompression))
+
+	type wireCall struct {
+		model string
+		size  int
+		urls  []string
+	}
+	var mu sync.Mutex
+	var calls []wireCall
+	sessionCalls := 0
+	const capLimit = 900 * 1024 // forces 413 on attempt 1, fits after refit
+
+	copilotFake(t, "gho_stalesign413", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/models":
+			io.WriteString(w, modelsJSON)
+		case "/auto":
+			w.WriteHeader(404)
+		case "/models/session":
+			sessionCalls++
+			pick := "gpt-4.1"
+			if sessionCalls > 1 {
+				pick = "gemini-4-neon"
+			}
+			io.WriteString(w, fmt.Sprintf(`{"session_token":"stale-413-%d","selected_model":%q,"available_models":["gpt-4.1","gemini-4-neon"],"expires_at":%d}`,
+				sessionCalls, pick, time.Now().Add(time.Hour).Unix()))
+		case "/chat/completions":
+			var urls []string
+			gjson.GetBytes(b, "messages").ForEach(func(_, msg gjson.Result) bool {
+				msg.Get("content").ForEach(func(_, p gjson.Result) bool {
+					if p.Get("type").String() == "image_url" {
+						urls = append(urls, p.Get("image_url.url").String())
+					}
+					return true
+				})
+				return true
+			})
+			calls = append(calls, wireCall{model: modelOf(b), size: len(b), urls: urls})
+			if len(b) > capLimit {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				io.WriteString(w, fmt.Sprintf(`{"error":{"message":"request body exceeds %d bytes"}}`, capLimit))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"id":"c-413-ok","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+		default:
+			w.WriteHeader(404)
+		}
+	})
+
+	s := New()
+	var cop provider.Provider
+	for _, p := range provider.All() {
+		if p.Account != nil && p.Account.Agent == "copilot" {
+			cop = p
+			break
+		}
+	}
+	ctx, firstModel, err := cop.ResolveAuto(context.Background(), provider.CopilotAuto)
+	if err != nil || firstModel != "gpt-4.1" {
+		t.Fatalf("ResolveAuto got model=%q err=%v", firstModel, err)
+	}
+	rawBody := []byte(fmt.Sprintf(`{"model":"gpt-4.1","messages":[`+
+		`{"role":"user","content":[{"type":"text","text":"hist"},{"type":"image_url","image_url":{"url":%q}}]},`+
+		`{"role":"assistant","content":"seen"},`+
+		`{"role":"user","content":[{"type":"text","text":"now"},{"type":"image_url","image_url":{"url":%q}}]}]}`,
+		histPNG, gifURL))
+	// Invalidate gpt-4.1 so signing repicks gemini-4-neon inside forwardOnce.
+	if !cop.Retry(ctx, rawBody, http.StatusBadRequest, []byte(copilotNotSupported)) {
+		t.Fatal("expected Retry to invalidate gpt-4.1 session")
+	}
+
+	res, err := s.forward(ctx, cop, provider.Chat, "gpt-4.1", "/chat/completions", rawBody, http.Header{})
+	if err != nil || res.StatusCode != 200 {
+		var bodyStr string
+		if res != nil {
+			rb, _ := io.ReadAll(res.Body)
+			bodyStr = string(rb)
+			res.Body.Close()
+		}
+		t.Fatalf("signing-repick -> Gemini -> 413 -> refit failed: err=%v status=%v body=%s", err, res, bodyStr)
+	}
+	res.Body.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 upstream Chat calls (413 then refitted 200), got %d: %+v", len(calls), calls)
+	}
+	for idx, c := range calls {
+		if c.model != "gemini-4-neon" {
+			t.Fatalf("call %d model = %q, want gemini-4-neon", idx, c.model)
+		}
+		for _, u := range c.urls {
+			if strings.HasPrefix(strings.ToLower(u), "data:image/gif") {
+				t.Fatalf("call %d sent raw GIF to gemini-4-neon", idx)
+			}
+		}
+	}
+	if calls[1].size > capLimit {
+		t.Fatalf("refitted call size %d exceeds capLimit %d", calls[1].size, capLimit)
 	}
 }

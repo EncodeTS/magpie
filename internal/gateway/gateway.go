@@ -8954,6 +8954,7 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 			// restart forwardOnce from rawBody so tool shapes, image caps, GIF
 			// transcoding, and 5 MiB fitting all run cleanly for signedModel.
 			nextCtx = context.WithValue(nextCtx, autoSignRestartKey{}, true)
+			noteAutoRepick(ctx, signedModel, nextCtx)
 			return s.forwardOnce(nextCtx, p, to, path, rewriteModel(rawBody, signedModel), in)
 		}
 		return nil, fmt.Errorf("copilot auto repicked %s during signing; cannot send %s body on %s", signedModel, modelOf(body), to)
@@ -9093,7 +9094,11 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 		s.imageStickies.commit(p.ID, to, convKey, stickyUpdates)
 	}
 	if res != nil && res.StatusCode < 400 && !countsTokens(path) {
-		s.bodyCaps.noteAccepted(p.ID, len(body))
+		acceptedLen := sentLenOf(ctx)
+		if acceptedLen == 0 {
+			acceptedLen = len(body)
+		}
+		s.bodyCaps.noteAccepted(bodyCapKey(p, to), acceptedLen)
 	}
 	if whole {
 		// the stream it was asked as, built from the whole reply
