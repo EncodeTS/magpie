@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/claudeseal"
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -27,10 +28,19 @@ func resetSealIssuersForTest() {
 		sealPersist.timer = nil
 		sealPersist.timerPath = ""
 	}
+	for _, snap := range sealPersist.detached {
+		if snap.timer != nil {
+			snap.timer.Stop()
+		}
+	}
+	sealPersist.detached = nil
 	sealedWho.m = map[[sha256.Size]byte]sealing{}
+	sealPersist.loaded = false
+	sealPersist.switching = false
 	sealPersist.loadedPath = ""
 	sealPersist.gen = 0
 	sealPersist.savedGen = 0
+	sealPersist.retries = 0
 	sealedWho.Unlock()
 	if path := sealIssuersPath(); path != "" {
 		_ = os.Remove(path)
@@ -46,10 +56,19 @@ func clearSealIssuersMemoryForRestart() {
 		sealPersist.timer = nil
 		sealPersist.timerPath = ""
 	}
+	for _, snap := range sealPersist.detached {
+		if snap.timer != nil {
+			snap.timer.Stop()
+		}
+	}
+	sealPersist.detached = nil
 	sealedWho.m = map[[sha256.Size]byte]sealing{}
+	sealPersist.loaded = false
+	sealPersist.switching = false
 	sealPersist.loadedPath = ""
 	sealPersist.gen = 0
 	sealPersist.savedGen = 0
+	sealPersist.retries = 0
 	sealedWho.Unlock()
 	sealPersist.ioMu.Unlock()
 	refusedSeals.Lock()
@@ -1027,5 +1046,180 @@ func TestForkProactiveOpaqueStripPreservesSameDigestCompaction(t *testing.T) {
 	// Empty conversation key must never consult or pollute a shared bucket.
 	if outEmpty, okEmpty := withoutRefusedReasoning("", scope, []byte(body)); okEmpty || outEmpty != nil {
 		t.Fatalf("expected empty stuck key to skip proactive stripping, got (%v, %s)", okEmpty, outEmpty)
+	}
+}
+
+func TestForkSealPersistPathSwitchDoesNotContaminate(t *testing.T) {
+	resetSealIssuersForTest()
+	t.Cleanup(resetSealIssuersForTest)
+
+	dir := t.TempDir()
+	pathA := filepath.Join(dir, "a.json")
+	pathB := filepath.Join(dir, "b.json")
+	origPathFn := sealIssuersPath
+	t.Cleanup(func() { sealIssuersPath = origPathFn })
+
+	curPath := pathA
+	sealIssuersPath = func() string { return curPath }
+
+	inferredSum := sha256.Sum256([]byte("gAAAA-inferred-keep"))
+	noteSealed("inferred-vendor", [][sha256.Size]byte{inferredSum})
+
+	recordSealIssuer("gAAAA-only-in-A", "vendor-a")
+
+	curPath = pathB
+	if got, ok := sealIssuerOf("gAAAA-only-in-A"); ok {
+		t.Fatalf("path A observed seal leaked into path B: %q", got)
+	}
+	if _, err := os.Stat(pathA); err != nil {
+		t.Fatalf("expected path A pending entries to flush on switch: %v", err)
+	}
+	recordSealIssuer("gAAAA-only-in-B", "vendor-b")
+	flushSealIssuers()
+
+	rawB, err := os.ReadFile(pathB)
+	if err != nil {
+		t.Fatalf("read pathB: %v", err)
+	}
+	hexA := fmt.Sprintf("%x", sha256.Sum256([]byte("gAAAA-only-in-A")))
+	hexB := fmt.Sprintf("%x", sha256.Sum256([]byte("gAAAA-only-in-B")))
+	if strings.Contains(string(rawB), hexA) {
+		t.Fatalf("path B file contaminated with path A digest: %s", rawB)
+	}
+	if !strings.Contains(string(rawB), hexB) {
+		t.Fatalf("path B file missing its own digest: %s", rawB)
+	}
+
+	sealedWho.Lock()
+	_, inferredStillThere := sealedWho.m[inferredSum]
+	sealedWho.Unlock()
+	if !inferredStillThere {
+		t.Fatal("inferred entry in sealedWho was dropped on path switch")
+	}
+
+	curPath = ""
+	if got, ok := sealIssuerOf("gAAAA-only-in-B"); ok {
+		t.Fatalf("expected empty path to clear observed entries, got %q", got)
+	}
+}
+
+func TestForkMixedCaseSSEContentTypeObservesSeals(t *testing.T) {
+	resetSealIssuersForTest()
+	t.Cleanup(resetSealIssuersForTest)
+
+	sn := newSniffer(provider.Responses, "Text/Event-Stream; charset=utf-8")
+	if !sn.sse {
+		t.Fatal("expected case-insensitive Text/Event-Stream to set sse=true")
+	}
+	sn.sealIssuer = "codex-relay|chatgpt.com"
+	enc := "gAAAA-mixed-case-sse-seal"
+	frame := "event: response.output_item.done\ndata: " +
+		`{"type":"response.output_item.done","item":{"type":"reasoning","id":"rs_mc","encrypted_content":"` + enc + `"}}` + "\n\n"
+	sn.write([]byte(frame))
+	_ = sn.usage()
+	if got, ok := sealIssuerOf(enc); !ok || got != "codex-relay|chatgpt.com" {
+		t.Fatalf("expected mixed-case SSE seal observed, got (%q, %v)", got, ok)
+	}
+}
+
+func TestForkSealedWhoEvictionProtectsFreshObservedSeals(t *testing.T) {
+	resetSealIssuersForTest()
+	t.Cleanup(resetSealIssuersForTest)
+
+	now := time.Now()
+	obsSum := sha256.Sum256([]byte("gAAAA-fresh-observed"))
+	sealedWho.Lock()
+	sealedWho.m[obsSum] = sealing{who: "copilot@alice", at: now, observed: true}
+	for i := 0; i <= sealedWhoMost; i++ {
+		h := sha256.Sum256([]byte(fmt.Sprintf("inferred-%d", i)))
+		sealedWho.m[h] = sealing{who: "inferred", at: now.Add(-time.Duration(i+1) * time.Millisecond), observed: false}
+	}
+	evictSealedWhoLocked(now)
+	ent, kept := sealedWho.m[obsSum]
+	afterLen := len(sealedWho.m)
+	sealedWho.Unlock()
+
+	if !kept || !ent.observed || ent.who != "copilot@alice" {
+		t.Fatalf("fresh observed seal was evicted ahead of older inferred entries (kept=%v ent=%+v)", kept, ent)
+	}
+	if afterLen > sealedWhoMost*3/4 {
+		t.Fatalf("sealedWho not trimmed to 75%% cap: len=%d", afterLen)
+	}
+}
+
+func TestForkOpaqueHandoffTextOnlyGroupMemberStripsSealsWithoutDuplicatePrompt(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	resetSealIssuersForTest()
+	t.Cleanup(resetSealIssuersForTest)
+
+	var mu sync.Mutex
+	var bodies []string
+	foreignSeal := "gAAAA-foreign-textonly-group"
+	recordSealIssuer(foreignSeal, "codex-relay|chatgpt.com")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(b))
+		mu.Unlock()
+		if strings.Contains(string(b), foreignSeal) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"error":{"code":"invalid_body","message":"Upstream rejected the request."}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"id":"resp_grp_ok","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"GROUP_OK"}]}],"usage":{"input_tokens":5,"output_tokens":2}}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	if err := provider.Save(provider.Provider{
+		ID:        "textrelay",
+		Name:      "Text Relay",
+		Responses: srv.URL,
+		Key:       "k-textrelay",
+		Models:    []string{"m-text"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	noImg := false
+	if err := catalog.SaveLive("textrelay", srv.URL, []catalog.Model{{
+		ID:         "m-text",
+		ImageInput: &noImg,
+		APIs:       []string{"responses"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.SetModelSystemPrompt("textrelay/m-text", "UNIQUE_MODEL_SYS_MARKER"); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.SaveGroup(provider.Group{
+		ID:      "text-group",
+		Name:    "text-group",
+		Members: []string{"textrelay/m-text"},
+		Routing: provider.Ordered,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	s := New()
+	reqBody := `{"model":"group/text-group","stream":false,"store":false,"prompt_cache_key":"conv-grp-text","input":[` +
+		`{"type":"reasoning","id":"rs_f","summary":[],"encrypted_content":"` + foreignSeal + `"},` +
+		`{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}` +
+		`]}`
+	code, out := gatewayPost(t, s, "/v1/responses", reqBody)
+	if code != 200 || !strings.Contains(out, "GROUP_OK") {
+		t.Fatalf("expected 200 GROUP_OK, got %d %s", code, out)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 2 {
+		t.Fatalf("expected 2 upstream calls (initial 400 + stripped retry 200), got %d", len(bodies))
+	}
+	if strings.Contains(bodies[1], foreignSeal) {
+		t.Fatalf("retry for text-only group member still carried foreign seal: %s", bodies[1])
+	}
+	if cnt := strings.Count(bodies[1], "UNIQUE_MODEL_SYS_MARKER"); cnt != 1 {
+		t.Fatalf("expected model system prompt exactly once on retry, got %d in %s", cnt, bodies[1])
 	}
 }

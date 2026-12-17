@@ -1913,9 +1913,16 @@ func noteSealed(who string, ss [][sha256.Size]byte) {
 		sg.at = now
 		sealedWho.m[h] = sg
 	}
-	if len(sealedWho.m) <= sealedWhoMost {
-		return
+	if len(sealedWho.m) > sealedWhoMost {
+		evictSealedWhoLocked(now)
 	}
+}
+
+// evictSealedWhoLocked trims sealedWho.m back to 75% of sealedWhoMost in
+// priority order: expired entries first, then oldest inferred entries, then
+// oldest observed entries (so fresh observed seals are never randomly dropped).
+func evictSealedWhoLocked(now time.Time) {
+	target := sealedWhoMost * 3 / 4
 	for h, sg := range sealedWho.m {
 		ttl := stickKeep
 		if sg.observed {
@@ -1925,11 +1932,35 @@ func noteSealed(who string, ss [][sha256.Size]byte) {
 			delete(sealedWho.m, h)
 		}
 	}
-	for h := range sealedWho.m {
-		if len(sealedWho.m) <= sealedWhoMost*3/4 {
-			break
+	if len(sealedWho.m) <= target {
+		return
+	}
+	type cand struct {
+		h  [sha256.Size]byte
+		at time.Time
+	}
+	var inferred, observed []cand
+	for h, sg := range sealedWho.m {
+		if sg.observed {
+			observed = append(observed, cand{h: h, at: sg.at})
+		} else {
+			inferred = append(inferred, cand{h: h, at: sg.at})
 		}
-		delete(sealedWho.m, h)
+	}
+	byOldest := func(a, b cand) int { return a.at.Compare(b.at) }
+	slices.SortFunc(inferred, byOldest)
+	for _, c := range inferred {
+		if len(sealedWho.m) <= target {
+			return
+		}
+		delete(sealedWho.m, c.h)
+	}
+	slices.SortFunc(observed, byOldest)
+	for _, c := range observed {
+		if len(sealedWho.m) <= target {
+			return
+		}
+		delete(sealedWho.m, c.h)
 	}
 }
 

@@ -78,7 +78,7 @@ type respTail struct {
 }
 
 func newSniffer(proto provider.Protocol, contentType string) *usageSniffer {
-	return &usageSniffer{proto: proto, sse: strings.HasPrefix(contentType, "text/event-stream")}
+	return &usageSniffer{proto: proto, sse: strings.HasPrefix(strings.ToLower(strings.TrimSpace(contentType)), "text/event-stream")}
 }
 
 func (s *usageSniffer) write(b []byte) {

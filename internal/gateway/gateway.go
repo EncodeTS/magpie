@@ -1297,6 +1297,7 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		close(s.sessionsSaved)
 		provider.FlushServed() // what answered last, kept for the next start and the CLI
 		flushSticks()          // who answered which conversation, for the next start or the magpie handed over to
+		flushSealIssuers()     // observed reasoning seal issuers, for the next start (#7410)
 		redact.FlushSent()     // how each text sent was masked, so the next start sends it the same
 		// the MCP servers the hub started end with the gateway
 		StopHub()
@@ -5486,20 +5487,6 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		var asking, asked, wrote atomic.Int64
 		var nt netTrace // where the try's time went (TryNet)
 		attemptBody := body
-		if from == provider.Responses {
-			// what another sealed, which this one refused earlier in the
-			// conversation, isn't sent to be refused again; its own is
-			if b, ok := withoutRefused(stuck, c.vendor(), attemptBody); ok {
-				attemptBody = b
-			}
-			scope := copilotHandoffScope(c)
-			if b, ok := withoutRefusedReasoning(stuck, scope, attemptBody); ok {
-				attemptBody = b
-			}
-			if st := opaqueHandoff[scope]; st != nil && st.body != nil {
-				attemptBody = st.body
-			}
-		}
 		if isGroup {
 			in := membersImageInput([]provider.Member{{Provider: c.p, Model: c.model}})
 			if seenGroup != nil && s.blindTo(c.p.ID, c.model, in) {
@@ -5533,6 +5520,24 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// had every later turn refused (aaron0x10 on X). A new image
 			// stays, for it to turn away and the next to be asked
 			attemptBody, _ = textOnlyBody(from, attemptBody)
+		}
+		if from == provider.Responses {
+			// Apply seal exclusions after candidate-specific base body
+			// construction (seenGroup/textOnlyBody) and before middleware /
+			// model-system transforms so retries never undo stripping or
+			// double-apply transforms.
+			if b, ok := withoutRefused(stuck, c.vendor(), attemptBody); ok {
+				attemptBody = b
+			}
+			scope := copilotHandoffScope(c)
+			if b, ok := withoutRefusedReasoning(stuck, scope, attemptBody); ok {
+				attemptBody = b
+			}
+			if st := opaqueHandoff[scope]; st != nil && len(st.pending) > 0 {
+				if b, ok := withoutReasoningHashes(attemptBody, st.pending); ok {
+					attemptBody = b
+				}
+			}
 		}
 		// sightBody is the try's images where the client put them, before
 		// a tool's are moved into a user turn: a moved one is the tool's
@@ -6541,13 +6546,12 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				curStage = st.stage
 			}
 			if curStage < 2 && isOpaqueReasoningRefusal(c, hw.code(), hw.errBody()) {
-				if b, dropped, nextStage, ok := nextCopilotHandoffBody(attemptBody, c.vendor(), curStage); ok {
+				if _, dropped, nextStage, ok := nextCopilotHandoffBody(attemptBody, c.vendor(), curStage); ok {
 					if st == nil {
 						st = &opaqueHandoffState{}
 						opaqueHandoff[scope] = st
 					}
 					st.stage = nextStage
-					st.body = b
 					st.pending = append(st.pending, dropped...)
 					try.Fail = failForeign
 					s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
@@ -8386,7 +8390,17 @@ func (s *Server) forward(ctx context.Context, p provider.Provider, to provider.P
 		// whether a try put Ark's Flex in (ark_flex.go)
 		ctx = context.WithValue(ctx, arkFlexKey{}, &arkFlexTry{})
 	}
+	syncAutoRepick := func() {
+		if effModel, effCtx := consumeAutoRepick(ctx); effModel != "" {
+			model = effModel
+			body = rewriteModel(body, effModel)
+			if effCtx != nil {
+				ctx = effCtx
+			}
+		}
+	}
 	res, err = s.forwardOnce(ctx, p, to, path, body, in)
+	syncAutoRepick()
 	if err != nil {
 		// a Remote magpie whose computer came back at another address
 		// is asked there (provider's remote_moved.go)
@@ -8476,11 +8490,21 @@ func (s *Server) forward(ctx context.Context, p provider.Provider, to provider.P
 					// on its own API (the candidates' loop)
 					break
 				}
-				ctx = nextCtx
+				ctx = provider.WithModel(nextCtx, p.ID, nextModel)
+				clearAutoRepick(ctx)
 				model = nextModel
 				body = rewriteModel(body, nextModel)
 			}
-			if res, err = s.forwardOnce(ctx, p, to, path, body, in); err != nil || res.StatusCode != http.StatusForbidden && res.StatusCode != http.StatusBadRequest {
+			res, err = s.forwardOnce(ctx, p, to, path, body, in)
+			syncAutoRepick()
+			if err != nil {
+				return res, err
+			}
+			if res.StatusCode >= 400 && res.StatusCode != http.StatusForbidden && res.StatusCode != http.StatusBadRequest {
+				res, err = s.refitOverCap(ctx, p, to, path, body, in, res)
+				return res, err
+			}
+			if res.StatusCode != http.StatusForbidden && res.StatusCode != http.StatusBadRequest {
 				return res, err
 			}
 		}
@@ -8953,9 +8977,10 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 			// Signing repicked a fresh Auto model after the bound session went stale;
 			// restart forwardOnce from rawBody so tool shapes, image caps, GIF
 			// transcoding, and 5 MiB fitting all run cleanly for signedModel.
-			nextCtx = context.WithValue(nextCtx, autoSignRestartKey{}, true)
+			nextCtx = provider.WithModel(nextCtx, p.ID, signedModel)
 			noteAutoRepick(ctx, signedModel, nextCtx)
-			return s.forwardOnce(nextCtx, p, to, path, rewriteModel(rawBody, signedModel), in)
+			restartCtx := context.WithValue(nextCtx, autoSignRestartKey{}, true)
+			return s.forwardOnce(restartCtx, p, to, path, rewriteModel(rawBody, signedModel), in)
 		}
 		return nil, fmt.Errorf("copilot auto repicked %s during signing; cannot send %s body on %s", signedModel, modelOf(body), to)
 	}

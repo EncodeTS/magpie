@@ -26,12 +26,19 @@ const (
 	sealIssuerTTL        = 14 * 24 * time.Hour
 	sealIssuerRefreshGap = time.Hour
 	sealPersistDebounce  = 500 * time.Millisecond
+	sealPersistRetryMax  = 3
 )
 
 type opaqueHandoffState struct {
 	stage   int
-	body    []byte
 	pending [][sha256.Size]byte
+}
+
+type detachedSealSnapshot struct {
+	seq     uint64
+	entries map[[sha256.Size]byte]sealing
+	data    []byte
+	timer   *time.Timer
 }
 
 type sealIssuersDiskEntry struct {
@@ -53,12 +60,17 @@ var sealIssuersPath = func() string {
 // Lock ordering: always acquire sealPersist.ioMu before sealedWho.Mutex, never
 // sealedWho.Mutex before sealPersist.ioMu.
 var sealPersist = struct {
-	ioMu       sync.Mutex
-	loadedPath string
-	gen        uint64
-	savedGen   uint64
-	timer      *time.Timer
-	timerPath  string
+	ioMu        sync.Mutex
+	loaded      bool
+	switching   bool
+	loadedPath  string
+	gen         uint64
+	savedGen    uint64
+	retries     int
+	timer       *time.Timer
+	timerPath   string
+	detachedSeq uint64
+	detached    map[string]*detachedSealSnapshot
 }{}
 
 func loadSealIssuersFile(path string, now time.Time) map[[sha256.Size]byte]sealing {
@@ -107,47 +119,143 @@ func loadSealIssuersFile(path string, now time.Time) map[[sha256.Size]byte]seali
 	return m
 }
 
-func ensureSealIssuersLoaded(now time.Time) string {
+func writeSealIssuersBytes(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	return steady.WriteFile(path, data, 0o600)
+}
+
+// storeDetachedSealSnapshotHoldingIO retains an unsaved old-path snapshot under
+// ioMu so transient write failures during path switching retry with generation
+// invalidation (preventing stale retries from overwriting newer flushes on
+// A->B->A->B) and restore unsaved observations if A reactivates before retry.
+func storeDetachedSealSnapshotHoldingIO(path string, entries map[[sha256.Size]byte]sealing, data []byte) {
+	if path == "" || len(data) == 0 {
+		return
+	}
+	if sealPersist.detached == nil {
+		sealPersist.detached = map[string]*detachedSealSnapshot{}
+	}
+	if prev := sealPersist.detached[path]; prev != nil && prev.timer != nil {
+		prev.timer.Stop()
+	}
+	sealPersist.detachedSeq++
+	seq := sealPersist.detachedSeq
+	snap := &detachedSealSnapshot{
+		seq:     seq,
+		entries: entries,
+		data:    data,
+	}
+	sealPersist.detached[path] = snap
+	scheduleDetachedRetryHoldingIO(path, snap, 1)
+}
+
+func scheduleDetachedRetryHoldingIO(path string, snap *detachedSealSnapshot, attempt int) {
+	if attempt > sealPersistRetryMax {
+		snap.timer = nil
+		return
+	}
+	seq := snap.seq
+	backoff := sealPersistDebounce * time.Duration(1<<(attempt-1))
+	snap.timer = time.AfterFunc(backoff, func() {
+		sealPersist.ioMu.Lock()
+		defer sealPersist.ioMu.Unlock()
+		cur := sealPersist.detached[path]
+		if cur == nil || cur.seq != seq {
+			return
+		}
+		if writeSealIssuersBytes(path, cur.data) == nil {
+			delete(sealPersist.detached, path)
+			return
+		}
+		scheduleDetachedRetryHoldingIO(path, cur, attempt+1)
+	})
+}
+
+func takeDetachedSealSnapshotHoldingIO(path string) *detachedSealSnapshot {
+	if path == "" || sealPersist.detached == nil {
+		return nil
+	}
+	snap := sealPersist.detached[path]
+	if snap == nil {
+		return nil
+	}
+	if snap.timer != nil {
+		snap.timer.Stop()
+		snap.timer = nil
+	}
+	delete(sealPersist.detached, path)
+	return snap
+}
+
+func ensureSealIssuersLoadedHoldingIO(now time.Time) string {
 	path := sealIssuersPath()
 	sealedWho.Lock()
-	if sealPersist.loadedPath == path && path != "" {
+	if sealPersist.loaded && sealPersist.loadedPath == path {
 		sealedWho.Unlock()
 		return path
 	}
-	if path == "" && sealPersist.loadedPath == "" {
-		sealedWho.Unlock()
-		return ""
-	}
+	// Block fast-path writers from sneaking observations into oldPath while we
+	// flush oldPath and replace observed entries with path's snapshot.
+	sealPersist.switching = true
+	oldPath := sealPersist.loadedPath
+	oldDirty := sealPersist.loaded && oldPath != "" && sealPersist.savedGen < sealPersist.gen
 	sealedWho.Unlock()
 
-	sealPersist.ioMu.Lock()
-	defer sealPersist.ioMu.Unlock()
-
-	sealedWho.Lock()
-	if sealPersist.loadedPath == path {
-		sealedWho.Unlock()
-		return path
+	if oldDirty {
+		if entries, data, err := persistSealIssuersHoldingIO(oldPath, false); err != nil && len(data) > 0 {
+			storeDetachedSealSnapshotHoldingIO(oldPath, entries, data)
+		}
 	}
-	sealedWho.Unlock()
 
 	loaded := loadSealIssuersFile(path, now)
+	restored := takeDetachedSealSnapshotHoldingIO(path)
+	hasRestored := false
+	if restored != nil {
+		for k, v := range restored.entries {
+			if now.Sub(v.at) > sealIssuerTTL {
+				continue
+			}
+			if cur, ok := loaded[k]; !ok || v.at.After(cur.at) {
+				loaded[k] = v
+			}
+			hasRestored = true
+		}
+	}
 
 	sealedWho.Lock()
-	if sealPersist.loadedPath != path {
-		for k, v := range loaded {
-			if cur, exists := sealedWho.m[k]; !exists || !cur.observed {
-				sealedWho.m[k] = v
-			}
+	if sealPersist.timer != nil {
+		sealPersist.timer.Stop()
+		sealPersist.timer = nil
+		sealPersist.timerPath = ""
+	}
+	// Replace observed entries from any previous path while preserving inferred ones.
+	for k, v := range sealedWho.m {
+		if v.observed {
+			delete(sealedWho.m, k)
 		}
-		sealPersist.loadedPath = path
+	}
+	for k, v := range loaded {
+		sealedWho.m[k] = v
+	}
+	sealPersist.loaded = true
+	sealPersist.loadedPath = path
+	sealPersist.retries = 0
+	if hasRestored {
+		sealPersist.gen = 1
+		sealPersist.savedGen = 0
+		scheduleSealPersistLocked(path, sealPersistDebounce)
+	} else {
 		sealPersist.gen = 0
 		sealPersist.savedGen = 0
 	}
+	sealPersist.switching = false
 	sealedWho.Unlock()
 	return path
 }
 
-func scheduleSealPersistLocked(path string) {
+func scheduleSealPersistLocked(path string, delay time.Duration) {
 	if path == "" {
 		return
 	}
@@ -159,7 +267,7 @@ func scheduleSealPersistLocked(path string) {
 		sealPersist.timer = nil
 	}
 	sealPersist.timerPath = path
-	sealPersist.timer = time.AfterFunc(sealPersistDebounce, func() {
+	sealPersist.timer = time.AfterFunc(delay, func() {
 		persistSealIssuers(path)
 	})
 }
@@ -170,7 +278,13 @@ func persistSealIssuers(path string) {
 	}
 	sealPersist.ioMu.Lock()
 	defer sealPersist.ioMu.Unlock()
+	_, _, _ = persistSealIssuersHoldingIO(path, true)
+}
 
+func persistSealIssuersHoldingIO(path string, allowRetry bool) (map[[sha256.Size]byte]sealing, []byte, error) {
+	if path == "" {
+		return nil, nil, nil
+	}
 	now := time.Now()
 	sealedWho.Lock()
 	if sealPersist.timer != nil && sealPersist.timerPath == path {
@@ -178,9 +292,9 @@ func persistSealIssuers(path string) {
 		sealPersist.timer = nil
 		sealPersist.timerPath = ""
 	}
-	if sealPersist.loadedPath != path || sealPersist.savedGen >= sealPersist.gen {
+	if !sealPersist.loaded || sealPersist.loadedPath != path || sealPersist.savedGen >= sealPersist.gen {
 		sealedWho.Unlock()
-		return
+		return nil, nil, nil
 	}
 	snapGen := sealPersist.gen
 	type obsItem struct {
@@ -206,8 +320,10 @@ func persistSealIssuers(path string) {
 		})
 		obs = obs[:sealIssuerLimit]
 	}
+	snapEntries := make(map[[sha256.Size]byte]sealing, len(obs))
 	entries := make(map[string]sealIssuersDiskEntry, len(obs))
 	for _, it := range obs {
+		snapEntries[it.key] = it.ent
 		entries[hex.EncodeToString(it.key[:])] = sealIssuersDiskEntry{
 			Issuer: it.ent.who,
 			AtUnix: it.ent.at.Unix(),
@@ -216,28 +332,61 @@ func persistSealIssuers(path string) {
 
 	data, err := json.Marshal(sealIssuersDisk{Version: 1, Entries: entries})
 	if err != nil {
-		return
+		return snapEntries, nil, err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return
-	}
-	if err := steady.WriteFile(path, data, 0o600); err != nil {
-		return
-	}
+	writeErr := writeSealIssuersBytes(path, data)
+
 	sealedWho.Lock()
-	if sealPersist.loadedPath == path && snapGen > sealPersist.savedGen {
-		sealPersist.savedGen = snapGen
+	if sealPersist.loaded && sealPersist.loadedPath == path {
+		if writeErr == nil {
+			if snapGen > sealPersist.savedGen {
+				sealPersist.savedGen = snapGen
+			}
+			sealPersist.retries = 0
+		} else if allowRetry && sealPersist.retries < sealPersistRetryMax {
+			sealPersist.retries++
+			backoff := sealPersistDebounce * time.Duration(1<<(sealPersist.retries-1))
+			scheduleSealPersistLocked(path, backoff)
+		}
 	}
 	sealedWho.Unlock()
+	return snapEntries, data, writeErr
 }
 
-// flushSealIssuers synchronously persists any pending observed seal issuers.
+// flushSealIssuers synchronously persists any pending active and detached seal issuers.
 func flushSealIssuers() {
-	path := sealIssuersPath()
-	if path == "" {
+	sealPersist.ioMu.Lock()
+	defer sealPersist.ioMu.Unlock()
+	for path, snap := range sealPersist.detached {
+		if snap.timer != nil {
+			snap.timer.Stop()
+			snap.timer = nil
+		}
+		if writeSealIssuersBytes(path, snap.data) == nil {
+			delete(sealPersist.detached, path)
+		}
+	}
+	sealedWho.Lock()
+	path := sealPersist.loadedPath
+	loaded := sealPersist.loaded
+	sealedWho.Unlock()
+	if !loaded || path == "" {
 		return
 	}
-	persistSealIssuers(path)
+	_, _, _ = persistSealIssuersHoldingIO(path, false)
+}
+
+func recordSealIssuerLocked(sum [sha256.Size]byte, issuer string, now time.Time, path string) {
+	if prev, ok := sealedWho.m[sum]; ok && prev.observed && prev.who == issuer && now.Sub(prev.at) < sealIssuerRefreshGap {
+		return
+	}
+	sealedWho.m[sum] = sealing{who: issuer, at: now, observed: true}
+	if len(sealedWho.m) > sealedWhoMost {
+		evictSealedWhoLocked(now)
+	}
+	sealPersist.gen++
+	sealPersist.retries = 0
+	scheduleSealPersistLocked(path, sealPersistDebounce)
 }
 
 func recordSealIssuer(enc, issuer string) {
@@ -246,45 +395,27 @@ func recordSealIssuer(enc, issuer string) {
 	}
 	sum := sha256.Sum256([]byte(enc))
 	now := time.Now()
-	path := ensureSealIssuersLoaded(now)
+	path := sealIssuersPath()
 
+	// Fast path: path already loaded and not switching; avoid ioMu contention.
 	sealedWho.Lock()
-	if prev, ok := sealedWho.m[sum]; ok && prev.observed && prev.who == issuer && now.Sub(prev.at) < sealIssuerRefreshGap {
+	if !sealPersist.switching && sealPersist.loaded && sealPersist.loadedPath == path {
+		recordSealIssuerLocked(sum, issuer, now, path)
 		sealedWho.Unlock()
 		return
 	}
-	sealedWho.m[sum] = sealing{who: issuer, at: now, observed: true}
-	if len(sealedWho.m) > sealedWhoMost {
-		for h, sg := range sealedWho.m {
-			ttl := stickKeep
-			if sg.observed {
-				ttl = sealIssuerTTL
-			}
-			if now.Sub(sg.at) > ttl {
-				delete(sealedWho.m, h)
-			}
-		}
-		for h := range sealedWho.m {
-			if len(sealedWho.m) <= sealedWhoMost*3/4 {
-				break
-			}
-			delete(sealedWho.m, h)
-		}
-	}
-	sealPersist.gen++
-	scheduleSealPersistLocked(path)
+	sealedWho.Unlock()
+
+	// Slow path: serialize initial load or path switch with recording under ioMu.
+	sealPersist.ioMu.Lock()
+	defer sealPersist.ioMu.Unlock()
+	path = ensureSealIssuersLoadedHoldingIO(now)
+	sealedWho.Lock()
+	recordSealIssuerLocked(sum, issuer, now, path)
 	sealedWho.Unlock()
 }
 
-func sealIssuerOf(enc string) (string, bool) {
-	if enc == "" || claudeseal.Is(enc) {
-		return "", false
-	}
-	sum := sha256.Sum256([]byte(enc))
-	now := time.Now()
-	ensureSealIssuersLoaded(now)
-	sealedWho.Lock()
-	defer sealedWho.Unlock()
+func lookupObservedSealLocked(sum [sha256.Size]byte, now time.Time) (string, bool) {
 	e, ok := sealedWho.m[sum]
 	if !ok || !e.observed {
 		return "", false
@@ -294,6 +425,31 @@ func sealIssuerOf(enc string) (string, bool) {
 		return "", false
 	}
 	return e.who, true
+}
+
+func sealIssuerOf(enc string) (string, bool) {
+	if enc == "" || claudeseal.Is(enc) {
+		return "", false
+	}
+	sum := sha256.Sum256([]byte(enc))
+	now := time.Now()
+	path := sealIssuersPath()
+
+	sealedWho.Lock()
+	if !sealPersist.switching && sealPersist.loaded && sealPersist.loadedPath == path {
+		who, ok := lookupObservedSealLocked(sum, now)
+		sealedWho.Unlock()
+		return who, ok
+	}
+	sealedWho.Unlock()
+
+	sealPersist.ioMu.Lock()
+	defer sealPersist.ioMu.Unlock()
+	ensureSealIssuersLoadedHoldingIO(now)
+	sealedWho.Lock()
+	who, ok := lookupObservedSealLocked(sum, now)
+	sealedWho.Unlock()
+	return who, ok
 }
 
 func providerIssuer(p provider.Provider, model string) string {
@@ -582,4 +738,41 @@ func nextCopilotHandoffBody(body []byte, targetIssuer string, stage int) ([]byte
 		}
 	}
 	return nil, nil, stage, false
+}
+
+// withoutReasoningHashes removes type == "reasoning" input items whose
+// encrypted_content digest is in hashes, leaving compactions and all other
+// items untouched. Used for request-local opaque-400 retries so retries rebuild
+// from the candidate base body without re-applying middleware or model prompts.
+func withoutReasoningHashes(body []byte, hashes [][sha256.Size]byte) ([]byte, bool) {
+	if len(hashes) == 0 || !bodyHas(body, "encrypted_content") {
+		return nil, false
+	}
+	blocked := make(map[[sha256.Size]byte]bool, len(hashes))
+	for _, h := range hashes {
+		blocked[h] = true
+	}
+	var q map[string]json.RawMessage
+	if decodeJSONView(body, &q) != nil {
+		return nil, false
+	}
+	items, isList := inputList(q["input"])
+	if !isList {
+		return nil, false
+	}
+	kept, changed := make([]json.RawMessage, 0, len(items)), false
+	for _, it := range items {
+		var t sealedItem
+		if decodeJSONView(it, &t) == nil && t.Type == "reasoning" && t.Enc != "" && blocked[sha256.Sum256([]byte(t.Enc))] {
+			changed = true
+			continue
+		}
+		kept = append(kept, it)
+	}
+	if !changed {
+		return nil, false
+	}
+	q["input"], _ = json.Marshal(kept)
+	out, err := marshalJSON(q)
+	return out, err == nil
 }

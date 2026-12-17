@@ -351,6 +351,23 @@ func autoRepickOf(ctx context.Context) (string, context.Context) {
 	return "", nil
 }
 
+func consumeAutoRepick(ctx context.Context) (string, context.Context) {
+	if st := capAttemptOf(ctx); st != nil && st.effectiveModel != "" {
+		m, c := st.effectiveModel, st.effectiveCtx
+		st.effectiveModel = ""
+		st.effectiveCtx = nil
+		return m, c
+	}
+	return "", nil
+}
+
+func clearAutoRepick(ctx context.Context) {
+	if st := capAttemptOf(ctx); st != nil {
+		st.effectiveModel = ""
+		st.effectiveCtx = nil
+	}
+}
+
 func minPositive(a, b int) int {
 	if a <= 0 {
 		return b

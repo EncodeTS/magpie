@@ -2813,3 +2813,114 @@ func TestForkCopilotAutoSigningRepickToGemini413Refit(t *testing.T) {
 		t.Fatalf("refitted call size %d exceeds capLimit %d", calls[1].size, capLimit)
 	}
 }
+
+func TestForkAutoSigningRepickPropagatesToForwardRetryAnd413Refit(t *testing.T) {
+	resetImageBudgetCacheForTest()
+	const modelsJSON = `{"data":[
+		{"id":"gpt-4.1","name":"GPT-4.1","model_picker_enabled":true,"is_chat_default":true,"policy":{"state":"enabled"},"supported_endpoints":["/chat/completions"],"capabilities":{"type":"chat"}},
+		{"id":"gemini-4-carbon","name":"Gemini 4 Carbon","model_picker_enabled":true,"policy":{"state":"enabled"},"supported_endpoints":["/chat/completions"],"capabilities":{"type":"chat"}},
+		{"id":"gemini-4-neon","name":"Gemini 4 Neon","model_picker_enabled":true,"policy":{"state":"enabled"},"supported_endpoints":["/chat/completions"],"capabilities":{"type":"chat"}}
+	]}`
+	histPNG := toDataURL("image/png", makeTestOpaquePNG(900, 800, 0x44, png.NoCompression))
+	const capLimit = 900 * 1024
+
+	type wireCall struct {
+		model   string
+		session string
+		size    int
+	}
+	var mu sync.Mutex
+	var calls []wireCall
+	sessionCalls := 0
+
+	copilotFake(t, "gho_repickchain", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/models":
+			io.WriteString(w, modelsJSON)
+		case "/auto":
+			w.WriteHeader(404)
+		case "/models/session":
+			sessionCalls++
+			var pick string
+			switch sessionCalls {
+			case 1:
+				pick = "gpt-4.1"
+			case 2:
+				pick = "gemini-4-carbon"
+			default:
+				pick = "gemini-4-neon"
+			}
+			io.WriteString(w, fmt.Sprintf(`{"session_token":"chain-%d","selected_model":%q,"available_models":["gpt-4.1","gemini-4-carbon","gemini-4-neon"],"expires_at":%d}`,
+				sessionCalls, pick, time.Now().Add(time.Hour).Unix()))
+		case "/chat/completions":
+			m := modelOf(b)
+			calls = append(calls, wireCall{model: m, session: r.Header.Get("Copilot-Session-Token"), size: len(b)})
+			if m == "gemini-4-carbon" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				io.WriteString(w, copilotNotSupported)
+				return
+			}
+			if m == "gemini-4-neon" && len(b) > capLimit {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				io.WriteString(w, fmt.Sprintf(`{"error":{"message":"request body exceeds %d bytes"}}`, capLimit))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"id":"c-chain-ok","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+		default:
+			w.WriteHeader(404)
+		}
+	})
+
+	s := New()
+	var cop provider.Provider
+	for _, p := range provider.All() {
+		if p.Account != nil && p.Account.Agent == "copilot" {
+			cop = p
+			break
+		}
+	}
+	ctx, firstModel, err := cop.ResolveAuto(context.Background(), provider.CopilotAuto)
+	if err != nil || firstModel != "gpt-4.1" {
+		t.Fatalf("ResolveAuto got model=%q err=%v", firstModel, err)
+	}
+	rawBody := []byte(fmt.Sprintf(`{"model":"gpt-4.1","messages":[`+
+		`{"role":"user","content":[{"type":"text","text":"hist"},{"type":"image_url","image_url":{"url":%q}}]},`+
+		`{"role":"assistant","content":"seen"},`+
+		`{"role":"user","content":"now"}]}`, histPNG))
+	if !cop.Retry(ctx, rawBody, http.StatusBadRequest, []byte(copilotNotSupported)) {
+		t.Fatal("expected Retry to invalidate gpt-4.1")
+	}
+
+	res, err := s.forward(ctx, cop, provider.Chat, "gpt-4.1", "/chat/completions", rawBody, http.Header{})
+	if err != nil || res.StatusCode != 200 {
+		var bodyStr string
+		if res != nil {
+			rb, _ := io.ReadAll(res.Body)
+			bodyStr = string(rb)
+			res.Body.Close()
+		}
+		t.Fatalf("A -> signing repick B (400) -> C (413) -> refit failed: err=%v status=%v body=%s", err, res, bodyStr)
+	}
+	res.Body.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 3 {
+		t.Fatalf("expected 3 upstream calls (B 400 -> C 413 -> C refitted 200), got %d: %+v", len(calls), calls)
+	}
+	if calls[0].model != "gemini-4-carbon" || calls[0].session != "chain-2" {
+		t.Fatalf("call 0 = %+v, want gemini-4-carbon/chain-2", calls[0])
+	}
+	if calls[1].model != "gemini-4-neon" || calls[1].session != "chain-3" || calls[1].size <= capLimit {
+		t.Fatalf("call 1 = %+v, want oversized gemini-4-neon/chain-3", calls[1])
+	}
+	if calls[2].model != "gemini-4-neon" || calls[2].session != "chain-3" || calls[2].size > capLimit {
+		t.Fatalf("call 2 = %+v, want refitted gemini-4-neon/chain-3 <= %d", calls[2], capLimit)
+	}
+}
