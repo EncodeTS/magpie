@@ -911,6 +911,11 @@ func buildChatWithProvenance(r *Request, model, host string, rejectTemp bool) ([
 					content = append(content, chatAudioPart(p, r.chatAudio))
 					break
 				}
+				if r.pdfOn && isPDF(p) && p.Data != "" && m.Role == "user" {
+					plain = false
+					content = append(content, chatPDFPart(p))
+					break
+				}
 				// told of, not carried: Chat upstreams' file support is
 				// uneven, and a 400 here loses the whole turn (#934) — the
 				// Responses and Messages tongues carry it whole (#5452)

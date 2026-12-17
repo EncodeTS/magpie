@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -60,10 +61,7 @@ func copilotGeminiToolShapes(p provider.Provider, to provider.Protocol, body []b
 		}
 		for _, k := range []string{"parameters", "input_schema"} {
 			if root, ok := m[k].(map[string]any); ok {
-				if shapeForGemini(root, true, root) {
-					pruneRequired(root)
-					changed = true
-				}
+				changed = shapeForGemini(root, true, root) || changed
 			}
 		}
 	}
@@ -281,17 +279,9 @@ func mergeUnion(s map[string]any, key string, alts []any, top map[string]any) bo
 	if len(typed) == 0 || len(typed) == 1 && nullable {
 		// a nullable single schema is what Copilot's Gemini takes, but not
 		// with a type written beside the union (400 invalid request body)
-		if len(typed) == 1 {
-			changed := false
-			if _, has := s["type"]; has {
-				delete(s, "type")
-				changed = true
-			}
-			if own, ok := s["properties"].(map[string]any); ok && len(own) == 0 {
-				delete(s, "properties")
-				changed = true
-			}
-			return changed
+		if _, has := s["type"]; has && len(typed) == 1 {
+			delete(s, "type")
+			return true
 		}
 		return false
 	}
@@ -301,18 +291,8 @@ func mergeUnion(s map[string]any, key string, alts []any, top map[string]any) bo
 			switch k {
 			case "properties":
 				props, _ := merged[k].(map[string]any)
-				if props == nil {
-					props = map[string]any{}
-				}
 				pm, _ := v.(map[string]any)
-				for n, pv := range pm {
-					if have, has := props[n]; !has {
-						props[n] = pv
-					} else {
-						props[n] = joinEnums(have, pv)
-					}
-				}
-				merged[k] = props
+				merged[k] = mergeProperties(props, pm)
 			case "enum":
 				es, _ := merged[k].([]any)
 				for _, e := range asList(v) {
@@ -344,30 +324,30 @@ func mergeUnion(s map[string]any, key string, alts []any, top map[string]any) bo
 	}
 	delete(s, key)
 	for k, v := range merged {
-		switch k {
-		case "properties":
-			mergedProps, _ := v.(map[string]any)
-			if own, ok := s[k].(map[string]any); ok {
-				for n, pv := range mergedProps {
-					if have, has := own[n]; !has {
-						own[n] = pv
-					} else {
-						own[n] = joinEnums(have, pv)
+		if k == "properties" {
+			if pm, ok := v.(map[string]any); ok {
+				// Keep both sibling properties and merged branch properties
+				// so an outer "properties": {} never drops branch fields
+				// while leaving commonRequired orphaned (#10473).
+				props, _ := s[k].(map[string]any)
+				s[k] = mergeProperties(props, pm)
+				continue
+			}
+		}
+		if k == "required" {
+			if have, ok := s[k]; ok {
+				req := slices.Clone(asList(have))
+				for _, r := range asList(v) {
+					if !slices.ContainsFunc(req, func(x any) bool { return reflect.DeepEqual(x, r) }) {
+						req = append(req, r)
 					}
 				}
-			} else {
-				s[k] = v
+				s[k] = req
+				continue
 			}
-		case "required":
-			if ownReq, ok := s[k].([]any); ok {
-				s[k] = unionRequired(ownReq, asList(v))
-			} else {
-				s[k] = v
-			}
-		default:
-			if _, has := s[k]; !has {
-				s[k] = v
-			}
+		}
+		if _, has := s[k]; !has {
+			s[k] = v
 		}
 	}
 	if nullable {
@@ -381,6 +361,20 @@ func mergeUnion(s map[string]any, key string, alts []any, top map[string]any) bo
 		s[key] = []any{inner, map[string]any{"type": "null"}}
 	}
 	return true
+}
+
+func mergeProperties(dst, src map[string]any) map[string]any {
+	if dst == nil {
+		dst = map[string]any{}
+	}
+	for n, pv := range src {
+		if have, has := dst[n]; !has {
+			dst[n] = pv
+		} else {
+			dst[n] = joinEnums(have, pv)
+		}
+	}
+	return dst
 }
 
 func commonRequired(typed []map[string]any) []any {
@@ -398,25 +392,6 @@ func commonRequired(typed []map[string]any) []any {
 	for n, c := range count {
 		if c == len(typed) {
 			names = append(names, n)
-		}
-	}
-	sort.Strings(names)
-	out := make([]any, len(names))
-	for i, n := range names {
-		out[i] = n
-	}
-	return out
-}
-
-func unionRequired(a, b []any) []any {
-	seen := map[string]bool{}
-	var names []string
-	for _, list := range [][]any{a, b} {
-		for _, r := range list {
-			if n, ok := r.(string); ok && !seen[n] {
-				seen[n] = true
-				names = append(names, n)
-			}
 		}
 	}
 	sort.Strings(names)
