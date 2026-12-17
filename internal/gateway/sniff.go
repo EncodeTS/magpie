@@ -62,6 +62,9 @@ type usageSniffer struct {
 	// prompt: the reply's prompt as one count, on a wire that counts it
 	// on more than one chunk (promptCount)
 	prompt promptCount
+	// sealIssuer: when non-empty on a successful Responses reply, records
+	// observed reasoning encrypted_content issuers into sealedWho (#7410).
+	sealIssuer string
 }
 
 // respTail is what a Responses stream said of its response before it
@@ -252,6 +255,9 @@ func (s *usageSniffer) parse(b []byte) {
 	if s.sse && string(b) == "[DONE]" {
 		s.ended = true
 		return
+	}
+	if s.proto == provider.Responses && s.sealIssuer != "" {
+		observeResponseSeals(b, s.sealIssuer)
 	}
 	// a streamed event is decoded once, for what its head and its
 	// protocol's part below read (sniffOnce); an event that one decode

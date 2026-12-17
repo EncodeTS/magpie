@@ -20,28 +20,38 @@ import (
 )
 
 func resetSealIssuersForTest() {
-	sealIssuers.ioMu.Lock()
-	sealIssuers.mu.Lock()
-	sealIssuers.m = map[[sha256.Size]byte]sealIssuerEntry{}
-	sealIssuers.loadedPath = ""
-	sealIssuers.gen = 0
-	sealIssuers.savedGen = 0
-	sealIssuers.mu.Unlock()
+	sealPersist.ioMu.Lock()
+	sealedWho.Lock()
+	if sealPersist.timer != nil {
+		sealPersist.timer.Stop()
+		sealPersist.timer = nil
+		sealPersist.timerPath = ""
+	}
+	sealedWho.m = map[[sha256.Size]byte]sealing{}
+	sealPersist.loadedPath = ""
+	sealPersist.gen = 0
+	sealPersist.savedGen = 0
+	sealedWho.Unlock()
 	if path := sealIssuersPath(); path != "" {
 		_ = os.Remove(path)
 	}
-	sealIssuers.ioMu.Unlock()
+	sealPersist.ioMu.Unlock()
 }
 
 func clearSealIssuersMemoryForRestart() {
-	sealIssuers.ioMu.Lock()
-	sealIssuers.mu.Lock()
-	sealIssuers.m = map[[sha256.Size]byte]sealIssuerEntry{}
-	sealIssuers.loadedPath = ""
-	sealIssuers.gen = 0
-	sealIssuers.savedGen = 0
-	sealIssuers.mu.Unlock()
-	sealIssuers.ioMu.Unlock()
+	sealPersist.ioMu.Lock()
+	sealedWho.Lock()
+	if sealPersist.timer != nil {
+		sealPersist.timer.Stop()
+		sealPersist.timer = nil
+		sealPersist.timerPath = ""
+	}
+	sealedWho.m = map[[sha256.Size]byte]sealing{}
+	sealPersist.loadedPath = ""
+	sealPersist.gen = 0
+	sealPersist.savedGen = 0
+	sealedWho.Unlock()
+	sealPersist.ioMu.Unlock()
 	refusedSeals.Lock()
 	refusedSeals.m = map[string]sealsRefused{}
 	refusedSeals.Unlock()
@@ -130,13 +140,13 @@ func TestForkWithoutObservedForeignReasoning(t *testing.T) {
 	recordSealIssuer("gAAAA-own-seal", target)
 	recordSealIssuer("gAAAA-foreign-seal", foreign)
 
-	// Confirm sealIssuers stores only SHA-256 digests, not plaintext seals.
-	sealIssuers.mu.Lock()
-	if _, ok := sealIssuers.m[sha256.Sum256([]byte("gAAAA-foreign-seal"))]; !ok || len(sealIssuers.m) != 2 {
-		sealIssuers.mu.Unlock()
-		t.Fatalf("unexpected sealIssuers state: %+v", sealIssuers.m)
+	// Confirm sealedWho stores only SHA-256 digests (marked observed), not plaintext seals.
+	sealedWho.Lock()
+	if ent, ok := sealedWho.m[sha256.Sum256([]byte("gAAAA-foreign-seal"))]; !ok || !ent.observed || len(sealedWho.m) != 2 {
+		sealedWho.Unlock()
+		t.Fatalf("unexpected sealedWho state: %+v", sealedWho.m)
 	}
-	sealIssuers.mu.Unlock()
+	sealedWho.Unlock()
 
 	body := `{
 		"model":"gpt-6.2-sol",
@@ -558,7 +568,8 @@ func TestForkSealIssuersPersistAcrossRestart(t *testing.T) {
 	}
 	copilotSeal := "gAAAA-copilot-seal-1"
 
-	// Disk file must hold only SHA-256 digests, never plaintext seals.
+	// Flush coalesced persistence and verify disk file holds only SHA-256 digests, never plaintext seals.
+	flushSealIssuers()
 	diskPath := sealIssuersPath()
 	raw, err := os.ReadFile(diskPath)
 	if err != nil {
@@ -608,6 +619,7 @@ func TestForkSealIssuersPersistAcrossRestart(t *testing.T) {
 		t.Fatal("expected corrupt file to load as empty")
 	}
 	recordSealIssuer("gAAAA-fresh-after-corrupt", "codex-relay|chatgpt.com")
+	flushSealIssuers()
 	clearSealIssuersMemoryForRestart()
 	if got, known := sealIssuerOf("gAAAA-fresh-after-corrupt"); !known || got != "codex-relay|chatgpt.com" {
 		t.Fatalf("expected recovery after corrupt file, got (%q, %v)", got, known)
@@ -957,5 +969,63 @@ func TestForkOpaqueInvalidBodyResponsesHandoff(t *testing.T) {
 	mu.Unlock()
 	if len(calls5) != 1 {
 		t.Fatalf("expected 0 retries when only known own seal is present, got %d calls", len(calls5))
+	}
+}
+
+func TestForkObservedIssuerOverridesInferredAttribution(t *testing.T) {
+	resetSealIssuersForTest()
+	t.Cleanup(resetSealIssuersForTest)
+
+	enc := "gAAAA-observed-overrides-inferred"
+	sum := sha256.Sum256([]byte(enc))
+	noteSealed("wrong-inferred-vendor", [][sha256.Size]byte{sum})
+
+	// Inferred-only entry must not be reported as an observed issuer (keeps stage-1 precision).
+	if got, ok := sealIssuerOf(enc); ok {
+		t.Fatalf("expected inferred-only seal to stay unknown to sealIssuerOf, got %q", got)
+	}
+
+	// Direct observation overrides the mistaken inferred entry.
+	recordSealIssuer(enc, "copilot@alice")
+	if got, ok := sealIssuerOf(enc); !ok || got != "copilot@alice" {
+		t.Fatalf("expected observed issuer copilot@alice to override inferred entry, got (%q, %v)", got, ok)
+	}
+
+	// Subsequent inferred noteSealed must NOT clobber the observed issuer.
+	noteSealed("later-inferred-vendor", [][sha256.Size]byte{sum})
+	if got, ok := sealIssuerOf(enc); !ok || got != "copilot@alice" {
+		t.Fatalf("expected observed issuer to survive later noteSealed, got (%q, %v)", got, ok)
+	}
+}
+
+func TestForkProactiveOpaqueStripPreservesSameDigestCompaction(t *testing.T) {
+	resetSealIssuersForTest()
+	t.Cleanup(resetSealIssuersForTest)
+
+	sharedEnc := "gAAAA-shared-reasoning-and-compaction"
+	scope := "copilot@alice|gpt-6.2-sol"
+	noteRefused("conv-compaction-safe", scope, [][sha256.Size]byte{sha256.Sum256([]byte(sharedEnc))})
+
+	body := `{"model":"gpt-6.2-sol","input":[` +
+		`{"type":"compaction","id":"cmp_keep","encrypted_content":"` + sharedEnc + `"},` +
+		`{"type":"reasoning","id":"rs_drop","summary":[],"encrypted_content":"` + sharedEnc + `"},` +
+		`{"type":"message","role":"user","content":[{"type":"input_text","text":"next turn"}]}` +
+		`]}`
+
+	out, changed := withoutRefusedReasoning("conv-compaction-safe", scope, []byte(body))
+	if !changed {
+		t.Fatal("expected refused reasoning item to be proactively stripped")
+	}
+	s := string(out)
+	if strings.Contains(s, `"rs_drop"`) {
+		t.Fatalf("refused reasoning item was not stripped: %s", s)
+	}
+	if !strings.Contains(s, `"cmp_keep"`) {
+		t.Fatalf("proactive opaque reasoning strip deleted compaction sharing digest: %s", s)
+	}
+
+	// Empty conversation key must never consult or pollute a shared bucket.
+	if outEmpty, okEmpty := withoutRefusedReasoning("", scope, []byte(body)); okEmpty || outEmpty != nil {
+		t.Fatalf("expected empty stuck key to skip proactive stripping, got (%v, %s)", okEmpty, outEmpty)
 	}
 }

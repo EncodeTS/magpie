@@ -1795,6 +1795,20 @@ func noteRefused(key, who string, ss [][sha256.Size]byte) {
 // refused in this conversation: sealed reasoning and compactions whole,
 // any other item's sealed copy alone; the rest stays as it is.
 func withoutRefused(key, who string, body []byte) ([]byte, bool) {
+	return withoutRefusedFiltered(key, who, body, false)
+}
+
+// withoutRefusedReasoning removes only previously refused reasoning items for
+// opaque-400 scopes (#7410), leaving compaction and non-reasoning items intact
+// even if a compaction item carries the same encrypted_content digest.
+func withoutRefusedReasoning(key, who string, body []byte) ([]byte, bool) {
+	if key == "" {
+		return nil, false
+	}
+	return withoutRefusedFiltered(key, who, body, true)
+}
+
+func withoutRefusedFiltered(key, who string, body []byte, reasoningOnly bool) ([]byte, bool) {
 	k := key + "|" + who
 	var blocked map[[sha256.Size]byte]bool
 	refusedSeals.Lock()
@@ -1822,20 +1836,27 @@ func withoutRefused(key, who string, body []byte) ([]byte, bool) {
 	for _, it := range items {
 		var t sealedItem
 		if decodeJSONView(it, &t) == nil {
-			if t.Enc != "" && blocked[sha256.Sum256([]byte(t.Enc))] {
-				if sealedKinds[t.Type] {
+			if reasoningOnly {
+				if t.Type == "reasoning" && t.Enc != "" && blocked[sha256.Sum256([]byte(t.Enc))] {
 					changed = true
 					continue
 				}
-				if b, ok := withoutItemSeal(it); ok {
-					it, changed = b, true
+			} else {
+				if t.Enc != "" && blocked[sha256.Sum256([]byte(t.Enc))] {
+					if sealedKinds[t.Type] {
+						changed = true
+						continue
+					}
+					if b, ok := withoutItemSeal(it); ok {
+						it, changed = b, true
+					}
 				}
-			}
-			if t.Type == "agent_message" {
-				if b, ok := withoutSealedAgentMessage(it, func(c string) bool {
-					return blocked[sha256.Sum256([]byte(c))]
-				}); ok {
-					it, changed = b, true
+				if t.Type == "agent_message" {
+					if b, ok := withoutSealedAgentMessage(it, func(c string) bool {
+						return blocked[sha256.Sum256([]byte(c))]
+					}); ok {
+						it, changed = b, true
+					}
 				}
 			}
 		}
@@ -1866,8 +1887,9 @@ var sealedWho = struct {
 }{m: map[[sha256.Size]byte]sealing{}}
 
 type sealing struct {
-	who string
-	at  time.Time
+	who      string
+	at       time.Time
+	observed bool
 }
 
 // sealedWhoMost bounds sealedWho: past it, those not seen for stickKeep go,
@@ -1895,7 +1917,11 @@ func noteSealed(who string, ss [][sha256.Size]byte) {
 		return
 	}
 	for h, sg := range sealedWho.m {
-		if now.Sub(sg.at) > stickKeep {
+		ttl := stickKeep
+		if sg.observed {
+			ttl = sealIssuerTTL
+		}
+		if now.Sub(sg.at) > ttl {
 			delete(sealedWho.m, h)
 		}
 	}

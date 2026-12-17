@@ -25,12 +25,13 @@ const (
 	sealIssuerLimit      = 4096
 	sealIssuerTTL        = 14 * 24 * time.Hour
 	sealIssuerRefreshGap = time.Hour
-	sealObserverCap      = 8 << 20
+	sealPersistDebounce  = 500 * time.Millisecond
 )
 
-type sealIssuerEntry struct {
-	issuer string
-	at     time.Time
+type opaqueHandoffState struct {
+	stage   int
+	body    []byte
+	pending [][sha256.Size]byte
 }
 
 type sealIssuersDiskEntry struct {
@@ -47,18 +48,21 @@ var sealIssuersPath = func() string {
 	return filepath.Join(settings.Dir(), "fork-seal-issuers.json")
 }
 
-// Lock ordering: always acquire ioMu before mu, never mu before ioMu.
-var sealIssuers = struct {
-	mu         sync.Mutex
+// sealPersist coordinates lazy loading and coalesced asynchronous disk snapshots
+// of observed entries in sealedWho (#7410).
+// Lock ordering: always acquire sealPersist.ioMu before sealedWho.Mutex, never
+// sealedWho.Mutex before sealPersist.ioMu.
+var sealPersist = struct {
 	ioMu       sync.Mutex
 	loadedPath string
 	gen        uint64
 	savedGen   uint64
-	m          map[[sha256.Size]byte]sealIssuerEntry
-}{m: map[[sha256.Size]byte]sealIssuerEntry{}}
+	timer      *time.Timer
+	timerPath  string
+}{}
 
-func loadSealIssuersFile(path string, now time.Time) map[[sha256.Size]byte]sealIssuerEntry {
-	m := map[[sha256.Size]byte]sealIssuerEntry{}
+func loadSealIssuersFile(path string, now time.Time) map[[sha256.Size]byte]sealing {
+	m := map[[sha256.Size]byte]sealing{}
 	if path == "" {
 		return m
 	}
@@ -72,7 +76,7 @@ func loadSealIssuersFile(path string, now time.Time) map[[sha256.Size]byte]sealI
 	}
 	type loadedItem struct {
 		key [sha256.Size]byte
-		ent sealIssuerEntry
+		ent sealing
 	}
 	items := make([]loadedItem, 0, len(disk.Entries))
 	for hexKey, rec := range disk.Entries {
@@ -89,7 +93,7 @@ func loadSealIssuersFile(path string, now time.Time) map[[sha256.Size]byte]sealI
 		}
 		var key [sha256.Size]byte
 		copy(key[:], b)
-		items = append(items, loadedItem{key: key, ent: sealIssuerEntry{issuer: rec.Issuer, at: at}})
+		items = append(items, loadedItem{key: key, ent: sealing{who: rec.Issuer, at: at, observed: true}})
 	}
 	if len(items) > sealIssuerLimit {
 		slices.SortFunc(items, func(a, b loadedItem) int {
@@ -105,61 +109,110 @@ func loadSealIssuersFile(path string, now time.Time) map[[sha256.Size]byte]sealI
 
 func ensureSealIssuersLoaded(now time.Time) string {
 	path := sealIssuersPath()
-	sealIssuers.mu.Lock()
-	if sealIssuers.loadedPath == path && sealIssuers.m != nil {
-		sealIssuers.mu.Unlock()
+	sealedWho.Lock()
+	if sealPersist.loadedPath == path && path != "" {
+		sealedWho.Unlock()
 		return path
 	}
-	sealIssuers.mu.Unlock()
+	if path == "" && sealPersist.loadedPath == "" {
+		sealedWho.Unlock()
+		return ""
+	}
+	sealedWho.Unlock()
 
-	sealIssuers.ioMu.Lock()
-	defer sealIssuers.ioMu.Unlock()
+	sealPersist.ioMu.Lock()
+	defer sealPersist.ioMu.Unlock()
 
-	sealIssuers.mu.Lock()
-	if sealIssuers.loadedPath == path && sealIssuers.m != nil {
-		sealIssuers.mu.Unlock()
+	sealedWho.Lock()
+	if sealPersist.loadedPath == path {
+		sealedWho.Unlock()
 		return path
 	}
-	sealIssuers.mu.Unlock()
+	sealedWho.Unlock()
 
 	loaded := loadSealIssuersFile(path, now)
 
-	sealIssuers.mu.Lock()
-	if sealIssuers.loadedPath != path || sealIssuers.m == nil {
-		sealIssuers.m = loaded
-		sealIssuers.loadedPath = path
-		sealIssuers.gen = 0
-		sealIssuers.savedGen = 0
+	sealedWho.Lock()
+	if sealPersist.loadedPath != path {
+		for k, v := range loaded {
+			if cur, exists := sealedWho.m[k]; !exists || !cur.observed {
+				sealedWho.m[k] = v
+			}
+		}
+		sealPersist.loadedPath = path
+		sealPersist.gen = 0
+		sealPersist.savedGen = 0
 	}
-	sealIssuers.mu.Unlock()
+	sealedWho.Unlock()
 	return path
 }
 
-func persistSealIssuers(path string, want uint64, now time.Time) {
+func scheduleSealPersistLocked(path string) {
 	if path == "" {
 		return
 	}
-	sealIssuers.ioMu.Lock()
-	defer sealIssuers.ioMu.Unlock()
+	if sealPersist.timer != nil {
+		if sealPersist.timerPath == path {
+			return
+		}
+		sealPersist.timer.Stop()
+		sealPersist.timer = nil
+	}
+	sealPersist.timerPath = path
+	sealPersist.timer = time.AfterFunc(sealPersistDebounce, func() {
+		persistSealIssuers(path)
+	})
+}
 
-	sealIssuers.mu.Lock()
-	if sealIssuers.loadedPath != path || sealIssuers.savedGen >= want {
-		sealIssuers.mu.Unlock()
+func persistSealIssuers(path string) {
+	if path == "" {
 		return
 	}
-	snapGen := sealIssuers.gen
-	entries := make(map[string]sealIssuersDiskEntry, len(sealIssuers.m))
-	for k, v := range sealIssuers.m {
-		if now.Sub(v.at) > sealIssuerTTL {
-			delete(sealIssuers.m, k)
+	sealPersist.ioMu.Lock()
+	defer sealPersist.ioMu.Unlock()
+
+	now := time.Now()
+	sealedWho.Lock()
+	if sealPersist.timer != nil && sealPersist.timerPath == path {
+		sealPersist.timer.Stop()
+		sealPersist.timer = nil
+		sealPersist.timerPath = ""
+	}
+	if sealPersist.loadedPath != path || sealPersist.savedGen >= sealPersist.gen {
+		sealedWho.Unlock()
+		return
+	}
+	snapGen := sealPersist.gen
+	type obsItem struct {
+		key [sha256.Size]byte
+		ent sealing
+	}
+	obs := make([]obsItem, 0, min(len(sealedWho.m), sealIssuerLimit))
+	for k, v := range sealedWho.m {
+		if !v.observed {
 			continue
 		}
-		entries[hex.EncodeToString(k[:])] = sealIssuersDiskEntry{
-			Issuer: v.issuer,
-			AtUnix: v.at.Unix(),
+		if now.Sub(v.at) > sealIssuerTTL {
+			delete(sealedWho.m, k)
+			continue
+		}
+		obs = append(obs, obsItem{key: k, ent: v})
+	}
+	sealedWho.Unlock()
+
+	if len(obs) > sealIssuerLimit {
+		slices.SortFunc(obs, func(a, b obsItem) int {
+			return b.ent.at.Compare(a.ent.at)
+		})
+		obs = obs[:sealIssuerLimit]
+	}
+	entries := make(map[string]sealIssuersDiskEntry, len(obs))
+	for _, it := range obs {
+		entries[hex.EncodeToString(it.key[:])] = sealIssuersDiskEntry{
+			Issuer: it.ent.who,
+			AtUnix: it.ent.at.Unix(),
 		}
 	}
-	sealIssuers.mu.Unlock()
 
 	data, err := json.Marshal(sealIssuersDisk{Version: 1, Entries: entries})
 	if err != nil {
@@ -171,11 +224,20 @@ func persistSealIssuers(path string, want uint64, now time.Time) {
 	if err := steady.WriteFile(path, data, 0o600); err != nil {
 		return
 	}
-	sealIssuers.mu.Lock()
-	if sealIssuers.loadedPath == path && snapGen > sealIssuers.savedGen {
-		sealIssuers.savedGen = snapGen
+	sealedWho.Lock()
+	if sealPersist.loadedPath == path && snapGen > sealPersist.savedGen {
+		sealPersist.savedGen = snapGen
 	}
-	sealIssuers.mu.Unlock()
+	sealedWho.Unlock()
+}
+
+// flushSealIssuers synchronously persists any pending observed seal issuers.
+func flushSealIssuers() {
+	path := sealIssuersPath()
+	if path == "" {
+		return
+	}
+	persistSealIssuers(path)
 }
 
 func recordSealIssuer(enc, issuer string) {
@@ -186,35 +248,32 @@ func recordSealIssuer(enc, issuer string) {
 	now := time.Now()
 	path := ensureSealIssuersLoaded(now)
 
-	sealIssuers.mu.Lock()
-	if sealIssuers.m == nil {
-		sealIssuers.m = map[[sha256.Size]byte]sealIssuerEntry{}
-	}
-	if prev, ok := sealIssuers.m[sum]; ok && prev.issuer == issuer && now.Sub(prev.at) < sealIssuerRefreshGap {
-		sealIssuers.mu.Unlock()
+	sealedWho.Lock()
+	if prev, ok := sealedWho.m[sum]; ok && prev.observed && prev.who == issuer && now.Sub(prev.at) < sealIssuerRefreshGap {
+		sealedWho.Unlock()
 		return
 	}
-	if _, ok := sealIssuers.m[sum]; !ok && len(sealIssuers.m) >= sealIssuerLimit {
-		var oldestKey [sha256.Size]byte
-		var oldestAt time.Time
-		for k, v := range sealIssuers.m {
-			if now.Sub(v.at) > sealIssuerTTL {
-				delete(sealIssuers.m, k)
-				continue
+	sealedWho.m[sum] = sealing{who: issuer, at: now, observed: true}
+	if len(sealedWho.m) > sealedWhoMost {
+		for h, sg := range sealedWho.m {
+			ttl := stickKeep
+			if sg.observed {
+				ttl = sealIssuerTTL
 			}
-			if oldestAt.IsZero() || v.at.Before(oldestAt) {
-				oldestKey, oldestAt = k, v.at
+			if now.Sub(sg.at) > ttl {
+				delete(sealedWho.m, h)
 			}
 		}
-		if len(sealIssuers.m) >= sealIssuerLimit && !oldestAt.IsZero() {
-			delete(sealIssuers.m, oldestKey)
+		for h := range sealedWho.m {
+			if len(sealedWho.m) <= sealedWhoMost*3/4 {
+				break
+			}
+			delete(sealedWho.m, h)
 		}
 	}
-	sealIssuers.m[sum] = sealIssuerEntry{issuer: issuer, at: now}
-	sealIssuers.gen++
-	want := sealIssuers.gen
-	sealIssuers.mu.Unlock()
-	persistSealIssuers(path, want, now)
+	sealPersist.gen++
+	scheduleSealPersistLocked(path)
+	sealedWho.Unlock()
 }
 
 func sealIssuerOf(enc string) (string, bool) {
@@ -224,17 +283,17 @@ func sealIssuerOf(enc string) (string, bool) {
 	sum := sha256.Sum256([]byte(enc))
 	now := time.Now()
 	ensureSealIssuersLoaded(now)
-	sealIssuers.mu.Lock()
-	defer sealIssuers.mu.Unlock()
-	e, ok := sealIssuers.m[sum]
-	if !ok {
+	sealedWho.Lock()
+	defer sealedWho.Unlock()
+	e, ok := sealedWho.m[sum]
+	if !ok || !e.observed {
 		return "", false
 	}
 	if now.Sub(e.at) > sealIssuerTTL {
-		delete(sealIssuers.m, sum)
+		delete(sealedWho.m, sum)
 		return "", false
 	}
-	return e.issuer, true
+	return e.who, true
 }
 
 func providerIssuer(p provider.Provider, model string) string {
@@ -255,112 +314,30 @@ func copilotHandoffScope(c candidate) string {
 	return c.vendor() + "|" + c.model
 }
 
-// sealObserver watches Responses upstream replies and records which issuer
-// produced each reasoning encrypted_content digest so a later Copilot handoff
-// (#7410) only strips foreign seals from known other issuers.
-type sealObserver struct {
-	issuer string
-	sse    bool
-	line   bytes.Buffer
-	body   bytes.Buffer
-	tooBig bool
-}
-
-func newSealObserver(proto provider.Protocol, contentType, issuer string) *sealObserver {
-	if proto != provider.Responses || issuer == "" {
-		return nil
-	}
-	sse := strings.Contains(strings.ToLower(contentType), "text/event-stream")
-	return &sealObserver{issuer: issuer, sse: sse}
-}
-
-func (o *sealObserver) write(p []byte) {
-	if o == nil || len(p) == 0 {
+// observeResponseSeals records reasoning encrypted_content issuers directly
+// from parsed Responses SSE events and whole JSON bodies inside usageSniffer.
+func observeResponseSeals(b []byte, issuer string) {
+	if issuer == "" || !bytes.Contains(b, []byte("encrypted_content")) || !bytes.Contains(b, []byte("reasoning")) {
 		return
 	}
-	if o.sse {
-		for len(p) > 0 {
-			i := bytes.IndexByte(p, '\n')
-			if i < 0 {
-				if o.line.Len()+len(p) <= sealObserverCap {
-					o.line.Write(p)
-				} else {
-					o.line.Reset()
-				}
-				return
-			}
-			if o.line.Len() > 0 {
-				if o.line.Len()+i <= sealObserverCap {
-					o.line.Write(p[:i])
-					o.scanSSELine(o.line.Bytes())
-				}
-				o.line.Reset()
-			} else {
-				o.scanSSELine(p[:i])
-			}
-			p = p[i+1:]
-		}
-		return
-	}
-	if o.tooBig {
-		return
-	}
-	if o.body.Len()+len(p) > sealObserverCap {
-		o.tooBig = true
-		o.body.Reset()
-		return
-	}
-	o.body.Write(p)
-}
-
-func (o *sealObserver) flush() {
-	if o == nil {
-		return
-	}
-	if o.sse {
-		if o.line.Len() > 0 {
-			o.scanSSELine(o.line.Bytes())
-			o.line.Reset()
-		}
-		return
-	}
-	if !o.tooBig && o.body.Len() > 0 {
-		b := o.body.Bytes()
-		if bytes.Contains(b, []byte("encrypted_content")) && bytes.Contains(b, []byte("reasoning")) {
-			o.scanOutputArray(gjson.GetBytes(b, "output"))
-		}
-	}
-	o.body.Reset()
-}
-
-func (o *sealObserver) scanSSELine(line []byte) {
-	line = bytes.TrimSpace(line)
-	if !bytes.HasPrefix(line, []byte("data:")) {
-		return
-	}
-	payload := bytes.TrimSpace(line[5:])
-	if len(payload) == 0 || payload[0] != '{' ||
-		!bytes.Contains(payload, []byte("encrypted_content")) ||
-		!bytes.Contains(payload, []byte("reasoning")) {
-		return
-	}
-	root := gjson.ParseBytes(payload)
+	root := gjson.ParseBytes(b)
 	if it := root.Get("item"); it.IsObject() && it.Get("type").String() == "reasoning" {
 		if enc := it.Get("encrypted_content").String(); enc != "" {
-			recordSealIssuer(enc, o.issuer)
+			recordSealIssuer(enc, issuer)
 		}
 	}
-	o.scanOutputArray(root.Get("response.output"))
+	scanOutputSeals(root.Get("response.output"), issuer)
+	scanOutputSeals(root.Get("output"), issuer)
 }
 
-func (o *sealObserver) scanOutputArray(arr gjson.Result) {
+func scanOutputSeals(arr gjson.Result, issuer string) {
 	if !arr.IsArray() {
 		return
 	}
 	arr.ForEach(func(_, it gjson.Result) bool {
 		if it.Get("type").String() == "reasoning" {
 			if enc := it.Get("encrypted_content").String(); enc != "" {
-				recordSealIssuer(enc, o.issuer)
+				recordSealIssuer(enc, issuer)
 			}
 		}
 		return true
