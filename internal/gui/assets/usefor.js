@@ -27,11 +27,11 @@ const said = () => ({ ...prefs, ...state?.settings, useForHidden: prefs?.useForH
 const picksOf = (s) => s.useForChosen ? s.useFor || [] : [];
 const pageName = (v) => {
   const b = $(`#nav button[data-view="${v}"]`);
-  return (b?.querySelector("span[data-t]") || b?.querySelector("span"))?.textContent || v;
+  return (b?.querySelector(":scope > span[data-t]") || b?.querySelector(":scope > span"))?.textContent || v;
 };
 
 async function post(path, body) {
-  const s = await api(path, body);
+  const s = await writingPrefs(api(path, body));
   prefs = s;
   if (state) state.settings = { ...state.settings, useFor: s.useFor, useForChosen: s.useForChosen, useForShown: s.useForShown, useForHintOff: s.useForHintOff };
   window.bootPrefs = { ...window.bootPrefs, useForAsk: false, useForHidden: s.useForHidden, useForBack: s.useForBack };
@@ -112,7 +112,7 @@ window.useForSheet = async function (from) {
     b.classList.add("busy");
     try {
       await post("usefor", { goals });
-      closeModal();
+      if (confirmAsk === ed) closeConfirmAsk();
     } catch (err) {
       answered = false;
       statusErr(err);
@@ -124,21 +124,16 @@ window.useForSheet = async function (from) {
   ok.onclick = () => send(GOALS.map((g) => g.id).filter((id) => on.has(id)), ok);
   bar.append(el("span", "grow"), all, ok);
   ed.append(bar);
+  // Give this sheet the backdrop and Escape. Otherwise a click outside
+  // cancels a provider edit even when Providers has never opened.
+  confirmAsk = ed;
   openModal(ed);
   ok.focus(NO_SCROLL);
-  // Escape puts it away, as the scrim does
-  const esc = (e) => {
-    if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || !ed.isConnected) return;
-    e.preventDefault();
-    closeModal();
-  };
-  document.addEventListener("keydown", esc);
   // closed without an answer: a new user isn't asked again (Settings ›
   // General has it); a user from before keeps the offer until its ×
   const seen = new MutationObserver(() => {
     if (ed.isConnected && !$("#modal").hidden && !$("#modal").classList.contains("out")) return;
     seen.disconnect();
-    document.removeEventListener("keydown", esc);
     if (!answered && from === "new") post("usefor/hint", {}).catch(() => {});
   });
   seen.observe($("#modal"), { attributes: true, childList: true, subtree: true });

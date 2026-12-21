@@ -635,9 +635,9 @@ func (s *Server) refitOverCap(ctx context.Context, p provider.Provider, to provi
 			return overCap(res, b, p, reqSize, capVal, historyImagesCount(to, fitBody, fitProv), page), nil
 		}
 		if left > 0 {
-			log.Printf("%s refused a request of %s (HTTP %d: %s); asking again with the %d oldest images left out (%s)", p.Name, mb(sent), res.StatusCode, provider.APIError(b, ""), left, mb(len(fitted)))
+			log.Printf("%s refused a request of %s (HTTP %d: %s); asking again with the %d oldest images left out (%s)", p.Name, mb(sent), res.StatusCode, p.MaskError(provider.APIError(b, "")), left, mb(len(fitted)))
 		} else {
-			log.Printf("%s refused a request of %s (HTTP %d: %s); asking again with fitted images (%s)", p.Name, mb(sent), res.StatusCode, provider.APIError(b, ""), mb(len(fitted)))
+			log.Printf("%s refused a request of %s (HTTP %d: %s); asking again with fitted images (%s)", p.Name, mb(sent), res.StatusCode, p.MaskError(provider.APIError(b, "")), mb(len(fitted)))
 		}
 		res.Body.Close()
 		cur = fitted

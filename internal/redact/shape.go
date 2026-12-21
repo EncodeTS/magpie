@@ -171,11 +171,26 @@ func shapeOf(kind, v string) (string, bool) {
 	return f, f != v
 }
 
+func (o Options) shapeOf(kind, v string) (string, bool) {
+	if o.pluginPersonalKind(kind) {
+		return "", false
+	}
+	return shapeOf(kind, v)
+}
+
 // shaped is put for Options.Shape: v as a made-up key of its form where it
 // may go as one, else as its placeholder.
 func shaped(kind, v string) string {
+	return shapedWith(shapeOf, kind, v)
+}
+
+func (o Options) shaped(kind, v string) string {
+	return shapedWith(o.shapeOf, kind, v)
+}
+
+func shapedWith(shape func(string, string) (string, bool), kind, v string) string {
 	name, k := splitName(v)
-	f, ok := shapeOf(kind, k)
+	f, ok := shape(kind, k)
 	if !ok {
 		return placeholder(kind, v)
 	}
@@ -183,6 +198,10 @@ func shaped(kind, v string) string {
 	have, taken := values[f]
 	if !taken {
 		makeRoom()
+		// k is a cut of the value (splitName), the value a cut of the
+		// string it was found in: a clone is kept, so the whole decoded
+		// string is not held for as long as the key is (#9996)
+		k = strings.Clone(k)
 		values[f] = k
 		kinds[kind] = true
 		shapes[f] = kind
@@ -539,6 +558,10 @@ func ipStandIn(v string) (string, bool) {
 		return "", false
 	}
 	makeRoom()
+	// v is a cut of the string it was found in (apply): a clone is kept,
+	// so the whole decoded string is not held for as long as the
+	// stand-in is (#9996)
+	v = strings.Clone(v)
 	values[free] = v
 	kinds["IP"] = true
 	shapes[free] = "IP"
@@ -569,6 +592,10 @@ func standIn(put func(kind, v string) string) func(kind, v string) string {
 		have, taken := values[f]
 		if !taken {
 			makeRoom()
+			// v is a cut of the string it was found in (apply): a clone
+			// is kept, so the whole decoded string is not held for as
+			// long as the name is (#9996)
+			v = strings.Clone(v)
 			values[f] = v
 			kinds[kind] = true
 			shapes[f] = kind

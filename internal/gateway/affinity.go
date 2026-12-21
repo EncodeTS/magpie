@@ -245,16 +245,26 @@ var sticksSaving sync.Mutex
 // file is written: what is answered meanwhile goes in the same write, so a
 // gateway answering many requests a second writes it once in a while, not
 // once a request (up to 512 conversations marshalled, written and renamed
-// on every answer, each after the last). A crash loses the last moment's;
-// flushSticks, as the gateway ends, loses nothing. In a test binary it is
-// 0, the file written at once, as it was: a write left waiting would
-// outlive the test and write into its temp folder as it is removed.
+// on every answer, each after the last). A crash loses the last
+// sticksWindow's; flushSticks, as the gateway ends, loses nothing. In a
+// test binary it is 0, the file written at once, as it was: a write left
+// waiting would outlive the test and write into its temp folder as it is
+// removed.
 var sticksFlushAfter = func() time.Duration {
 	if testing.Testing() {
 		return 0
 	}
-	return 2 * time.Second
+	return sticksWindow
 }()
+
+// sticksWindow is sticksFlushAfter outside a test binary. Every answer
+// moves its conversation's time, so a busy gateway has a write waiting
+// always, and the window is how often the whole file is written: at two
+// seconds, a gateway keeping 812 KB of conversations wrote it 30 times a
+// minute, about 24 MB (abcd___1 on Discord: 303 GB written in 17 days).
+// A conversation answered in the last minute before a crash may go to
+// another key after the restart: one cache built again, not lost answers.
+const sticksWindow = time.Minute
 
 // sticksFlush is the write noteSticks has waiting, for the file at path.
 var sticksFlush struct {
@@ -1681,8 +1691,11 @@ func unanswered(key string, c candidate) {
 // under a different Azure OpenAI resource; masking may replace Azure with ***.
 // OpenAI-compatible Responses relays also reject foreign reasoning with
 // "invalid encrypted reasoning" (#10206) or "encrypted reasoning was created
-// for a different account or provider" (#10212).
-var foreignReasoning = lazyre.New(`(?i)invalid_encrypted_content|invalid[ _]encrypted[ _](summary|content|reasoning)|encrypted[ _]content.{0,80}could not be (verified|decrypted)|could not (decrypt|verify).{0,40}encrypted[ _]content|encrypted[ _]reasoning.{0,80}created[ _]for[ _]a[ _]different[ _](account|provider|organization)|could not (decode|decrypt).{0,20}compaction[ _]blob|requested[ _]item.{0,80}created[ _]under[ _]a[ _]different[ _](azure|\*\*\*)[ _]openai[ _]resource`)
+// for a different account or provider" (#10212). Mistral, which seals
+// none of its own, refuses every seal: "Reasoning items with
+// encrypted_content are not supported" (jtbbtnt54249 on X); its own API is
+// sent none (mistralPlainReasoning), a relay in front of it is asked again.
+var foreignReasoning = lazyre.New(`(?i)invalid_encrypted_content|reasoning[ _]items[ _]with[ _]encrypted[ _]content[ _]are[ _]not[ _]supported|invalid[ _]encrypted[ _](summary|content|reasoning)|encrypted[ _]content.{0,80}could not be (verified|decrypted)|could not (decrypt|verify).{0,40}encrypted[ _]content|encrypted[ _]reasoning.{0,80}created[ _]for[ _]a[ _]different[ _](account|provider|organization)|could not (decode|decrypt).{0,20}compaction[ _]blob|requested[ _]item.{0,80}created[ _]under[ _]a[ _]different[ _](azure|\*\*\*)[ _]openai[ _]resource`)
 
 // refusedSeals remembers, per conversation and the key or account that
 // refused it, what another one sealed: its reasoning, and the sealed copy
@@ -2256,7 +2269,7 @@ func withoutKinds(body []byte, kinds ...string) ([]byte, bool) {
 // first sealed; a moment's wait costs far less. Strict needs none of it:
 // its one is the last left, asked again as the last one is.
 func keptAgain(aff *Affinity, c candidate, hw *holdWriter, asked bool) (time.Duration, bool) {
-	if asked || aff == nil || !aff.Kept || aff.Why == "strict" || c.rest != aff.Last || c.p.RetryInPlaceOff {
+	if asked || aff == nil || !aff.Kept || aff.Why == "strict" || c.rest != aff.Last || c.retryInPlaceOff() {
 		return 0, false
 	}
 	if !hw.failed() || hw.turnedAway || hw.refused || hw.code() == http.StatusTooManyRequests || !busy(hw.code(), hw.errBody()) {
