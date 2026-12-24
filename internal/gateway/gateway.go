@@ -9112,7 +9112,11 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 	// tool schemas whose $refs loop where Vertex AI turns the request
 	// away, broken (ref_loops.go, #9463)
 	body = googleToolRefLoops(to, body)
-	body = geminiTypes(body, copilotGemini(p, body))
+	// a Remote magpie shapes schemas for its own upstream provider (e.g.
+	// Copilot's Gemini keeps unions untyped, while Vertex requires a type, #11152)
+	if !p.IsRemoteMagpie() {
+		body = geminiTypes(body, copilotGemini(p, body))
+	}
 	body = kimiLockedSampling(p, to, body)
 	body = clinePin(p, to, body)
 	// the upstream provider the user picked for the model at OpenRouter

@@ -126,32 +126,6 @@ func shapeForGemini(s map[string]any, root bool, top map[string]any) bool {
 		changed = true
 	}
 
-	// an array with no items: Vertex behind Copilot turns it away, and the
-	// untyped items are typed after (geminiTypes)
-	if s["type"] == "array" && s["items"] == nil {
-		s["items"] = map[string]any{}
-		changed = true
-	}
-
-	// an enum on an array belongs to its items
-	if _, has := s["enum"]; has && s["type"] == "array" {
-		if es, ok := s["enum"].([]any); ok && allStrings(es) {
-			items, _ := s["items"].(map[string]any)
-			if items == nil && s["items"] == nil {
-				items = map[string]any{"type": "string"}
-				s["items"] = items
-			}
-			if items != nil && items["enum"] == nil && (items["type"] == nil || items["type"] == "string") {
-				items["enum"] = es
-				if items["type"] == nil {
-					items["type"] = "string"
-				}
-			}
-		}
-		delete(s, "enum")
-		changed = true
-	}
-
 	// a union
 	if alts, ok := s["oneOf"].([]any); ok && root {
 		flattenRootUnion(s, "oneOf", alts)
@@ -165,6 +139,41 @@ func shapeForGemini(s map[string]any, root bool, top map[string]any) bool {
 		}
 	}
 
+	// Array-level enum and bare-array items fixes run after union folding so a
+	// nullable array arriving with a sibling type beside anyOf / oneOf has its
+	// outer type stripped first instead of gaining an orphaned items sibling
+	// (#11152). singleType also covers JSON Schema type lists like
+	// ["array", "null"] (#9674).
+	if s["anyOf"] == nil && s["oneOf"] == nil && singleType(s["type"]) == "array" {
+		// an enum on an array belongs to its items
+		if _, has := s["enum"]; has {
+			if es, ok := s["enum"].([]any); ok && allStrings(es) {
+				items, _ := s["items"].(map[string]any)
+				if items == nil && s["items"] == nil {
+					items = map[string]any{"type": "string"}
+					s["items"] = items
+				}
+				if items != nil && items["enum"] == nil {
+					it := singleType(items["type"])
+					if items["type"] == nil || it == "string" {
+						items["enum"] = es
+						if items["type"] == nil {
+							items["type"] = "string"
+						}
+					}
+				}
+			}
+			delete(s, "enum")
+			changed = true
+		}
+		// an array with no items: Vertex behind Copilot turns it away, and the
+		// untyped items are typed after (geminiTypes)
+		if s["items"] == nil {
+			s["items"] = map[string]any{}
+			changed = true
+		}
+	}
+
 	if s["type"] == "object" {
 		if _, has := s["properties"]; !has {
 			s["properties"] = map[string]any{}
@@ -172,6 +181,36 @@ func shapeForGemini(s map[string]any, root bool, top map[string]any) bool {
 		}
 	}
 	return changed
+}
+
+// singleType resolves one non-null JSON Schema type from either a string
+// ("array") or a nullable type list (["array", "null"]); "" otherwise.
+func singleType(v any) string {
+	if s, ok := v.(string); ok {
+		if s == "null" {
+			return ""
+		}
+		return s
+	}
+	list, ok := v.([]any)
+	if !ok {
+		return ""
+	}
+	found := ""
+	for _, elem := range list {
+		s, ok := elem.(string)
+		if !ok {
+			return ""
+		}
+		if s == "null" {
+			continue
+		}
+		if found != "" && found != s {
+			return ""
+		}
+		found = s
+	}
+	return found
 }
 
 func allStrings(es []any) bool {
