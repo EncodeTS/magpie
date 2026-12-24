@@ -34,7 +34,7 @@ const (
 )
 
 // artifactAPICalls are the page runtime's POSTs, under <page>/_api/.
-var artifactAPICalls = []string{"db", "publish", "meta", "upload", "assets", "sample", "comments"}
+var artifactAPICalls = []string{"db", "publish", "meta", "search", "upload", "assets", "sample", "comments", "reads", "session", "endpoints", "server"}
 
 // artifactAPICall: r is a page's call into its runtime's API, which
 // corsGuard lets through from Origin: null, as artifactPageRead lets its
@@ -256,7 +256,7 @@ func (s *Server) artifactEvents(w http.ResponseWriter, r *http.Request) {
 				}
 				newest = c.Version
 				line = fmt.Sprintf("data: {\"version\":%d}\n\n", c.Version)
-			case c.Comments:
+			case c.Comments, c.Link:
 				// the shell's (artifactShellEvents), not the page's
 				continue
 			case c.Paths == nil:

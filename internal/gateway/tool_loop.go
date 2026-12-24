@@ -55,11 +55,11 @@ const toolLoopWho = "Tool loop stopped"
 
 // toolResultMarks are what each API's tool result is written with, for a
 // body with fewer than toolLoopRepeats of them to be let by unparsed.
-var toolResultMarks = map[provider.Protocol][][]byte{
-	provider.Responses: {[]byte(`_output"`)}, // function_call_output, custom_tool_call_output, …
-	provider.Chat:      {[]byte(`"tool_call_id"`)},
-	provider.Anthropic: {[]byte(`"tool_result"`)},
-	provider.Gemini:    {[]byte(`"functionResponse"`), []byte(`"function_response"`)},
+var toolResultMarks = map[provider.Protocol][]string{
+	provider.Responses: {`_output"`}, // function_call_output, custom_tool_call_output, …
+	provider.Chat:      {`"tool_call_id"`},
+	provider.Anthropic: {`"tool_result"`},
+	provider.Gemini:    {`"functionResponse"`, `"function_response"`},
 }
 
 // toolLoopGuard is body as r goes on, with the model told of the tool
@@ -82,6 +82,7 @@ func (s *Server) toolLoopGuard(w http.ResponseWriter, r *http.Request, from prov
 		// model was told first
 	}
 	why := loop.why()
+	req.toMagpie = magpieAsks(r)
 	s.answeredHere(r, from, body, toolLoopWho, why, func() {
 		writeLocalText(w, from, req, loop.notice(conversationLang(from, body)))
 	})
@@ -118,7 +119,7 @@ func loopIn(from provider.Protocol, body []byte) (_ *Request, _ toolLoop, ok boo
 func mayLoop(from provider.Protocol, body []byte) bool {
 	n := 0
 	for _, m := range toolResultMarks[from] {
-		n += bytes.Count(body, m)
+		n += bodyCount(body, m, toolLoopRepeats-n)
 	}
 	return n >= toolLoopRepeats
 }

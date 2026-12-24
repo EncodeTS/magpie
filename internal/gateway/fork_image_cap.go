@@ -167,7 +167,7 @@ func markLatestUserImages(msgs []Message) {
 	}
 }
 
-func extractChatImageProvenance(msgs []map[string]any) *imageProvenance {
+func extractChatImageProvenance(msgs any) *imageProvenance {
 	var roles []imageOrigin
 	sawTagged := false
 	var walk func(v any, depth int)
@@ -176,6 +176,15 @@ func extractChatImageProvenance(msgs []map[string]any) *imageProvenance {
 			return
 		}
 		switch x := v.(type) {
+		case *chatItem:
+			if x == nil {
+				return
+			}
+			for _, pt := range x.parts {
+				if pt.media != nil {
+					walk(pt.media, depth+1)
+				}
+			}
 		case map[string]any:
 			if t, _ := x["type"].(string); t == "image_url" || t == "input_image" {
 				role := imgOriginHistory
@@ -202,9 +211,7 @@ func extractChatImageProvenance(msgs []map[string]any) *imageProvenance {
 			}
 		}
 	}
-	for _, m := range msgs {
-		walk(m, 0)
-	}
+	walk(msgs, 0)
 	if !sawTagged {
 		return nil
 	}

@@ -760,7 +760,7 @@ var sealedWalk = inputItems
 // mayBeAgentMessage says raw, an input item, holds agent_message as it is
 // or a \u escape that could write one of its characters (mayEscapeASCII).
 func mayBeAgentMessage(raw []byte) bool {
-	return bytes.Contains(raw, agentMessageBytes) || mayEscapeASCII(raw)
+	return bodyHasBytes(raw, agentMessageBytes) || mayEscapeASCII(raw)
 }
 
 var agentMessageBytes = []byte("agent_message")
@@ -800,11 +800,11 @@ func sealedAgentItem(raw []byte) bool {
 // nothing to do. An item whose header says neither is taken as a task.
 func withoutSealedMessages(body []byte) ([]byte, bool) {
 	var q map[string]json.RawMessage
-	if json.Unmarshal(body, &q) != nil {
+	if decodeJSONView(body, &q) != nil {
 		return body, false
 	}
 	var items []json.RawMessage
-	if json.Unmarshal(q["input"], &items) != nil {
+	if decodePart(q["input"], &items, shareRaw) != nil {
 		return body, false
 	}
 	changed := false
@@ -895,9 +895,13 @@ func withoutSealedAgentMessage(raw []byte, strip func(string) bool) ([]byte, boo
 // auth_mode) spends no account the key's list governs, and is the one
 // allowance. A key held to some models alone (#882) still compacts as
 // it always did, its holds asked on /responses where its turns go.
+//
+// One held by its agent alone (HeldToAgent) is only where that names
+// Codex's accounts: a relay kept to other agents says nothing of the
+// sign-in.
 func compactSigninHeld(r *http.Request, model string, on *provider.Provider) (access.Identity, bool) {
-	who, held := accountHolds(r)
-	if !held || provider.CodexAPIKeySignedIn() {
+	who := access.Caller(r.Context())
+	if !accountHoldsOn(r, "codex") || provider.CodexAPIKeySignedIn() {
 		return who, false
 	}
 	if on != nil {
@@ -917,7 +921,13 @@ func compactSigninHeld(r *http.Request, model string, on *provider.Provider) (ac
 // native compaction has no other route — the encrypted history in the
 // request is bound to that account — so the message says the two ways
 // out, not the accounts alone.
+//
+// Held by the agent asking alone, no key is named: it is told what its
+// turns are (agentAccountsError).
 func compactHeldError(who access.Identity, model string) string {
+	if who.AgentOnly() {
+		return fmt.Sprintf("Native compaction for %s goes through the account Codex is signed in to, and has no other route. %s", model, agentAccountsError(who, "codex/"+model))
+	}
 	return fmt.Sprintf("Native compaction for %s goes through the account Codex is signed in to, which the gateway key %q may not use; it may use %s. Native compaction has no other route: add the signed-in account to the key in magpie's Gateway page, or use one of magpie's models, whose compaction goes through a compaction_trigger on /responses and the key's accounts.",
 		model, who.KeyName, keyAccountNames(who))
 }
@@ -926,6 +936,9 @@ func compactHeldError(who access.Identity, model string) string {
 // writer, another of Codex's accounts, which only it can read (#2727).
 func sealedCompactHeldError(who access.Identity, model string, writer *provider.Provider) string {
 	shown := writer.AccountShown(writer.Account.User) // as the user named it
+	if who.AgentOnly() {
+		return fmt.Sprintf("This conversation's native compaction for %s was sealed by %s, and only that account can read it. %s Or start a new conversation.", model, shown, agentAccountsError(who, "codex/"+model))
+	}
 	return fmt.Sprintf("This conversation's native compaction for %s was sealed by %s, and only that account can read it; the gateway key %q may not use it; it may use %s. Add %s to the key in magpie's Gateway page, or start a new conversation.",
 		model, shown, who.KeyName, keyAccountNames(who), shown)
 }
@@ -949,8 +962,9 @@ func compactOn(r *http.Request, model string) *provider.Provider {
 		return nil
 	}
 	others := p.AlsoOn()
-	// one whose sign-in its vendor revoked is the last asked (#1793)
-	revoked := func(o provider.Provider) bool { return provider.SignInMarked(o.Account) }
+	// one whose sign-in its vendor revoked is the last asked (#1793), as
+	// is one signed out otherwise, its refresh refused (signed_out.go)
+	revoked := provider.SignedOut()
 	// one held at its usage cap after those that aren't: the compact is
 	// refused at its cap (compactCapped), not spent past it
 	now := time.Now()
@@ -1001,7 +1015,7 @@ func (s *Server) compactCapped(ctx context.Context, on *provider.Provider, model
 		return "", time.Time{}, false
 	}
 	c.capped = h
-	ws := barredOf([]candidate{c}, c.p, false, provider.Responses, nil)
+	ws := toldTo(withKey(ctx), barredOf([]candidate{c}, c.p, false, provider.Responses, nil))
 	if cp, ok := checkpointOf(body); ok && sealed {
 		msg, back := checkpointCappedError(model, cp, ws, now)
 		return msg, back, true
@@ -1279,6 +1293,17 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 		// the thread (#7793); keep only the tiers the backend takes,
 		// matching provider.codexBody on /v1/responses
 		body = codexTierTakenOut(body)
+	}
+	// a turn Codex asked on another model, a routing group's name say, and
+	// magpie put on this one: its metadata names the model that goes, as
+	// on an account's. One on the model Codex asked for goes as it came.
+	moved := ""
+	if base == provider.CodexBase {
+		if strings.HasPrefix(rest, "/images/") {
+			moved = modelOf(body) // for a chat on one of magpie's names
+		} else if asked, sent := codexAskedOf(r.Context()), modelOf(body); asked != "" && asked != sent {
+			moved, body = sent, withTurnModel(body, sent)
+		}
 	}
 	// Codex's own drawing, which asks size "auto" every time, is asked at
 	// the resolution Settings set (codexAskedTier); untiered is the call
@@ -1573,6 +1598,7 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 				return
 			}
 			copyHeaders(req.Header, r.Header)
+			provider.CodexTurnModelHeader(req.Header, rest, moved)
 			// Orca's Codex as the Codex TUI, when the user asked for it
 			orcaAsTUI(req.Header)
 			if on != nil {
@@ -1803,12 +1829,13 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 			// (the most the user set a limit rests it: its account's, or
 			// the Codex subscription's for Codex's own sign-in, #1421)
 			var most time.Duration
+			onlySpent := false
 			if on != nil {
-				most = on.LimitRestMost()
+				most, onlySpent = on.LimitRestMost(), on.RestsOnlySpent()
 			} else if p, err := provider.Find("codex"); err == nil {
-				most = p.LimitRestMost()
+				most, onlySpent = p.LimitRestMost(), p.RestsOnlySpent()
 			}
-			noteCodexHold(holdKey, res.StatusCode, res.Header, msg, relayOnCredits(on), most)
+			noteCodexHold(holdKey, res.StatusCode, res.Header, msg, relayOnCredits(on), onlySpent, most)
 			if codexBusy(res.StatusCode, msg) {
 				restOver(res.StatusCode, res.Header, msg)
 			}
@@ -1991,7 +2018,8 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 		call.Fallback = strings.TrimSuffix(call.Fallback, "; ")
 	}
 	call.TTFT, call.FirstText = first.ms()
-	uu.add(sniff.usage())
+	// the ChatGPT backend's own reply: no plugin's marks to believe
+	uu.add(sniff.usage().saidBy(provider.Provider{ID: "openai"}))
 	call.FirstReasoning = first.reasonedFrom(start, nt.sentAt(began), uu.Reasoning)
 	call.ReasoningHidden = first.hidesReasoning(provider.Responses, uu.Reasoning)
 	uu.Tier = servedTierAt(provider.HostOf(base), uu.Tier)
@@ -2224,13 +2252,20 @@ func handedOnOf(r *http.Request) *keptAlive {
 // them: a request handed on to the fallbacks (codexFallBack) after the
 // account was asked as often as it is asked.
 func fallbacksOnly(cands []candidate, pl planned, id, model string) ([]candidate, planned) {
-	own := func(c candidate) bool { return c.p.ID == id && c.model == model }
+	return candsWithout(cands, pl, func(c candidate) bool { return c.p.ID == id && c.model == model })
+}
+
+// candsWithout is cands and pl without the candidates own reports, each
+// list of the plan kept in step with its weights.
+func candsWithout(cands []candidate, pl planned, own func(candidate) bool) ([]candidate, planned) {
 	var kept []candidate
 	var order []Weighed
 	for i, c := range cands {
 		if !own(c) {
 			kept = append(kept, c)
-			order = append(order, pl.order[i])
+			if i < len(pl.order) {
+				order = append(order, pl.order[i])
+			}
 		}
 	}
 	cands, pl.order = kept, order
@@ -2341,15 +2376,18 @@ var agentMessageRefused = lazyre.New(`(?i)unsupported input item\s*:?\s*["']?age
 // the model can read, is turned into a message.
 func withoutAgentMessages(body []byte) ([]byte, bool) {
 	var q map[string]json.RawMessage
-	if json.Unmarshal(body, &q) != nil {
+	if decodeJSONView(body, &q) != nil {
 		return body, false
 	}
 	var items []json.RawMessage
-	if json.Unmarshal(q["input"], &items) != nil {
+	if decodePart(q["input"], &items, shareRaw) != nil {
 		return body, false
 	}
 	changed := false
 	for i, raw := range items {
+		if !bodyHas(raw, "agent_message") && !mayEscapeASCII(raw) {
+			continue
+		}
 		var item map[string]any
 		if json.Unmarshal(raw, &item) != nil {
 			continue
@@ -2432,11 +2470,11 @@ func agentMessageAsUser(item map[string]any) (map[string]any, bool) {
 // the turn keeps what came before.
 func withoutItem(body []byte, id string) ([]byte, bool) {
 	var q map[string]json.RawMessage
-	if json.Unmarshal(body, &q) != nil {
+	if decodeJSONView(body, &q) != nil {
 		return nil, false
 	}
 	var items []json.RawMessage
-	if json.Unmarshal(q["input"], &items) != nil {
+	if decodePart(q["input"], &items, shareRaw) != nil {
 		return nil, false
 	}
 	kept, found := items[:0:0], false
@@ -2446,7 +2484,7 @@ func withoutItem(body []byte, id string) ([]byte, bool) {
 			Type      string `json:"type"`
 			Encrypted string `json:"encrypted_content"`
 		}
-		if json.Unmarshal(it, &t) == nil && t.ID == id {
+		if decodePart(it, &t, shareRaw) == nil && t.ID == id {
 			found = true
 			if t.Type == "compaction" {
 				if msg, ours := codexsummary.Message(t.Encrypted); ours && msg != nil {
@@ -3022,6 +3060,23 @@ func codexMerged(own []any, cached, audio bool) []any {
 			}
 		}
 	}
+	// a model the user typed in that the list hides, as ChatGPT hides
+	// gpt-5.6-sol while it retires it, is shown: Codex offers no hidden
+	// one, and by magpie's id beside it it would lose the entry's own
+	// instructions, tool search and limits (sleepy_bin_cat on X). All else
+	// of the entry stays, the upgrade it names too, which Codex asks about
+	// once and moves nobody by itself. Every other hidden one stays hidden.
+	// Codex's last list has the entry as it was handed it: hidden again
+	// once the user took the model out.
+	see := codexVisibility(cached)
+	for _, m := range own {
+		if o, ok := m.(map[string]any); ok {
+			slug, _ := o["slug"].(string)
+			if v, _ := o["visibility"].(string); v != see(slug, v) {
+				o["visibility"] = see(slug, v)
+			}
+		}
+	}
 	// the windows the user set on the codex provider, as /v1/models says
 	// them (#674); a cached entry, which keeps what magpie handed Codex
 	// last, takes the account's own list's back when none is set
@@ -3158,6 +3213,28 @@ func codexMerged(own []any, cached, audio bool) []any {
 	return all
 }
 
+// codexVisibility is the visibility magpie hands Codex a model of its own
+// with, given the one its entry has: a hidden one the user typed in is
+// listed (provider.CodexTyped). cached is for an entry read from Codex's
+// last list, which has it as magpie handed it: listed there, hidden by the
+// backend and not typed now, it is hidden again.
+func codexVisibility(cached bool) func(slug, was string) string {
+	typed := provider.CodexTyped()
+	var hides []string
+	if cached {
+		hides = provider.CodexHides()
+	}
+	return func(slug, was string) string {
+		switch {
+		case was == "hide" && typed[slug]:
+			return "list"
+		case was == "list" && !typed[slug] && slices.Contains(hides, slug):
+			return "hide"
+		}
+		return was
+	}
+}
+
 // modelsEtag is the X-Models-Etag of a backend reply as Codex should read
 // it: with magpie's models in it, as the list's own ETag has them, so a
 // change to either has Codex ask for the list again.
@@ -3246,7 +3323,7 @@ func codexInputAs(body []byte, magpieModel, native bool) (_ []byte, compact bool
 		return body, false
 	}
 	var q map[string]json.RawMessage
-	if json.Unmarshal(body, &q) != nil {
+	if decodeJSONView(body, &q) != nil {
 		return body, false
 	}
 	var items []map[string]any
@@ -3376,7 +3453,26 @@ func codexInputItemChanges(it []byte, magpieModel, native bool) bool {
 
 // turnMetadataHeader is where Codex says what a request is for, as it does
 // in client_metadata's x-codex-turn-metadata too.
-const turnMetadataHeader = "X-Codex-Turn-Metadata"
+const turnMetadataHeader = provider.CodexTurnMetadata
+
+// withTurnModel is body, a Codex request, with the turn's metadata in its
+// client_metadata naming model (provider.CodexTurnModel), every other byte
+// as it was.
+func withTurnModel(body []byte, model string) []byte {
+	meta := topGet(body, "client_metadata").Get("x-codex-turn-metadata")
+	if meta.Type != gjson.String || meta.Index <= 0 {
+		return body
+	}
+	to := provider.CodexTurnModel(meta.Str, model)
+	if to == meta.Str {
+		return body
+	}
+	raw, err := marshalPlain(to)
+	if err != nil {
+		return body
+	}
+	return slices.Concat(body[:meta.Index], raw, body[meta.Index+len(meta.Raw):])
+}
 
 // localCompactionTurn is Codex's turn metadata for a compaction magpie
 // summarises itself, as Codex says it of the summary it asks a provider
@@ -3497,15 +3593,15 @@ func withoutBareReasoning(body []byte) []byte {
 		return body
 	}
 	var q map[string]json.RawMessage
-	if json.Unmarshal(body, &q) != nil {
+	if decodeJSONView(body, &q) != nil {
 		return body
 	}
 	var store bool
-	if json.Unmarshal(q["store"], &store) == nil && store {
+	if decodePart(q["store"], &store, shareRaw) == nil && store {
 		return body
 	}
 	var items []json.RawMessage
-	if json.Unmarshal(q["input"], &items) != nil {
+	if decodePart(q["input"], &items, shareRaw) != nil {
 		return body
 	}
 	kept := items[:0:0]
@@ -3514,7 +3610,7 @@ func withoutBareReasoning(body []byte) []byte {
 			Type string `json:"type"`
 			Enc  string `json:"encrypted_content"`
 		}
-		if json.Unmarshal(it, &t) == nil && t.Type == "reasoning" && t.Enc == "" {
+		if decodePart(it, &t, shareRaw) == nil && t.Type == "reasoning" && t.Enc == "" {
 			continue
 		}
 		kept = append(kept, it)
@@ -3651,11 +3747,11 @@ func withoutReasoningText(body []byte) []byte {
 		return body
 	}
 	var q map[string]json.RawMessage
-	if json.Unmarshal(body, &q) != nil {
+	if decodeJSONView(body, &q) != nil {
 		return body
 	}
 	var items []json.RawMessage
-	if json.Unmarshal(q["input"], &items) != nil {
+	if decodePart(q["input"], &items, shareRaw) != nil {
 		return body
 	}
 	kept := items[:0:0]
@@ -3664,7 +3760,7 @@ func withoutReasoningText(body []byte) []byte {
 			Type    string            `json:"type"`
 			Content []json.RawMessage `json:"content"`
 		}
-		if json.Unmarshal(it, &t) == nil && t.Type == "reasoning" && len(t.Content) > 0 {
+		if decodePart(it, &t, shareRaw) == nil && t.Type == "reasoning" && len(t.Content) > 0 {
 			continue
 		}
 		kept = append(kept, it)
@@ -3822,22 +3918,22 @@ func callItemIDs(body []byte) []byte {
 		return body
 	}
 	var q map[string]json.RawMessage
-	if json.Unmarshal(body, &q) != nil {
+	if decodeJSONView(body, &q) != nil {
 		return body
 	}
 	var items []json.RawMessage
-	if json.Unmarshal(q["input"], &items) != nil {
+	if decodePart(q["input"], &items, shareRaw) != nil {
 		return body
 	}
 	changed := false
 	for i, raw := range items {
 		var it map[string]json.RawMessage
 		var typ, id string
-		if json.Unmarshal(raw, &it) != nil || json.Unmarshal(it["type"], &typ) != nil {
+		if decodePart(raw, &it, shareRaw) != nil || decodePart(it["type"], &typ, shareRaw) != nil {
 			continue
 		}
 		prefix := openaiItemPrefix[typ]
-		if prefix == "" || json.Unmarshal(it["id"], &id) != nil || id == "" || strings.HasPrefix(id, prefix) {
+		if prefix == "" || decodePart(it["id"], &id, shareRaw) != nil || id == "" || strings.HasPrefix(id, prefix) {
 			continue
 		}
 		if _, rest, ok := strings.Cut(id, "_"); ok && rest != "" {
@@ -4022,11 +4118,11 @@ func plainItemIDs(body []byte) []byte {
 		return body
 	}
 	var q map[string]json.RawMessage
-	if json.Unmarshal(body, &q) != nil {
+	if decodeJSONView(body, &q) != nil {
 		return body
 	}
 	var items []json.RawMessage
-	if json.Unmarshal(q["input"], &items) != nil {
+	if decodePart(q["input"], &items, shareRaw) != nil {
 		return body
 	}
 	changed := false
@@ -4034,7 +4130,7 @@ func plainItemIDs(body []byte) []byte {
 	for _, raw := range items {
 		var it map[string]json.RawMessage
 		var typ, id string
-		if json.Unmarshal(raw, &it) != nil || json.Unmarshal(it["id"], &id) != nil || id == "" ||
+		if decodePart(raw, &it, shareRaw) != nil || decodePart(it["id"], &id, shareRaw) != nil || id == "" ||
 			len(id) <= itemIDCap && safeIDChars.MatchString(id) {
 			kept = append(kept, raw)
 			continue
@@ -4042,7 +4138,7 @@ func plainItemIDs(body []byte) []byte {
 		changed = true
 		// another vendor's reasoning goes; the vendor's own, only too
 		// long, stays with its seal
-		if json.Unmarshal(it["type"], &typ) == nil && typ == "reasoning" && !safeIDChars.MatchString(id) {
+		if decodePart(it["type"], &typ, shareRaw) == nil && typ == "reasoning" && !safeIDChars.MatchString(id) {
 			continue
 		}
 		switch {
@@ -4085,18 +4181,18 @@ func boundCallIDs(body []byte) []byte {
 		return body
 	}
 	var q map[string]json.RawMessage
-	if json.Unmarshal(body, &q) != nil {
+	if decodeJSONView(body, &q) != nil {
 		return body
 	}
 	var items []json.RawMessage
-	if json.Unmarshal(q["input"], &items) != nil {
+	if decodePart(q["input"], &items, shareRaw) != nil {
 		return body
 	}
 	changed := false
 	for i, raw := range items {
 		var it map[string]json.RawMessage
 		var id string
-		if json.Unmarshal(raw, &it) != nil || json.Unmarshal(it["call_id"], &id) != nil {
+		if decodePart(raw, &it, shareRaw) != nil || decodePart(it["call_id"], &id, shareRaw) != nil {
 			continue
 		}
 		b := provider.BoundCallID(id)
@@ -4327,11 +4423,11 @@ func developerItemsAsSystem(body []byte) []byte {
 		return body
 	}
 	var q map[string]json.RawMessage
-	if json.Unmarshal(body, &q) != nil {
+	if decodeJSONView(body, &q) != nil {
 		return body
 	}
 	var items []json.RawMessage
-	if json.Unmarshal(q["input"], &items) != nil {
+	if decodePart(q["input"], &items, shareRaw) != nil {
 		return body
 	}
 	changed := false
@@ -4833,7 +4929,7 @@ func compactFailure(body []byte, rec *recorder) (who, msg string) {
 // compactItems is a summary request and its input's items.
 func compactItems(body []byte) (map[string]json.RawMessage, []map[string]any) {
 	var q map[string]json.RawMessage
-	if json.Unmarshal(body, &q) != nil {
+	if decodeJSONView(body, &q) != nil {
 		return nil, nil
 	}
 	var items []map[string]any

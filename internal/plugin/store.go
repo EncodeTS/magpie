@@ -68,6 +68,10 @@ type Entry struct {
 	// Preserved across updates/re-adds; empty for plugins installed before
 	// this field was recorded (see InstalledAt).
 	AddedAt time.Time `json:"addedAt,omitzero"`
+	// Kept is set on a plugin the user keeps though it goes unused: the
+	// Plugins page no longer offers to switch it off or remove it as
+	// unused (Freedom on Discord, #11126).
+	Kept bool `json:"kept,omitempty"`
 }
 
 // List is plugins.json.
@@ -101,6 +105,7 @@ type Left struct {
 	Options    map[string]any `json:"options,omitempty"`
 	Off        bool           `json:"off,omitempty"`
 	AutoUpdate string         `json:"autoUpdate,omitempty"`
+	Kept       bool           `json:"kept,omitempty"`
 	Prefer     []string       `json:"prefer,omitempty"`
 	At         int            `json:"at"`
 }
@@ -121,7 +126,7 @@ func setLeft(l *List, e Entry, i int) {
 	}
 	slices.Sort(ids)
 	l.Left = slices.DeleteFunc(l.Left, func(x Left) bool { return x.Package == key })
-	l.Left = append(l.Left, Left{Package: key, Options: cloneMap(e.Options), Off: e.Off, AutoUpdate: e.AutoUpdate, Prefer: ids, At: i})
+	l.Left = append(l.Left, Left{Package: key, Options: cloneMap(e.Options), Off: e.Off, AutoUpdate: e.AutoUpdate, Kept: e.Kept, Prefer: ids, At: i})
 	if n := len(l.Left) - leftKeep; n > 0 {
 		l.Left = slices.Delete(l.Left, 0, n)
 	}
@@ -141,7 +146,7 @@ func takeLeft(l *List, e *Entry, spec, pkg string) int {
 	if len(l.Left) == 0 {
 		l.Left = nil
 	}
-	e.Options, e.Off, e.AutoUpdate = x.Options, x.Off, x.AutoUpdate
+	e.Options, e.Off, e.AutoUpdate, e.Kept = x.Options, x.Off, x.AutoUpdate, x.Kept
 	for _, id := range x.Prefer {
 		if _, taken := l.Prefer[id]; taken {
 			continue
@@ -505,6 +510,7 @@ func saveUnseen(l List) error {
 	// the list an older version kept with a token is the .bak now
 	defer leaveUsersOutOfBak()
 	defer filememo.Forget() // what follows plugins.json looks again (Written)
+	defer lookAgain()
 	if runtime.GOOS == "windows" {
 		listIOMu.Lock()
 		defer listIOMu.Unlock()
@@ -911,6 +917,7 @@ func add(ctx context.Context, spec, version string) (Entry, error) {
 		e.Off = l.Plugins[i].Off
 		e.AutoUpdate = l.Plugins[i].AutoUpdate
 		e.AddedAt = l.Plugins[i].AddedAt
+		e.Kept = l.Plugins[i].Kept
 		// a provider id the user picked it for stays its (another version,
 		// or its package from a git repository in place of npm's)
 		for id, s := range l.Prefer {
@@ -1001,10 +1008,12 @@ func notPlugin(target string) error {
 // Update does: the page counts it in Update all, and the CLI's update
 // says it installs the newest of each (ARNO on Discord: a plugin updated
 // with Update all still said an update was out, pinned where it was). A
-// pinned one already at npm's newest stays as its spec says.
+// pinned one already at npm's newest stays as its spec says. One turned
+// off is left at its version and not counted in the progress, as the
+// hourly update leaves it (swang20201 on X); Upgrade still updates it.
 func Update(ctx context.Context) error {
 	var errs []error
-	es := Load().Plugins
+	es := slices.DeleteFunc(Load().Plugins, func(e Entry) bool { return e.Off })
 	defer setUpdating(0, 0)
 	for i, e := range es {
 		setUpdating(i, len(es))
@@ -1131,6 +1140,13 @@ func SetOff(name string, off bool) error {
 	i := indexOf(l, name)
 	if i < 0 {
 		return fmt.Errorf("no plugin %q", name)
+	}
+	// a version flagged as malware stays off (CheckInstalled): it runs
+	// again only once another version is installed
+	if e := l.Plugins[i]; !off && !IsPath(e.Spec) && !IsGit(e.Spec) {
+		if m, ok := flaggedInstalled(Name(e.Spec), Installed(e.Spec)); ok {
+			return &MalwareError{m}
+		}
 	}
 	l.Plugins[i].Off = off
 	if err := save(l); err != nil {
@@ -1354,8 +1370,17 @@ func downloadCut(err error) bool {
 
 var bunDownloadCut = lazyre.New(`(?m)^\s*error: [A-Za-z][A-Za-z0-9_]* downloading (?:package manifest|tarball) `)
 
-// installOnce is one try of install.
+// installOnce is one try of install. An npm version flagged as malware,
+// or one the advisories can't be asked of now, is never installed:
+// refused before Bun runs when the version is known, and taken out again
+// when Bun picked it (afterInstall). Every install of an npm plugin comes
+// here: the Plugins page's, an update (by hand or by itself), a moved
+// subscription's, a preset's, a plugin installed again for being missing,
+// pi for a pi plugin.
 func installOnce(ctx context.Context, spec string) error {
+	if err := refuseMalware(ctx, spec); err != nil {
+		return err
+	}
 	bun, err := Bun(ctx)
 	if err != nil {
 		return err
@@ -1432,6 +1457,9 @@ func installOnce(ctx context.Context, spec string) error {
 		// nothing of a failed add stays: a dependency left in package.json
 		// is installed again at every bun command, and no plugin lists it
 		before.undo()
+		return err
+	}
+	if err := afterInstall(ctx, bun, spec, before); err != nil {
 		return err
 	}
 	pruneDist()

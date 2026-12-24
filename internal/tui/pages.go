@@ -222,6 +222,8 @@ func (m model) updateProviders(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			what = tr("serves only through routing groups")
 		}
 		return m, saveProvider(p.ID, func(p *provider.Provider) { p.Unlisted = on }, p.Name+" "+what)
+	case "l":
+		m.openLimitRests(p)
 	case "o":
 		off := !p.Off
 		what := tr("switched on")
@@ -248,6 +250,52 @@ func (m model) updateProviders(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, reseatCmd(func() error { return provider.Delete(id) }, trf("removed %s", p.Name))
 	}
 	return m, nil
+}
+
+// limitRestName names what a provider's keys and accounts rest for
+// (provider.LimitRests), in the app editor's words.
+func limitRestName(v string) string {
+	switch v {
+	case provider.LimitRestQuota:
+		return tr("Only out of quota")
+	case provider.LimitRestNever:
+		return tr("Never")
+	}
+	return tr("Out of quota or rate limited")
+}
+
+// openLimitRests picks what p's keys and accounts rest for, where the
+// app's editor offers it.
+func (m *model) openLimitRests(p provider.Provider) {
+	if !p.TakesLimitRestOff() {
+		m.flash, m.flashOK = trf("%s's limits are the vendor's own: it always rests for them", p.Name), false
+		return
+	}
+	var items []agent.Option
+	for _, v := range []string{provider.LimitRestBoth, provider.LimitRestQuota, provider.LimitRestNever} {
+		note := limitRestName(v)
+		if v == p.LimitRests() {
+			note = "● " + tr("now") + " · " + note
+		}
+		items = append(items, agent.Option{Value: v, Note: note})
+	}
+	id, name := p.ID, p.Name
+	m.pk = picker{
+		crumbs: []string{tr("providers"), name, tr("rests")},
+		input:  newInput(""),
+		items:  items,
+		onPick: func(v string) tea.Cmd {
+			return func() tea.Msg {
+				if err := provider.SetLimitRests(id, v); err != nil {
+					return flashMsg{text: err.Error()}
+				}
+				return flashMsg{text: trf("%s rests: %s", name, limitRestName(v)), ok: true}
+			}
+		},
+	}
+	m.pk.refilter()
+	m.mode = modePick
+	m.back = modeList
 }
 
 type quotaGroupStep int
@@ -729,6 +777,9 @@ func (m *model) openProviderModels(id string) {
 				verb = "off"
 			} else {
 				ids = append(slices.Clone(ids), model)
+				// one turned off here and on again that a ChatGPT
+				// account's list doesn't have is still offered
+				p.ByHand = append(p.ByHand, model)
 			}
 			p.Models = ids
 			// a toggle is a pick made now: the last model listed since
@@ -1127,6 +1178,9 @@ func (m model) viewProviders() string {
 		}
 		if p.Unlisted {
 			notes = append(notes, tr("groups only"))
+		}
+		if v := p.LimitRests(); v != provider.LimitRestBoth {
+			notes = append(notes, trf("rests: %s", limitRestName(v)))
 		}
 		r.note = strings.Join(notes, " · ")
 		// a plugin's account showing its defaults alone says why, as the
@@ -1613,8 +1667,14 @@ func (m model) updateUsage(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	default:
 		return m, nil
 	}
-	m.sum, m.direct = usage.Summaries(m.period)
+	m.reloadUsage()
 	return m, nil
+}
+
+// reloadUsage reads the period's calls again.
+func (m *model) reloadUsage() {
+	m.sum, m.direct = usage.Summaries(m.period)
+	m.unread = usage.LogUnread()
 }
 
 func fmtTokens(n int) string {
@@ -1769,6 +1829,13 @@ func (m model) viewUsage() string {
 		b.WriteString("\n")
 	}
 	d := m.direct
+	if m.unread != nil {
+		// calls may be missing, not none made (#11204)
+		b.WriteString(pad + "  " + sBad.Render("! "+trf("couldn't read %s, so calls may be missing here", m.unread.Where())) + "\n\n")
+	}
+	if s.Calls == 0 && d.Calls == 0 && m.unread != nil {
+		return strings.TrimRight(b.String(), "\n")
+	}
 	if s.Calls == 0 && d.Calls == 0 {
 		b.WriteString(pad + "  " + sMuted.Render(tr("no calls in this time · route an agent through magpie and its usage shows up here")))
 		return b.String()
@@ -1781,10 +1848,10 @@ func (m model) viewUsage() string {
 	if s.Calls > 0 && d.Calls > 0 {
 		room = max(2, room/2)
 	}
-	if s.Calls == 0 {
-		b.WriteString(pad + "  " + sMuted.Render(tr("no calls through magpie in this time")) + "\n\n")
-	} else {
+	if s.Calls > 0 {
 		m.usageBlock(&b, s, room, names)
+	} else if m.unread == nil {
+		b.WriteString(pad + "  " + sMuted.Render(tr("no calls through magpie in this time")) + "\n\n")
 	}
 	// the calls the agents made on their own, as the app's Requests tab
 	// counts them beside the gateway's (Kumo31 on Discord)

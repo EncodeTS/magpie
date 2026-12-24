@@ -77,7 +77,7 @@ func (s *Server) decideTries(g provider.Group, ms []provider.Member) ([]candidat
 // it rests.
 func (s *Server) decideFailed(c candidate, status int, header http.Header, body []byte) (string, *Rest) {
 	body = provider.Unechoed(body) // the vendor's words, not an echoed request (#10873)
-	if shapeRefused(status, body) || promptRefused(status, body) || protectionRefused(status, body) || zdrRefused(status, body) || !retryableOn(c.p, status, body) {
+	if shapeRefused(status, body) || promptRefused(status, body) || protectionRefused(status, body) || zdrRefused(status, body) || retentionRefused(status, body) || !retryableOn(c.p, status, body) {
 		return failureOf(c, status, body), nil
 	}
 	rest := s.restAfter(c, status, header, body)
@@ -304,9 +304,12 @@ func (s *Server) serveDecideTries(w http.ResponseWriter, r *http.Request, body [
 		}
 		if status >= 400 {
 			fail, rest = s.decideFailed(c, status, header, b)
-			// WorkBuddy's 400 11133 is its model's moment (wbModelState):
-			// the next one is asked, and nobody rests (decideFailed)
-			if !last && (retryableOn(c.p, status, b) || wbModelState(c.p, status, b)) {
+			// WorkBuddy's 400 11133 is its model's moment (wbModelState),
+			// and a safety filter's refusal the content's at that vendor
+			// (policyRefusal, #11111), as a chat's group reads it: the
+			// next one is asked, and nobody rests (decideFailed)
+			_, refused := policyRefusal(provider.Unechoed(b))
+			if !last && (retryableOn(c.p, status, b) || wbModelState(c.p, status, b) || refused) {
 				tried(status, errMsg, fail, rest, used)
 				skipped = append(skipped, fmt.Sprintf("%s: %s", c.label(), errMsg))
 				continue
