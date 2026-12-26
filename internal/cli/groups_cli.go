@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,6 +12,7 @@ import (
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/provider"
+	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
 )
 
 // Routing groups from the terminal: what the Routing view does, through
@@ -91,11 +91,18 @@ const groupUsage = `usage:
                                           go; no key, account or folder, and a provider you added yourself is
                                           named custom. Again, it updates the link; --stop takes it down;
                                           --text prints it as text to paste instead, sending nothing. A group
-                                          removed leaves its link up: share <link> --stop takes it down
+                                          removed leaves its link up: share <link> --stop takes it down.
+                                          --replace puts it over a version another computer shared; --auto on
+                                          takes such a version by itself, unless you changed the group here
+  magpie group token <id> [--out <file>]  the management token of a group you shared, to manage that share from
+                                          another computer too: anyone who has it can change or take down the share
   magpie group import <link|text|-> [--over <id>]
                                           add a group shared at a usemagpie.ai/g/… link (or as text): each model
                                           you don't have goes to the same model from a provider you have, or is
                                           left out; --over <id> replaces that group (the author's newer version)
+  magpie group import - [--to <id> | --add]
+                                          manage a share here with its management token, read from stdin: with your
+                                          group <id>, or with one added from the share. Without -, it is asked for
   magpie group rm <id>…                   remove groups (one magpie found is hidden instead)
   magpie group restore <id>               bring back a group magpie found that you removed, or give one you
                                           changed back to magpie (your version stays in its history)
@@ -314,6 +321,13 @@ func inGroup(members []string) func(string) bool {
 // ("glm/glm-5.3-flash:high"; see provider.MemberEffort). keep are ids the
 // group has already, kept though no provider serves them now (the Routing
 // view keeps them too, skipped).
+//
+// A model of an API that is no chat (gateway.MediaModels: images, videos,
+// embeddings, rerank, speech, transcription) is one too, as Routing's Add
+// a model offers it; it was refused as unknown (cheez_ai on X). A bare
+// name a chat model has too is the chat model. One unticked in its
+// provider's editor still serves, so it is taken when named; it takes no
+// effort and no :fast, as it answers no chat.
 func memberResolver(keep []string) func(string) (string, error) {
 	var ids []string
 	byModel := map[string][]string{}
@@ -323,6 +337,19 @@ func memberResolver(keep []string) func(string) (string, error) {
 		}
 		ids = append(ids, e.ID)
 		byModel[strings.ToLower(e.Model)] = append(byModel[strings.ToLower(e.Model)], e.ID)
+	}
+	var media []string // the models of the APIs that are no chat
+	for _, m := range gateway.MediaModels() {
+		if !m.Disabled && !slices.Contains(ids, m.ID) {
+			media = append(media, m.ID)
+		}
+	}
+	// chats is an error for a member of media given what only a chat takes
+	chats := func(member, word string) error {
+		if slices.Contains(media, member) {
+			return fmt.Errorf("%s answers no chat, so it takes no :%s", member, word)
+		}
+		return nil
 	}
 	var resolve func(string) (string, error)
 	resolve = func(in string) (string, error) {
@@ -347,6 +374,9 @@ func memberResolver(keep []string) func(string) (string, error) {
 			// sent fast (Group.Fast): the member as any other, SaveGroup
 			// takes the :fast off
 			m, err := resolve(member)
+			if err == nil {
+				err = chats(m, provider.FastWord)
+			}
 			if err != nil {
 				return "", err
 			}
@@ -367,6 +397,9 @@ func memberResolver(keep []string) func(string) (string, error) {
 				return provider.WithMemberEffort(g, effort), nil
 			}
 			m, err := resolve(model)
+			if err == nil {
+				err = chats(m, effort)
+			}
 			if err != nil {
 				return "", err
 			}
@@ -389,12 +422,23 @@ func memberResolver(keep []string) func(string) (string, error) {
 			// asked at /v1/systemone (SaveGroup refuses a mixed one)
 			return id, nil
 		}
-		for _, x := range ids { // a provider/model id in another case
+		if slices.Contains(media, id) {
+			return id, nil
+		}
+		for _, x := range slices.Concat(ids, media) { // a provider/model id in another case
 			if strings.EqualFold(x, id) {
 				return x, nil
 			}
 		}
-		switch hits := byModel[strings.ToLower(id)]; len(hits) {
+		hits := byModel[strings.ToLower(id)]
+		if len(hits) == 0 {
+			for _, x := range media {
+				if _, model, _ := strings.Cut(x, "/"); strings.EqualFold(model, id) {
+					hits = append(hits, x)
+				}
+			}
+		}
+		switch len(hits) {
 		case 0:
 		case 1:
 			return hits[0], nil
@@ -402,7 +446,7 @@ func memberResolver(keep []string) func(string) (string, error) {
 			return "", fmt.Errorf("%s is served by %d providers; name one: %s", id, len(hits), strings.Join(hits, ", "))
 		}
 		msg := fmt.Sprintf("magpie knows no model %q", id)
-		if near := closeMatches(id, ids, 6); len(near) > 0 {
+		if near := closeMatches(id, slices.Concat(ids, media), 6); len(near) > 0 {
 			msg += "; did you mean " + strings.Join(near, ", ") + "?"
 		}
 		return "", fmt.Errorf("%s (magpie models lists them)", msg)
@@ -578,7 +622,7 @@ func applyGroupPairs(g *provider.Group, pairs []string, resolve func(string) (st
 							by = append(by, p)
 						}
 					}
-					return fmt.Errorf("%s is in the group by its pattern %s: change the pattern (models-=%s, then models+= what you want), or switch the model off in the Routing view", x, strings.Join(by, ", "), by[0])
+					return fmt.Errorf("%s is in the group by its pattern %s: change the pattern (%s, then models+= what you want), or switch the model off in the Routing view", x, strings.Join(by, ", "), quoteArg("models-="+by[0]))
 				}
 				g.Members = slices.Delete(g.Members, i, i+1)
 			}
@@ -625,7 +669,7 @@ func applyGroupPairs(g *provider.Group, pairs []string, resolve func(string) (st
 		case "family", "tag":
 			g.Family = strings.TrimSpace(v)
 		case "note", "description", "desc", "remark":
-			g.Note = provider.CleanNote(v)
+			g.Note, err = provider.ReadNote(v)
 		case "listed":
 			// no: the models in it leave the lists agents see (#1783)
 			switch strings.ToLower(strings.TrimSpace(v)) {
@@ -915,7 +959,7 @@ func groupCmd(args []string) error {
 		if len(rest) < 1 {
 			return fmt.Errorf("magpie group rm <id>…")
 		}
-		gs, err := removeGroups(rest)
+		gs, moved, err := removeGroups(rest)
 		if err != nil {
 			return err
 		}
@@ -926,6 +970,7 @@ func groupCmd(args []string) error {
 				fmt.Println(green.Render("✓"), "removed", bold.Render(g.Name))
 			}
 		}
+		printMoved(moved)
 		return nil
 	case "pick", "use":
 		if len(rest) != 2 {
@@ -963,6 +1008,8 @@ func groupCmd(args []string) error {
 		return templateCmd(rest)
 	case "share", "publish":
 		return groupShareCmd(rest)
+	case "token":
+		return groupTokenCmd(rest)
 	case "import":
 		return groupImportCmd(rest)
 	case "rule", "rules":
@@ -1083,39 +1130,42 @@ func removedOnly(ref string) (string, bool) {
 	return "", false
 }
 
-// removeGroups removes the groups refs name, all or none (lc on Discord).
-func removeGroups(refs []string) ([]provider.Group, error) {
+// removeGroups removes the groups refs name, all or none (lc on Discord),
+// and moves the agents on them.
+func removeGroups(refs []string) ([]provider.Group, []agent.Move, error) {
 	if len(refs) == 1 {
-		g, err := removeGroup(refs[0])
-		return []provider.Group{g}, err
+		g, moved, err := removeGroup(refs[0])
+		return []provider.Group{g}, moved, err
 	}
 	var gs []provider.Group
 	var ids []string
 	for _, ref := range refs {
 		g, err := findGroup(ref)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if g.Hidden {
-			return nil, fmt.Errorf("%s is removed already; magpie group restore %s brings it back", g.ID, g.ID)
+			return nil, nil, fmt.Errorf("%s is removed already; magpie group restore %s brings it back", g.ID, g.ID)
 		}
 		gs, ids = append(gs, g), append(ids, g.ID)
 	}
-	return gs, provider.DeleteGroups(ids)
+	moved, err := agent.DeleteGroups(ids)
+	return gs, moved, err
 }
 
-func removeGroup(ref string) (provider.Group, error) {
+func removeGroup(ref string) (provider.Group, []agent.Move, error) {
 	g, err := findGroup(ref)
 	if err != nil {
 		if id, ok := removedOnly(ref); ok {
-			return g, fmt.Errorf("%s is removed already (and no two providers serve its model now); magpie group restore %s brings it back", id, id)
+			return g, nil, fmt.Errorf("%s is removed already (and no two providers serve its model now); magpie group restore %s brings it back", id, id)
 		}
-		return g, err
+		return g, nil, err
 	}
 	if g.Hidden {
-		return g, fmt.Errorf("%s is removed already; magpie group restore %s brings it back", g.ID, g.ID)
+		return g, nil, fmt.Errorf("%s is removed already; magpie group restore %s brings it back", g.ID, g.ID)
 	}
-	return g, provider.DeleteGroup(g.ID)
+	moved, err := agent.DeleteGroup(g.ID)
+	return g, moved, err
 }
 
 func restoreGroup(ref string) (provider.Group, error) {
@@ -1187,7 +1237,7 @@ func memberLabel(id string, names map[string]provider.Entry) (string, bool) {
 		} else if effort != "" {
 			n += " · " + effort + " reasoning, whatever the agent asks"
 		}
-		return e.Provider.Name + " · " + n, true
+		return e.Provider.Shown() + " · " + n, true
 	}
 	return "", false
 }

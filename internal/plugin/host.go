@@ -3,6 +3,7 @@ package plugin
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	_ "embed"
@@ -25,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/filememo"
@@ -33,6 +35,7 @@ import (
 	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/shelf"
 	"github.com/yetone/magpie/internal/steady"
 )
 
@@ -77,6 +80,11 @@ type message struct {
 	Title    string `json:"title"`
 	Variant  string `json:"variant"`
 	Count    int    `json:"count"`
+	// Pid is a "born" event's process: the host asks when it started
+	Pid int `json:"pid"`
+	// Spec is a "loading" event's plugin, the one whose load is next; ""
+	// says the loads begin (about in host.js)
+	Spec string `json:"spec"`
 	// Again is an "auth" event's account signed in already and only
 	// saved again: a token renewed, a field its plugin keeps beside it
 	Again bool `json:"again"`
@@ -507,6 +515,8 @@ type host struct {
 	dead     chan struct{}
 	err      error
 	loaded   []Loaded
+	// loading is the "loading" events so far, under mu (whileLoading)
+	loading []string
 	// renewing is how many sign-ins the host is renewing: stop lets them
 	// end, their new tokens saved, before it kills the host
 	renewing atomic.Int32
@@ -725,14 +735,68 @@ type ctrl struct {
 // writeReq is one message for the writer: its result goes to done, when the
 // sender needs it (a control abort, whose slot comes back once it is written).
 type writeReq struct {
-	b    []byte
+	b []byte
+	// body goes after b in base64, encoded as it is written (fetchLine):
+	// the caller's own bytes, which nothing writes into
+	body []byte
+	// rest is what of the line comes after b, nil for a line that is all in
+	// b: a long value of the caller's own, and the line's end (hostLine)
+	rest [2][]byte
 	done chan error
+}
+
+// piece is how much of a line with a body is written at once: as much as a
+// pipe takes, so a body in pieces is no more writes than one whole.
+const piece = 64 << 10
+
+var lineBufs = shelf.Of[bufio.Writer]{New: func() *bufio.Writer { return bufio.NewWriterSize(nil, piece) }}
+
+// writeTo writes the line to w, one with a body a piece at a time.
+func (r writeReq) writeTo(w io.Writer) error {
+	if len(r.body) == 0 {
+		_, err := w.Write(r.b)
+		for _, b := range r.rest {
+			if err == nil && len(b) > 0 {
+				_, err = w.Write(b)
+			}
+		}
+		return err
+	}
+	buf := lineBufs.Get()
+	defer func() {
+		buf.Reset(nil)
+		lineBufs.Put(buf)
+	}()
+	buf.Reset(w)
+	buf.Write(r.b)
+	for b := r.body; len(b) > 0; {
+		// a whole number of three bytes, so that only the last is padded
+		n := min(len(b), buf.Available()/4*3)
+		if n == 0 {
+			if err := buf.Flush(); err != nil {
+				return err
+			}
+			continue
+		}
+		buf.Write(base64.StdEncoding.AppendEncode(buf.AvailableBuffer(), b[:n]))
+		b = b[n:]
+	}
+	for _, b := range r.rest {
+		buf.Write(b)
+	}
+	return buf.Flush()
 }
 
 // Loaded is how a plugin fared when the host loaded it.
 type Loaded struct {
 	Spec  string `json:"spec"`
 	Error string `json:"error,omitempty"`
+	// Ended is the call by which it would have ended the host while it
+	// loaded, "process.exit(1)" (refuse in host.js), Error saying so
+	Ended string `json:"ended,omitempty"`
+	// Crashed says the host died as it loaded, and was started without it
+	// (startWithout), Error saying how
+	Crashed bool `json:"crashed,omitempty"`
 	// Provides are the provider ids its auth hooks sign in to
 	Provides []string `json:"provides,omitempty"`
 	// ServedBy is, for each of them another plugin signs in to and
@@ -1043,6 +1107,8 @@ func Restart() { RestartFor() }
 // (listScope). No spec is every plugin, as Restart. Each update had
 // every plugin listed again, every vendor asked.
 func RestartFor(specs ...string) {
+	// one of them the host died loading is given another try
+	letIn(specs...)
 	lookAgain()
 	// the next host loads the plugins as they are now: what this magpie
 	// installed is not another magpie's change (checkList)
@@ -1110,6 +1176,12 @@ func (h *host) markStopping() {
 	}
 }
 
+func (h *host) isStopping() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.stopping
+}
+
 func (h *host) stopIfIdle() bool {
 	h.mu.Lock()
 	idle := len(h.slots) == 0
@@ -1130,7 +1202,8 @@ func Running() bool {
 	return current != nil && current.alive()
 }
 
-// Warm starts the host if none is up and Bun is here. A plugin's page in
+// Warm starts the host if none is up and Bun is here, or was until a
+// magpie update outgrew it (bunOutgrown). A plugin's page in
 // the window whose plugin has a part for the host too (a local service
 // its page goes to, as Magiczerowxy/magpie-chat's does) is served by the
 // host, which is otherwise started only by a call: at launch, while the
@@ -1140,8 +1213,17 @@ func Running() bool {
 // too, so one started before the gateway moved (hostAddr) is started
 // again with the address the page's service needs.
 func Warm(ctx context.Context) error {
-	if !Running() && !HasBun() {
-		return nil
+	if !Running() {
+		if bunOutgrown() {
+			// all of the download, as long as ctx lets it, not the
+			// bunReadyWait a call gives it: nothing asks again once a
+			// page is open, and its service would stay down
+			if _, err := Bun(ctx); err != nil {
+				return err
+			}
+		} else if !HasBun() {
+			return nil
+		}
 	}
 	_, err := get(ctx)
 	return err
@@ -1166,16 +1248,33 @@ func (h *host) alive() bool {
 	}
 }
 
+// StopRenewing is how long a stopped host that is renewing a sign-in has
+// in all: past the 30s a plugin gives a vendor to answer a renewal
+// (WorkBuddy's, MiniMax's). At 15s an answer that took longer was lost with
+// the host.
+const StopRenewing = 35 * time.Second
+
 // stopWait is how long a stopped host has to finish its calls; while it
 // is renewing a sign-in it has up to stopRenewing in all, since a vendor
 // that rotates its refresh token has already spent the old one, and the
 // account is signed out unless the new one is saved. A renewal a plugin
 // makes in a request under client.auth.lock counts too (host.js'
-// tellRenewing).
+// renewsNow); one that has asked the vendor nothing yet doesn't, and a host
+// being stopped starts none.
 var (
 	stopWait     = 2 * time.Second
-	stopRenewing = 15 * time.Second
+	stopRenewing = StopRenewing
 )
+
+// endNow is closed by EndNow.
+var (
+	endNow     = make(chan struct{})
+	endNowOnce sync.Once
+)
+
+// EndNow has EndHosts wait for nothing more, a sign-in being renewed
+// included: magpie was told to quit again while it waited.
+func EndNow() { endNowOnce.Do(func() { close(endNow) }) }
 
 func (h *host) stop() {
 	h.mu.Lock()
@@ -1195,6 +1294,9 @@ func (h *host) stop() {
 	for h.renewing.Load() > 0 && time.Since(start) < stopRenewing {
 		select {
 		case <-h.dead:
+			return
+		case <-endNow:
+			h.kill()
 			return
 		case <-tick.C:
 		}
@@ -1384,27 +1486,34 @@ func start(ctx context.Context) (*host, error) {
 		return nil, err
 	}
 	h, crashed, err := startOn(ctx, bun)
+	var died *loadDeath
+	loading := errors.As(err, &died)
 	if crashed {
 		err = whyDied(ctx, bun, err)
 	}
-	if err == nil || !crashed || os.Getenv("MAGPIE_BUN") != "" {
+	if err == nil || !crashed {
 		// a Bun that can't be started at all isn't fallen back from: the
 		// one before is the same build for this system, and setting this
 		// one aside would mark a good version bad (#1877)
 		return h, cantStart(bun, err)
 	}
-	// the Bun magpie last took died starting the host: the one before it,
-	// and the new one set aside when that one starts it
-	prev, ok := fallBack()
-	if !ok {
-		return nil, err
+	if os.Getenv("MAGPIE_BUN") == "" {
+		// the Bun magpie last took died starting the host: the one before
+		// it, and the new one set aside when that one starts it
+		if prev, ok := fallBack(); ok {
+			if h, _, perr := startOn(ctx, prev); perr == nil {
+				setAside(filepath.Base(filepath.Dir(bun)), fmt.Sprintf("the plugin host died on it: %s", err))
+				return h, nil
+			}
+		}
 	}
-	h, _, perr := startOn(ctx, prev)
-	if perr != nil {
-		return nil, err
+	if loading {
+		// it ran, and died once its plugins loaded: one of them ended it
+		if h, werr := startWithout(ctx, bun); werr == nil {
+			return h, nil
+		}
 	}
-	setAside(filepath.Base(filepath.Dir(bun)), fmt.Sprintf("the plugin host died on it: %s", err))
-	return h, nil
+	return nil, cantStart(bun, err)
 }
 
 var (
@@ -1429,9 +1538,18 @@ func cancelCatalogSyncs() {
 	catalogSyncing.Wait()
 }
 
-// startOn starts the host on the bun given; crashed is whether it died
-// before it started.
+// startOn starts the host on the bun given, its plugins loaded side by
+// side; crashed is whether it died before it started.
 func startOn(ctx context.Context, bun string) (*host, bool, error) {
+	return startWith(ctx, bun, nil)
+}
+
+// startWith is startOn, for a search the plugins loaded one at a time.
+func startWith(ctx context.Context, bun string, search *crashSearch) (*host, bool, error) {
+	oneByOne := search != nil
+	if !oneByOne {
+		search = &crashSearch{}
+	}
 	js, err := hostFile()
 	if err != nil {
 		return nil, false, err
@@ -1556,6 +1674,7 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 	}
 	var items []item
 	var held []Loaded
+	keepLeftOut()
 	moved := MovedServices(l)
 	for _, e := range l.Plugins {
 		// a plugin that is only gateway middleware or an agent runs in
@@ -1569,6 +1688,11 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 		// starts the host again
 		if why := Held(Target(e.Spec)); why != "" {
 			held = append(held, Loaded{Spec: e.Spec, Error: why})
+			continue
+		}
+		// one the host died loading, as it was then (startWithout)
+		if why := cmp.Or(search.out[e.Spec], leftOutFor(e.Spec, bun)); why != "" {
+			held = append(held, Loaded{Spec: e.Spec, Error: why, Crashed: true})
 			continue
 		}
 		items = append(items, item{e.Spec, Target(e.Spec), hostOptions(Target(e.Spec), e.Options, moved[e.Spec]), Gateway(Target(e.Spec)), IsPath(e.Spec)})
@@ -1592,17 +1716,30 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 		"prefer":        l.Prefer,
 		"options":       opts,
 		"plugins":       items,
+		"oneByOne":      oneByOne,
+		"ahead":         search.ahead,
 		"loadMillis":    loadWait().Milliseconds(),
 		"listMillis":    pluginListWait.Milliseconds(),
-		"lineMax":       h.lineLimit(),
+		// this host's own start, for the locks it makes (lockRenew)
+		"born":           proc.StartStamp(h.cmd.Process.Pid),
+		"lockMillis":     renewLockWait.Milliseconds(),
+		"lockTickMillis": renewLockTick.Milliseconds(),
+		"lineMax":        h.lineLimit(),
 		"heavy": map[string]any{
 			"mb":          heavyBound(),
 			"afterMillis": heavyAfter.Milliseconds(),
 			"everyMillis": heavyEvery.Milliseconds(),
 		},
+		"rest": map[string]any{
+			"quietMillis": restQuiet.Milliseconds(),
+			"everyMillis": restEvery.Milliseconds(),
+		},
 	}, &res)
 	if err != nil {
 		crashed := !h.alive()
+		if crashed {
+			err = h.whileLoading(err)
+		}
 		h.stop()
 		return nil, crashed, fmt.Errorf("starting plugins: %w", err)
 	}
@@ -1709,6 +1846,14 @@ var (
 	heavyEvery = time.Minute
 )
 
+// restQuiet is how long the host is asked nothing before it gives its
+// memory back (host.js restLater), restEvery the least time from one such
+// rest to the next; tests shorten both.
+var (
+	restQuiet = 30 * time.Second
+	restEvery = 5 * time.Minute
+)
+
 // heavyBound is the host's memory bound, in MiB: heavyMB, or half of what
 // magpie's processes may use when that is less (a container's limit,
 // proc.MemLimit), heavyFloorMB at least. heavyMB alone is the whole of a
@@ -1748,27 +1893,65 @@ func (h *host) recycle() {
 
 var recycles atomic.Int64
 
-// drainStderr logs the child's stderr a line at a time. A line over 4 MiB
-// stops the scanner; the rest is read and dropped, so the child is never left
-// blocked on a pipe nobody reads, and the log says from where.
+// logLineCap is how much of one line of a plugin's magpie logs. A line used
+// to be logged whole up to 4 MiB, most of app.log's 5 (applog.Limit), so two
+// of them left nothing else in it.
+const logLineCap = 16 << 10
+
+// drainStderr logs the child's stderr a line at a time, each up to
+// logLineCap, and reads it to its end, so the child is never left blocked on
+// a pipe nobody reads.
 func drainStderr(r io.Reader) {
 	drainStderrTo(r, nil)
 }
 
 func drainStderrTo(r io.Reader, onLine func(string)) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64<<10), 4<<20)
-	for sc.Scan() {
-		line := sc.Text()
-		log.Printf("plugin: %s", line)
-		if onLine != nil {
-			onLine(line)
+	br := bufio.NewReaderSize(r, logLineCap)
+	for {
+		part, err := br.ReadSlice('\n')
+		got := len(part)
+		// the next read writes over part
+		line := string(bytes.TrimSuffix(bytes.TrimSuffix(part, []byte("\n")), []byte("\r")))
+		size := len(line)
+		for errors.Is(err, bufio.ErrBufferFull) {
+			part, err = br.ReadSlice('\n')
+			got += len(part)
+			size += len(bytes.TrimSuffix(part, []byte("\n")))
+		}
+		if got > 0 {
+			line = cutTo(line, logLineCap, size)
+			log.Printf("plugin: %s", line)
+			if onLine != nil {
+				onLine(line)
+			}
+		}
+		if err != nil {
+			return
 		}
 	}
-	if errors.Is(sc.Err(), bufio.ErrTooLong) {
-		log.Printf("plugin: a stderr line over 4 MiB; the plugin's stderr is dropped from here on")
+}
+
+// cutLog is s, a plugin's message for the log, up to logLineCap.
+func cutLog(s string) string { return cutTo(s, logLineCap, len(s)) }
+
+// cutTo is s, the start of a text of size bytes, up to max bytes and whole
+// characters, saying how much of the text is left out.
+func cutTo(s string, max, size int) string {
+	if len(s) > max {
+		s = s[:max]
 	}
-	io.Copy(io.Discard, r)
+	if size <= len(s) {
+		return s
+	}
+	for n := 1; n < utf8.UTFMax && n <= len(s); n++ {
+		if c := s[len(s)-n]; utf8.RuneStart(c) {
+			if !utf8.FullRuneInString(s[len(s)-n:]) {
+				s = s[:len(s)-n]
+			}
+			break
+		}
+	}
+	return fmt.Sprintf("%s… (%d more bytes)", s, size-len(s))
 }
 
 // readBuf is the size of the reader on the host's stdout. host.js sends a
@@ -1984,6 +2167,13 @@ func (h *host) hostEvent(m message) {
 		lastgood.Noted(AuthPath(), m.Said)
 	case "renewing":
 		h.renewing.Store(int32(m.Count))
+	case "born":
+		// not here: a host whose input is full would hold up its output
+		go h.tellBorn(m.Pid, m.Count)
+	case "loading":
+		h.mu.Lock()
+		h.loading = append(h.loading, m.Spec)
+		h.mu.Unlock()
 	case "signIn":
 		onSignInMu.Lock()
 		f := onSignIn
@@ -2008,13 +2198,22 @@ func (h *host) hostEvent(m message) {
 	case "cliProgress":
 		toldCLIProgress(m.Provider, m.Done, m.Total)
 	case "toast":
-		log.Printf("plugin: %s %s", m.Title, m.Message)
+		log.Printf("plugin: %s", cutLog(m.Title+" "+m.Message))
 	case "log":
-		log.Printf("plugin [%s]: %s", m.Level, m.Message)
+		log.Printf("plugin [%s]: %s", cutTo(m.Level, 32, len(m.Level)), cutLog(m.Message))
 	case "heavy":
 		log.Printf("plugin: the host holds %d MiB after a collection; a new one takes the next calls", m.Count)
 		go h.recycle()
 	}
+}
+
+// tellBorn answers the host's question n: when process pid started
+// (proc.StartStamp), so a renewal lock is judged by the process that made
+// it and not by a pid given out again (host.js holding).
+func (h *host) tellBorn(pid, n int) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = h.enqueue(ctx, map[string]any{"method": "born", "params": map[string]any{"n": n, "born": proc.StartStamp(pid)}})
 }
 
 // enqueue hands one message to the writer goroutine. It waits only for room in
@@ -2043,7 +2242,7 @@ func (h *host) enqueueOwned(ctx context.Context, v any, done chan error, c *call
 	if err != nil {
 		return err
 	}
-	return h.enqueueLine(ctx, append(b, '\n'), done, c, state)
+	return h.enqueueLine(ctx, writeReq{b: append(b, '\n'), done: done}, c, state)
 }
 
 // creditLine is the credit of n bytes to call id, as the line the host
@@ -2058,55 +2257,60 @@ func creditLine(id int64, n int) []byte {
 }
 
 // fetchLine is Fetch's call id for r, as the line the host reads, byte
-// for byte what json.Marshal wrote of it: its body in base64, written
-// once into a line made for it. json.Marshal grew its buffer to the
-// encoded body twice over and copied it out twice more, so a 1 MB request
-// was some 5 MB more before it reached the plugin (#3472).
-func fetchLine(id int64, r FetchRequest) ([]byte, error) {
+// for byte what json.Marshal wrote of it. Its body is encoded as the line
+// is written (writeTo): in the line, a 1 MB request was 1.3 MB more held
+// until the host had read it, an eighth of all the gateway allocated for
+// a request through a plugin.
+func fetchLine(id int64, r FetchRequest) (writeReq, error) {
 	head, err := json.Marshal(map[string]any{"id": id, "method": "fetch", "params": r})
 	if err != nil {
-		return nil, err
+		return writeReq{}, err
 	}
 	// head ends in params' "}" and the call's: body and window go before
 	// them, in the order the params struct gave them
-	tail := `,"window":` + strconv.Itoa(streamWindow) + "}}\n"
-	n := len(head) - 2 + len(tail)
-	if len(r.Body) > 0 {
-		n += len(`,"body":""`) + base64.StdEncoding.EncodedLen(len(r.Body))
+	head = head[:len(head)-2]
+	tail := []byte(`,"window":` + strconv.Itoa(streamWindow) + "}}\n")
+	if len(r.Body) == 0 {
+		return writeReq{b: append(head, tail...)}, nil
 	}
-	b := make([]byte, 0, n)
-	b = append(b, head[:len(head)-2]...)
-	if len(r.Body) > 0 {
-		b = append(b, `,"body":"`...)
-		b = base64.StdEncoding.AppendEncode(b, r.Body)
-		b = append(b, '"')
-	}
-	return append(b, tail...), nil
+	return writeReq{
+		b:    append(head, `,"body":"`...),
+		body: r.Body,
+		rest: [2][]byte{append([]byte{'"'}, tail...)},
+	}, nil
 }
 
 // callLine is the line of call id: params marshalled with it, or, when
 // they were built as a line's already (paramsBuf), the call's head
 // written into the room left before them, the body not copied again.
-func callLine(id int64, method string, params any) ([]byte, error) {
+func callLine(id int64, method string, params any) (writeReq, error) {
 	p, ok := params.(lineParams)
 	if !ok {
 		b, err := json.Marshal(map[string]any{"id": id, "method": method, "params": params})
-		return append(b, '\n'), err
+		return writeReq{b: append(b, '\n')}, err
 	}
 	m, err := json.Marshal(method)
 	if err != nil {
-		return nil, err
+		return writeReq{}, err
 	}
 	var at [lineHead]byte
 	head := strconv.AppendInt(append(at[:0], `{"id":`...), id, 10)
 	head = append(append(head, `,"method":`...), m...)
 	head = append(head, `,"params":`...)
+	req := writeReq{b: p.b}
+	if p.shared == nil {
+		req.b = append(req.b, "}\n"...)
+	} else {
+		req.rest = [2][]byte{p.shared, append(p.end, "}\n"...)}
+	}
 	if len(head) > lineHead {
-		return slices.Concat(head, p.b[lineHead:], []byte("}\n")), nil
+		req.b = slices.Concat(head, req.b[lineHead:])
+		return req, nil
 	}
 	start := lineHead - len(head)
-	copy(p.b[start:], head)
-	return append(p.b, "}\n"...)[start:], nil
+	copy(req.b[start:], head)
+	req.b = req.b[start:]
+	return req, nil
 }
 
 // lineHead is the room a paramsBuf leaves before its params for a call's
@@ -2114,15 +2318,21 @@ func callLine(id int64, method string, params any) ([]byte, error) {
 const lineHead = 64
 
 // lineParams is a call's params object as JSON, compacted, after
-// lineHead bytes of room for the head of the line it goes in.
-type lineParams struct{ b []byte }
+// lineHead bytes of room for the head of the line it goes in. With shared
+// set, b ends where that value goes and end is what comes after it.
+type lineParams struct{ b, shared, end []byte }
 
 // paramsBuf builds a call's params with raw JSON values written straight
 // into the line they go in, compacted: json.Marshal took a RawMessage
 // through a buffer grown to it twice over, copied it out, and once more
 // for the line's newline, so a hook's request and reply were some five
-// times their size on every request a gateway hook saw.
-type paramsBuf struct{ b []byte }
+// times their size on every request a gateway hook saw. One value may be
+// left where it is (shared).
+type paramsBuf struct{ b, shared, end []byte }
+
+// shareMin is the shortest value left where it is: a shorter one costs less
+// to copy than to write on its own.
+const shareMin = 32 << 10
 
 // newParams is a paramsBuf with room for size bytes of raw values.
 func newParams(size int) *paramsBuf {
@@ -2138,15 +2348,47 @@ func (p *paramsBuf) raw(key string, v []byte) bool {
 	if v == nil {
 		v = []byte("null")
 	}
-	mark := len(p.b)
-	p.b = append(append(append(p.b, '"'), key...), `":`...)
-	buf := bytes.NewBuffer(p.b)
+	b := p.last()
+	mark := len(*b)
+	*b = append(append(append(*b, '"'), key...), `":`...)
+	buf := bytes.NewBuffer(*b)
 	if json.Compact(buf, v) != nil {
-		p.b = p.b[:mark]
+		*b = (*b)[:mark]
 		return false
 	}
-	p.b = append(escapeSeps(buf.Bytes(), mark), ',')
+	*b = append(escapeSeps(buf.Bytes(), mark), ',')
 	return true
+}
+
+// last is the piece of the line the next value goes in.
+func (p *paramsBuf) last() *[]byte {
+	if p.shared != nil {
+		return &p.end
+	}
+	return &p.b
+}
+
+// share puts key's value v in, after the raw ones, without a copy: the
+// line's writer writes v itself, so v must not change until it has. An
+// agent's request is its whole conversation, ~1 MB on every turn, and was
+// checked and copied for the hooks before it went out and again with its
+// reply. One value of a line can be, one the caller knows to be valid JSON
+// (another would spoil the line, and with it the host every plugin shares)
+// and shareable.
+func (p *paramsBuf) share(key string, v []byte) {
+	p.b = append(append(append(p.b, '"'), key...), `":`...)
+	p.shared, p.end = v, append(make([]byte, 0, 512), ',')
+}
+
+// shareable reports a JSON value worth leaving where it is that can go in a
+// line as it stands.
+func shareable(v []byte) bool { return len(v) >= shareMin && !endsLine(v) }
+
+// endsLine reports a character in b that ends a line, to some reader. In
+// JSON the first two are only ever between values, which raw closes up.
+func endsLine(b []byte) bool {
+	return bytes.IndexByte(b, '\n') >= 0 || bytes.IndexByte(b, '\r') >= 0 ||
+		bytes.Contains(b, lineSep) || bytes.Contains(b, paraSep)
 }
 
 // escapeSeps writes each U+2028 and U+2029 in b[from:] as \u2028 and
@@ -2192,18 +2434,17 @@ func (p *paramsBuf) with(small map[string]any) (lineParams, error) {
 	if err != nil {
 		return lineParams{}, err
 	}
+	b := p.last()
 	if len(rest) == 2 { // {}
-		if p.b[len(p.b)-1] == ',' {
-			p.b = p.b[:len(p.b)-1]
-		}
-		return lineParams{append(p.b, '}')}, nil
+		*b = append(bytes.TrimSuffix(*b, []byte(",")), '}')
+	} else {
+		*b = append(*b, rest[1:]...)
 	}
-	return lineParams{append(p.b, rest[1:]...)}, nil
+	return lineParams{p.b, p.shared, p.end}, nil
 }
 
 // enqueueLine is enqueueOwned for a call already a line.
-func (h *host) enqueueLine(ctx context.Context, line []byte, done chan error, c *call, state callState) error {
-	req := writeReq{b: line, done: done}
+func (h *host) enqueueLine(ctx context.Context, req writeReq, c *call, state callState) error {
 	for {
 		h.mu.Lock()
 		if !h.alive() {
@@ -2257,6 +2498,9 @@ func (h *host) tookWrite() {
 // writerLoop is the one goroutine that writes the child's stdin, until the
 // host is gone or a write fails. A failed write fails the host, so nobody
 // waiting on a write result is left waiting for a host that is already gone.
+// Not once it is being stopped: a request given up on as magpie quits sends an
+// abort after the input was closed, and the host was taken for gone in the
+// middle of a renewal, with nobody left waiting for it.
 func (h *host) writerLoop() {
 	for {
 		select {
@@ -2270,7 +2514,15 @@ func (h *host) writerLoop() {
 				}
 				return
 			}
-			_, err := h.in.Write(req.b)
+			err := req.writeTo(h.in)
+			if err != nil && h.isStopping() {
+				// stop closed its input: it isn't gone yet, it may be saving a
+				// sign-in, and its output says when it is
+				if req.done != nil {
+					req.done <- err
+				}
+				continue
+			}
 			if err != nil {
 				// End the host before the writer's caller hears of it, so a
 				// caller freed by the failure finds the host already dead.
@@ -2401,7 +2653,7 @@ func (h *host) pumpCtrl() {
 			ct.c.transition(callAbortWritten, nil, nil)
 		}
 		if ct.credit > 0 {
-			_ = h.enqueueLine(h.ctx, creditLine(ct.c.id, ct.credit), nil, ct.c, callActive)
+			_ = h.enqueueLine(h.ctx, writeReq{b: creditLine(ct.c.id, ct.credit)}, ct.c, callActive)
 		}
 	}
 }
@@ -2578,7 +2830,7 @@ func (h *host) call(ctx context.Context, method string, params, out any) error {
 	c.mu.Unlock()
 	line, err := callLine(id, method, params)
 	if err == nil {
-		err = h.enqueueLine(ctx, line, nil, c, callSending)
+		err = h.enqueueLine(ctx, line, c, callSending)
 	}
 	if err != nil {
 		c.settle(err)
@@ -2937,7 +3189,7 @@ func Fetch(ctx context.Context, r FetchRequest) (*http.Response, error) {
 		return nil, err
 	}
 	c.watchCtx(ctx)
-	err = h.enqueueLine(ctx, line, nil, c, callSending)
+	err = h.enqueueLine(ctx, line, c, callSending)
 	if err != nil {
 		c.settle(err)
 		return nil, err

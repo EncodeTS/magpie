@@ -443,6 +443,136 @@ func TestReadNowOfADraft(t *testing.T) {
 	}
 }
 
+// A change reads its file with the parse and the text kept of it, not made
+// again: a sync with nothing to change parsed a config of 11k tables and
+// copied it several times over each time.
+func TestOnceReadsWhatIsKept(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	write := func(text string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	top := func(file, key, want string) {
+		t.Helper()
+		if v, _ := GetTOMLTop(file, key); v != want {
+			t.Errorf("%s is %q, want %q", key, v, want)
+		}
+	}
+	const text = "model = \"a\"\neffort = \"low\"\n\n[tools]\nweb = \"on\"\n"
+	write(text)
+	top(path, "model", "a")
+	if err := Once(path, func(file string) error {
+		n := tomlParses.Load()
+		top(file, "effort", "low")
+		if tools, _ := GetTOMLTable(file, "tools"); tools["web"] != "on" {
+			t.Errorf("tools: %v", tools)
+		}
+		if WrittenSince(file) {
+			t.Error("nothing wrote it")
+		}
+		if got := tomlParses.Load() - n; got != 0 {
+			t.Errorf("read, the file is parsed %d times more", got)
+		}
+		// what Read gives is the caller's own
+		mine, _ := Read(file)
+		mine[0] = 'M'
+		top(file, "model", "a")
+		if err := SetTOMLTop(file, KV{"model", "b"}); err != nil {
+			return err
+		}
+		top(file, "model", "b")
+		top(path, "model", "a")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := read(t, path), strings.Replace(text, `"a"`, `"b"`, 1); got != want {
+		t.Errorf("written %q, want %q", got, want)
+	}
+
+	// written while the change goes on, the change still reads what it began with
+	write(text)
+	if err := Once(path, func(file string) error {
+		write("model = \"theirs\"\n")
+		top(file, "model", "a")
+		top(file, "effort", "low")
+		top(path, "model", "theirs")
+		if !WrittenSince(file) {
+			t.Error("written since, it isn't said so")
+		}
+		write(text)
+		if WrittenSince(file) {
+			t.Error("it says what it said")
+		}
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+		if !WrittenSince(file) {
+			t.Error("gone, it isn't said so")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Once(path, func(file string) error {
+		if WrittenSince(file) {
+			t.Error("there was none, and is none")
+		}
+		write("")
+		if !WrittenSince(file) {
+			t.Error("made, it isn't said so")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A file marked Private is made for its user alone, with the folder it
+// needs, and one that is there keeps its mode.
+func TestOncePrivate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no such modes there")
+	}
+	home := t.TempDir()
+	mode := func(p string) os.FileMode {
+		t.Helper()
+		st, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.Mode().Perm()
+	}
+	set := func(file string) error {
+		defer Private(file)
+		return SetJSON(file, KV{Path: "key", Value: "k"})
+	}
+	alone, inner, open := filepath.Join(home, "a", "s.json"), filepath.Join(home, "b", "s.json"), filepath.Join(home, "c.json")
+	if err := os.WriteFile(open, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range []error{
+		Once(alone, set),
+		Once(inner, func(file string) error { return Once(file, set) }),
+		Once(open, set),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for p, want := range map[string]os.FileMode{
+		alone: 0o600, filepath.Dir(alone): 0o700,
+		inner: 0o600, filepath.Dir(inner): 0o700,
+		open: 0o644,
+	} {
+		if got := mode(p); got != want {
+			t.Errorf("%s is %o, want %o", p, got, want)
+		}
+	}
+}
+
 // A change whose last file can't be written is taken back out of the ones
 // written before it, each only while it says exactly what it was given: one
 // another app wrote meanwhile stays as that app left it, told as such, and

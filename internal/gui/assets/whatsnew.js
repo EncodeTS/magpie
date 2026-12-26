@@ -305,6 +305,7 @@ async function showWhatsNew(releases, auto, more = {}) {
 // never as HTML; #123 links the issue.
 function noteBlocks(md) {
   const box = el("div", "wn-notes");
+  box.dataset.noPii = ""; // public: the people named in them are thanked, no account of this user's
   const lines = String(md || "").split(/\r?\n/);
   let list = null;
   for (let i = 0; i < lines.length; i++) {
@@ -405,12 +406,15 @@ const NOTE_ORDER = ["Features", "Improvements", "Performance Improvements", "Bug
 // GUI's own words (site/notes.mjs AREAS, which has the same keys in the
 // same order); a line with none goes under Other, last.
 const NOTE_AREAS = ["Routing", "Agents", "Providers", "Plugins", "Usage", "Sessions", "Library", "Masking", "Artifacts", "Settings", "Interface", "Other"];
-let noteAreaKeys;
-// noteArea is the area key a heading's text names, in any language the GUI
-// has, or ""
+// NOTE_AREAS_ZH are their names in the notes' Chinese, which a page in
+// Traditional Chinese reads too and has no Simplified words for.
+const NOTE_AREAS_ZH = ["路由", "Agent", "供应商", "插件", "用量", "会话", "资源库", "脱敏", "Artifacts", "设置", "界面", "其他"];
+// noteArea is the area key a heading's text names, in the notes' languages
+// or the page's own, or ""
 function noteArea(s) {
-  noteAreaKeys ??= new Map(NOTE_AREAS.flatMap((k) => [k, ...Object.values(I18N).map((d) => d[k])].filter(Boolean).map((w) => [w.toLowerCase(), k])));
-  return noteAreaKeys.get(String(s).trim().replace(/[:：]$/, "").replace(/\s+/g, " ").toLowerCase()) || "";
+  const said = String(s).trim().replace(/[:：]$/, "").replace(/\s+/g, " ").toLowerCase();
+  const words = Object.values(I18N);
+  return NOTE_AREAS.find((k, i) => [k, NOTE_AREAS_ZH[i], ...words.map((d) => d[k])].some((w) => w?.toLowerCase() === said)) || "";
 }
 
 // mergedNotes draws many releases' notes as one (the owner: nine releases
@@ -468,6 +472,7 @@ function mergedNotes(releases, total = 0) {
   }
   const rank = (k) => { const i = NOTE_ORDER.findIndex((o) => t(o) === k); return i < 0 ? NOTE_ORDER.length : i; };
   const box = el("div", "wn-notes wn-merged");
+  box.dataset.noPii = "";
   const vs = releases.map((r) => r.version);
   const span = total > vs.length
     ? t("{n} releases · the newest {m} shown, {from} – {to}", { n: total, m: vs.length, from: "v" + vs.at(-1), to: "v" + vs[0] })

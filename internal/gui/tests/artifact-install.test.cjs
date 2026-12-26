@@ -16,6 +16,7 @@ const path = require("node:path");
 const { test } = require("node:test");
 const vm = require("node:vm");
 const { chromium, webkit } = require("playwright");
+const { overSockets } = require("./artifact-streams.cjs");
 
 const dir = path.resolve(__dirname, "../../artifact");
 const shellJS = fs.readFileSync(path.join(dir, "shell.js"), "utf8").replace(/\n+$/, "");
@@ -85,6 +86,7 @@ async function fakeMagpie(t, lang, pinned) {
     res.end();
   });
   t.after(() => { for (const s of streams) s.destroy(); server.close(); });
+  overSockets(server);
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   return { base: `http://127.0.0.1:${server.address().port}`, state };
 }
@@ -245,7 +247,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
   });
 
   const words = {
-    zh: ["安装“Export”？", "它在自己的窗口里打开，总是最新版本。", "安装为应用"],
+    zh: ["安装「Export」？", "它在自己的窗口里打开，总是最新版本。", "安装为应用"],
     "zh-TW": ["安裝「Export」？", "它在自己的視窗裡開啟，永遠是最新版本。", "安裝為應用程式"],
     ja: ["「Export」をインストールしますか？", "専用のウインドウで、常に最新のバージョンで開きます。", "アプリとしてインストール"],
     de: ["„Export“ installieren?", "Sie öffnet sich in einem eigenen Fenster, immer in der neuesten Version.", "Als App installieren"]

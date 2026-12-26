@@ -109,7 +109,7 @@
      "name": "Claude Code 的 Code Mode 能通过 magpie 用吗？",
      "acceptedAnswer": {
       "@type": "Answer",
-      "text": "不能。Claude Code 只在直连 Anthropic API 时才开启 Code Mode：ANTHROPIC_BASE_URL 指向 api.anthropic.com 以外的地址，或设置了 ANTHROPIC_AUTH_TOKEN 时，它会用普通工具启动，并提示 “it only works directly with the Anthropic API”。这是 Claude Code 自己的检查，对 magpie 提供的所有模型都一样，包括 Claude 订阅和 Anthropic API key 的模型。要用 Code Mode，在 magpie 里给 Claude Code 选它自己的模型，让它直连 Anthropic，再用 CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1 启动 claude。Code Mode 还需要 Claude Code 下载的功能开关，所以别在 magpie 的 Agents 页面关掉 Claude Code 的遥测。"
+      "text": "不能。Claude Code 只在直连 Anthropic API 时才开启 Code Mode：ANTHROPIC_BASE_URL 指向 api.anthropic.com 以外的地址，或设置了 ANTHROPIC_AUTH_TOKEN 时，它会用普通工具启动，并提示「it only works directly with the Anthropic API」。这是 Claude Code 自己的检查，对 magpie 提供的所有模型都一样，包括 Claude 订阅和 Anthropic API key 的模型。要用 Code Mode，在 magpie 里给 Claude Code 选它自己的模型，让它直连 Anthropic，再用 CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1 启动 claude。Code Mode 还需要 Claude Code 下载的功能开关，所以别在 magpie 的 Agents 页面关掉 Claude Code 的遥测。"
      }
     },
     {
@@ -206,6 +206,7 @@
     <a href="#settings">settings.json 里改了什么</a>
     <a href="#subscriptions">ChatGPT、Copilot 订阅</a>
     <a href="#routing">多个 Key 轮换</a>
+    <a href="#auto-mode">自动模式</a>
     <a href="#faq">常见问题</a>
   </aside>
 
@@ -232,7 +233,7 @@
     <div class="code"><span class="lang">终端</span><button class="copy" data-copy="ex-cc-cli">复制</button><pre id="ex-cc-cli">magpie provider add deepseek sk-…
 magpie models                       # 列出所有模型，格式为 provider/model
 magpie claude deepseek/deepseek-v4-pro</pre></div>
-    <p>模型 ID 用的是 magpie 的格式 <code>provider/model</code>。在 Claude Code 里，<code>/model</code> 也会列出 magpie 的模型，标着 “via magpie”，直接在里面切换即可。</p>
+    <p>模型 ID 用的是 magpie 的格式 <code>provider/model</code>。在 Claude Code 里，<code>/model</code> 也会列出 magpie 的模型，标着「via magpie」，直接在里面切换即可。</p>
     <div class="callout"><b>智谱 GLM Coding Plan。</b>添加智谱 GLM 或 Z.ai 时，选你的 Key 对应的套餐。Coding Plan 的 Key 有自己的接口地址，发到按量付费的接口会提示余额不足。</div>
     <div class="callout"><b>想让 <code>claude</code> 继续用自己的账号？</b>在 magpie 里不连接 Claude Code，需要换模型时运行 <code>claude-magpie</code>。它启动的还是同一个 <code>claude</code>，只在这次会话里用 magpie 的设置，不会改写 <code>settings.json</code>。详见 <a href="/docs/zh/start#agents">快速上手</a>。</div>
 
@@ -284,6 +285,31 @@ magpie claude codex/gpt-5.5</pre></div>
 
     <p><b>按供应商：</b><a href="/docs/zh/deepseek">DeepSeek</a> · <a href="/docs/zh/kimi">Kimi 与 Kimi Code</a> · <a href="/docs/zh/glm">GLM 编程套餐</a> · <a href="/docs/zh/volcengine">火山方舟</a> · <a href="/docs/zh/tencent-cloud">腾讯云</a> · <a href="/docs/zh/baidu-qianfan">百度千帆</a> · <a href="/docs/zh/siliconflow">硅基流动</a> · <a href="/docs/zh/modelscope">魔搭</a> · <a href="/docs/zh/huaweicloud">华为云 MaaS</a> · <a href="/docs/zh/xiaomi-mimo">小米 MiMo</a> · <a href="/docs/zh/stepfun">阶跃星辰</a> · <a href="/docs/zh/longcat">LongCat</a> · <a href="/docs/zh/qwen">通义千问</a> · <a href="/docs/zh/minimax">MiniMax</a> · <a href="/docs/zh/anthropic">Anthropic</a> · <a href="/docs/zh/openai">OpenAI</a> · <a href="/docs/zh/gemini">Gemini</a> · <a href="/docs/zh/grok">Grok</a> · <a href="/docs/zh/mistral">Mistral</a> · <a href="/docs/zh/openrouter">OpenRouter</a> · <a href="/docs/zh/copilot">GitHub Copilot</a> · <a href="/docs/zh/ollama">Ollama</a></p>
 
+    <h2 id="auto-mode"><a class="anchor" href="#auto-mode">其他厂商的模型和自动模式</a></h2>
+    <p>自动模式下，Claude Code 每做一个操作，都会先让模型检查一遍。用 Claude 订阅或 Anthropic API key 的 Claude 模型时，检查由 Anthropic 的服务器做。用其他模型时，Claude Code 通过 magpie 自己检查，用的是 Claude Code 那一行「<span class="ui">自动模式</span>」里选的模型。</p>
+    <p>后一种检查到 2027 年 2 月 16 日 18:00（UTC，北京时间 17 日凌晨 2:00）为止，Claude Code 2.1.345 及以上版本都会停掉。在那之后，用其他厂商的模型开自动模式，Claude Code 仍然能读文件，也能改项目里的大部分文件；其他原本要检查的操作，在终端里会逐个问你，<code>claude -p</code> 则会报错退出。可以改成这样用：</p>
+    <ul>
+      <li><b>在终端里：手动模式加允许规则。</b>规则允许的操作直接执行，其余的 Claude Code 会问你。用 <code>/permissions</code> 添加规则，或者写进 <code>~/.claude/settings.json</code>。</li>
+      <li><b>在脚本里：<code>dontAsk</code> 加允许规则。</b>规则允许的操作直接执行，其余的一律拒绝，不会停下来等人。</li>
+    </ul>
+    <div class="code"><span class="lang">~/.claude/settings.json</span><button class="copy" data-copy="ex-cc-manual">复制</button><pre id="ex-cc-manual">{
+  "permissions": {
+    "defaultMode": "manual",
+    "allow": ["Bash(npm test)", "Bash(git diff *)"]
+  }
+}</pre></div>
+    <div class="code"><span class="lang">终端</span><button class="copy" data-copy="ex-cc-dontask">复制</button><pre id="ex-cc-dontask">claude -p "跑一遍测试" --permission-mode dontAsk --allowedTools "Bash(npm test)" "Read"</pre></div>
+    <p>只允许那些你不看也放心执行的命令。你自己写的拒绝和询问规则，仍然排在允许规则前面。完整的规则写法见 <a href="https://code.claude.com/docs/en/permissions">Claude Code 的权限文档</a>。</p>
+
+    <h3 id="auto-mode-check"><a class="anchor" href="#auto-mode-check">手动模式下让你选的模型来检查</a></h3>
+    <p>不想什么都写规则，可以让「<span class="ui">自动模式</span>」里选的模型替你回答一部分询问。在 Claude Code 那一行点开这一格，选某个供应商的模型（不能是路由组或 Claude 模型），再打开「<span class="ui">手动模式下检查操作</span>」。你不打开，它就一直是关的；只对这台电脑上 2.1.337 及以上版本的 Claude Code 有效。</p>
+    <ul>
+      <li><b>它认为明确安全的操作直接执行。</b>其余的照常问你，<code>claude -p</code> 里则不执行。出错、25 秒内没有回答、回答不明确，都不算安全。</li>
+      <li><b>你写的拒绝和询问规则照样优先。</b>检查不会越过它们。</li>
+      <li><b>每检查一次，就用你在那个供应商的账号请求一次这个模型。</b>发过去的是你输入的话、agent 之前做过的操作和这次的操作，不包括命令的输出。Claude Code 原本要问你的每次文件修改，也都会检查。</li>
+    </ul>
+    <p>这个检查不如 Anthropic 自己的检查可靠。模型可能看错一条命令会做什么，也看不到脚本里写了什么；agent 读过恶意网页后写出的命令，如果说得像那么回事，也可能骗过它。绝不能执行的操作，请写成拒绝规则；放错一次就会有大损失的地方，不要打开它。</p>
+
     <h2 id="faq"><a class="anchor" href="#faq">常见问题</a></h2>
     <h3>需要自己设置 <code>ANTHROPIC_BASE_URL</code> 吗？</h3>
     <p>不需要，magpie 会写进 Claude Code 的 <code>settings.json</code>。如果你的 shell 环境变量里设了 <code>CLAUDE_CODE_USE_BEDROCK</code>、<code>CLAUDE_CODE_USE_VERTEX</code> 等云厂商开关，Claude Code 会把请求发到那个云而不是 magpie；magpie 会提示你，把它从 shell 配置里删掉即可。</p>
@@ -296,7 +322,7 @@ magpie claude codex/gpt-5.5</pre></div>
     <h3>能保留 claude.ai 的登录吗？</h3>
     <p>Claude Code 那一行有个登录方式设置。默认的 <span class="ui">magpie 的密钥</span> 下，Claude Code 接入 magpie 期间会退出 claude.ai，所以 <code>/usage</code> 里的套餐额度、connectors、语音和 <code>/teleport</code> 不可用。选 <span class="ui">claude.ai</span> 则保留登录，magpie 不会把它转发出去。两种方式下 Remote Control 和 ultrareview 都不可用。</p>
     <h3>Claude Code 的 Code Mode 能通过 magpie 用吗？</h3>
-    <p>不能。Claude Code 只在直连 Anthropic API 时才开启 Code Mode：<code>ANTHROPIC_BASE_URL</code> 指向 <code>api.anthropic.com</code> 以外的地址，或设置了 <code>ANTHROPIC_AUTH_TOKEN</code> 时，它会用普通工具启动，并提示 “it only works directly with the Anthropic API”。这是 Claude Code 自己的检查，对 magpie 提供的所有模型都一样，包括 Claude 订阅和 Anthropic API key 的模型。要用 Code Mode，在 magpie 里给 Claude Code 选它自己的模型，让它直连 Anthropic，再用 <code>CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1</code> 启动 <code>claude</code>。Code Mode 还需要 Claude Code 下载的功能开关，所以别在 magpie 的 Agents 页面关掉 Claude Code 的遥测。</p>
+    <p>不能。Claude Code 只在直连 Anthropic API 时才开启 Code Mode：<code>ANTHROPIC_BASE_URL</code> 指向 <code>api.anthropic.com</code> 以外的地址，或设置了 <code>ANTHROPIC_AUTH_TOKEN</code> 时，它会用普通工具启动，并提示「it only works directly with the Anthropic API」。这是 Claude Code 自己的检查，对 magpie 提供的所有模型都一样，包括 Claude 订阅和 Anthropic API key 的模型。要用 Code Mode，在 magpie 里给 Claude Code 选它自己的模型，让它直连 Anthropic，再用 <code>CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1</code> 启动 <code>claude</code>。Code Mode 还需要 Claude Code 下载的功能开关，所以别在 magpie 的 Agents 页面关掉 Claude Code 的遥测。</p>
     <h3>Claude 订阅和 DeepSeek 能一起用吗？</h3>
     <p>能。在 magpie 里登录 Claude，它的模型以 <code>claude/…</code> 出现在同一个列表里。Claude 订阅的请求通过你电脑上安装的 Claude Code 发出。</p>
     <h3>怎么撤销？</h3>

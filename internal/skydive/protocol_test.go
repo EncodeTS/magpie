@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/yetone/magpie/internal/skydive/turn"
 )
 
 func code(err error) string {
@@ -56,14 +58,18 @@ func TestParseCommands(t *testing.T) {
 
 func TestAmbiguousCommands(t *testing.T) {
 	for raw, want := range map[string]string{
-		`{"type":"hold","key":"a","button":"left"}`:    "ambiguous_key_change",
-		`{"type":"press","key":"a","character":"b"}`:   "ambiguous_key_command",
-		`{"type":"hotkey","name":"copy","key":"c"}`:    "ambiguous_key_command",
-		`{"type":"hotkey"}`:                            "unsupported_hotkey",
-		`{"x":1}`:                                      "invalid_command",
-		`{"type":"move","x":{"absolute":1}}`:           "",
-		`{"type":"move","x":{}}`:                       "invalid_command",
-		`{"type":"hotkey","keys":["mission_control"]}`: "",
+		`{"type":"hold","key":"a","button":"left"}`:          "ambiguous_key_change",
+		`{"type":"hold","character":"1"}`:                    "", // as ChatGPT's model sends it
+		`{"type":"release","character":"1"}`:                 "",
+		`{"type":"hold","character":"1","key":"a"}`:          "ambiguous_key_change",
+		`{"type":"release","character":"1","button":"left"}`: "ambiguous_key_change",
+		`{"type":"press","key":"a","character":"b"}`:         "ambiguous_key_command",
+		`{"type":"hotkey","name":"copy","key":"c"}`:          "ambiguous_key_command",
+		`{"type":"hotkey"}`:                                  "unsupported_hotkey",
+		`{"x":1}`:                                            "invalid_command",
+		`{"type":"move","x":{"absolute":1}}`:                 "",
+		`{"type":"move","x":{}}`:                             "invalid_command",
+		`{"type":"hotkey","keys":["mission_control"]}`:       "",
 	} {
 		if _, err := ParseCommand(json.RawMessage(raw)); code(err) != want {
 			t.Errorf("%s: %v, want %q", raw, err, want)
@@ -169,6 +175,17 @@ func TestOfferBody(t *testing.T) {
 		if b := (Offer{Inspect: on}).Body(); strings.Contains(string(b), `"inspect":true`) != on || strings.Contains(string(b), `"inspect":false`) {
 			t.Errorf("shown closer %v: %s", on, b)
 		}
+	}
+	// what the user speaks is for a model that takes words, not ChatGPT's
+	speaks := turn.Speech{Known: []string{"zh", "en-US"}}
+	for model, want := range map[string]bool{"": false, ModelFastest: false, "plan/m1": true} {
+		b := string(Offer{Model: model, Speech: speaks}.Body())
+		if strings.Contains(b, `"`+turn.SpeechKey+`":{"known":["zh","en-US"]}`) != want || strings.Contains(b, `"known"`) != want {
+			t.Errorf("%q is told what they speak, want %v: %s", model, want, b)
+		}
+	}
+	if b := (Offer{Model: "plan/m1"}).Body(); strings.Contains(string(b), turn.SpeechKey) {
+		t.Errorf("told what nobody knows: %s", b)
 	}
 	if b := (Offer{Model: ModelFastest}).Body(); strings.Contains(string(b), `"context"`) || !strings.Contains(string(b), ModelFastest) {
 		t.Errorf("%s", b)

@@ -49,7 +49,7 @@ const morning = {
 
 const words = {
   en: { cond: "22:00–08:00 Mon–Fri", story: "rule 1 matches — 22:00–08:00 Mon–Fri —", night: "runs past midnight, into the next day", every: "every day", weekdays: "weekdays", sat: "Sat", monSat: "Mon–Sat", edit: "Edit", add: "Add a rule", save: "Save", hours: "Hours and days", over: "by rule 1, but the rule's hours are over, so turn 3 goes where the group routes it." },
-  zh: { cond: "周一–周五 22:00–08:00", story: "规则 1", night: "跨过午夜，到第二天", every: "每天", weekdays: "工作日", sat: "周六", monSat: "周一–周六", edit: "编辑", add: "添加规则", save: "保存", hours: "时段", over: "依据的是规则 1，但该规则的时段已过，所以第 3 轮" },
+  zh: { cond: "周一–周五 22:00–08:00", story: "规则 1", night: "跨过午夜，到第二天", every: "每天", weekdays: "工作日", sat: "周六", monSat: "周一–周六", edit: "编辑", add: "添加规则", save: "保存", hours: "时段", over: "该规则的时段已过；第 3 轮按组的路由方式重新选择" },
 };
 
 function serve(lang, posts, routes = [route]) {
@@ -120,6 +120,18 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const days1 = rows.first().locator("button.rt-cond", { hasText: lang === "en" ? "Mon–Fri" : "周一–周五" });
       assert.equal(await days1.getAttribute("class"), "rt-cond on");
       assert.equal(await rows.first().locator(".rt-rwarn").textContent(), w.night);
+      // a box is left as Save is pressed: words that stay the same aren't
+      // written again, as WebKit moved Save from under the pointer while
+      // they were gone, and the click was lost
+      assert.deepEqual(await tm1.locator("input").first().evaluate((box) => {
+        box.focus({ preventScroll: true });
+        const o = new MutationObserver(() => {});
+        o.observe(box.closest(".rt-gedit"), { subtree: true, childList: true });
+        box.blur();
+        const again = o.takeRecords().filter((m) => m.addedNodes.length).map((m) => m.target.textContent);
+        o.disconnect();
+        return again;
+      }), [], "leaving the box wrote words that hadn't changed");
 
       // a second rule: its hours typed, nothing moved by a click. The
       // reader wheels Add a rule into view first: the editor runs past the

@@ -158,16 +158,17 @@ func whyUnserved(entries []Entry, find entryOf, off func(pid, model string) bool
 		if !slices.Contains(icons, p.Icon) {
 			icons = append(icons, p.Icon)
 		}
-		// a group of image and video models is for the images and video
-		// routes, offered to no agent's conversation (MakesOnly)
-		if found++; makesOnlyIn(entries, find, p, m) != "" {
+		// a group of models that hold no conversation (image, video,
+		// embedding, rerank and audio ones) is for their own routes,
+		// offered to no agent's conversation (noChatIn)
+		if found++; noChatIn(entries, find, p, m) != "" {
 			makers++
 			continue
 		}
 		// a model turned off is in no provider's entries, so it reads as
 		// unticked too: asked first
 		switch {
-		case off(p.ID, m):
+		case off(p.ID, m) || find(p.ID, m) < 0 && offAsListed(p, m):
 			turnedOff = true
 		case unpicked(find, p, listedSpelling(entries, p.ID, m)):
 			unticked = true

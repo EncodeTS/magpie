@@ -37,6 +37,8 @@ var Vars = []string{
 	"CLAUDE_CODE_GIT_BASH_PATH",
 	// Zed, or a fork of it that keeps its settings (ZedG)
 	"MAGPIE_ZED_BIN", "MAGPIE_ZED_CONFIG_DIR", "MAGPIE_ZED_PROCESS_NAMES",
+	// ZCode's command, when it isn't zcode on PATH
+	"MAGPIE_ZCODE_BIN",
 	// Codex's state database, when it is kept apart from CODEX_HOME
 	"CODEX_SQLITE_HOME",
 	// Gemini CLI's session/config home
@@ -191,6 +193,8 @@ var Vars = []string{
 	// mise's and asdf's folders, whose shims stand for an agent's CLI and
 	// whose installs hold the Node versions it is under
 	"MISE_DATA_DIR", "ASDF_DIR",
+	// Tern's folder, which holds the omp it installs (proc.ternOmp)
+	"TERN_CONFIG_DIR",
 	// cargo's folder, whose bin holds an rtk cargo installed: the Library
 	// finds rtk there and upgrades it with cargo (cargoBins)
 	"CARGO_HOME",
@@ -214,6 +218,7 @@ var NotPaths = map[string]bool{
 	"PI_CONFIG_DIR": true, "OPENCODE_DB": true,
 	"STEPCODE_CONFIG_DIR": true,
 	"MAGPIE_ZED_BIN":      true, "MAGPIE_ZED_PROCESS_NAMES": true,
+	"MAGPIE_ZCODE_BIN":   true,
 	"PENGUIN_PROJECT_ID": true,
 	"OPENCLAW_PROFILE":   true,
 }

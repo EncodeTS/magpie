@@ -3,6 +3,7 @@ package turn
 import (
 	"bytes"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -21,7 +22,7 @@ func noise(n int) []byte {
 func TestStillParts(t *testing.T) {
 	at := time.UnixMilli(1_800_000_000_123)
 	for _, n := range []int{1, partBytes - 1, partBytes, partBytes + 1, 700_001} {
-		in := Still{ID: "s1", Width: 1280, Height: 720, Type: StillType, At: at, Data: noise(n)}
+		in := Still{ID: "s1", Width: 1280, Height: 720, Type: StillType, At: at, Held: []string{"1", "shift"}, Data: noise(n)}
 		evs := in.Events()
 		var j Joiner
 		var got *Still
@@ -40,7 +41,7 @@ func TestStillParts(t *testing.T) {
 		if got == nil {
 			t.Fatalf("%d bytes: never whole", n)
 		}
-		if !bytes.Equal(got.Data, in.Data) || got.ID != "s1" || got.Width != 1280 || got.Height != 720 || got.Type != StillType || got.At.UnixMilli() != at.UnixMilli() {
+		if !bytes.Equal(got.Data, in.Data) || got.ID != "s1" || got.Width != 1280 || got.Height != 720 || got.Type != StillType || got.At.UnixMilli() != at.UnixMilli() || !slices.Equal(got.Held, in.Held) {
 			t.Errorf("%d bytes: got %d bytes, %+v", n, len(got.Data), got.At)
 		}
 	}
@@ -126,6 +127,46 @@ func TestByStills(t *testing.T) {
 	for m, want := range map[string]bool{"": false, "sd-fast": false, "sd-ultrafast": false, "claude/opus": true, "codex/gpt-5.6": true} {
 		if ByStills(m) != want {
 			t.Errorf("%q: %v", m, !want)
+		}
+	}
+}
+
+func TestHears(t *testing.T) {
+	const session = "v=0\r\na=sendrecv\r\n"
+	const video = "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\n"
+	const audio = "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\n"
+	for sdp, want := range map[string]bool{
+		"":                               false,
+		video:                            false,
+		video + audio + "a=recvonly\r\n": true,
+		video + audio + "a=sendrecv\r\n": true,
+		video + audio:                    true, // both ways, when it says nothing
+		video + audio + "a=inactive\r\n": false,
+		video + audio + "a=sendonly\r\n": false,
+		video + "m=audio 0 UDP/TLS/RTP/SAVPF 111\r\na=recvonly\r\n":                                false,
+		audio + "a=inactive\r\n" + video:                                                           false,
+		audio + "a=recvonly\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=inactive\r\n": true,
+	} {
+		if got := Hears(session + sdp); got != want {
+			t.Errorf("%v for %q", got, sdp)
+		}
+	}
+}
+
+func TestPlain(t *testing.T) {
+	for in, want := range map[string]string{
+		"Done.":                      "Done.",
+		"The largest tile is **4**.": "The largest tile is 4.",
+		"最大的数字是**4**，共 **2** 个。":         "最大的数字是4，共 2 个。",
+		"## Done\nSaved as `a_b.txt`.\n": "Done\nSaved as a_b.txt.",
+		"2**8 is 256, 3**2 is 9":         "2**8 is 256, 3**2 is 9",
+		"f(**kwargs)":                    "f(**kwargs)",
+		"a ** b ** c":                    "a ** b ** c",
+		"- one\n- two":                   "- one\n- two",
+		"Number #3 is `":                 "Number #3 is `",
+	} {
+		if got := Plain(in); got != want {
+			t.Errorf("%q is shown %q, not %q", in, got, want)
 		}
 	}
 }

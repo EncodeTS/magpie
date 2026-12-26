@@ -111,6 +111,29 @@ type caller struct {
 	// catalog.Self, the one that sent it here last; of a model list, the
 	// magpie asking for it (provider.SelvesHeader, remote_loop.go)
 	selves []string
+	// elsewhere: the agent is on another computer (agentElsewhere), and
+	// so is the folder it names
+	elsewhere bool
+	// api: the API the agent speaks, as the magpie that passed the request
+	// on named it (provider.CallerAPIHeader), "" when none did
+	// (withClientAPI)
+	api provider.Protocol
+}
+
+// agentElsewhere: the agent r is from works on another computer, c what
+// its headers say of it. r's connection was made there, or came through a
+// proxy or tunnel (ownComputer), or a magpie on another computer passed it
+// on, over a forwarded port too. A second magpie on this computer that
+// shares its settings is this computer's.
+func agentElsewhere(r *http.Request, c caller) bool {
+	if !ownComputer(r) {
+		return true
+	}
+	if c.via == "" {
+		return false
+	}
+	id, _ := usage.Computer()
+	return c.viaID != id
 }
 
 type callerCtx struct{}
@@ -199,6 +222,7 @@ func withCaller(next http.Handler) http.Handler {
 		r.Header.Del(MaskedAsHeader)
 		r.Header.Del(ViaChainHeader)
 		r.Header.Del(provider.SelvesHeader)
+		r.Header.Del(provider.CallerAPIHeader)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -241,6 +265,7 @@ func callerFrom(r *http.Request) caller {
 		if v := strings.TrimSpace(r.Header.Get(MaskedAsHeader)); len(v) <= 128 {
 			c.maskedAs = v
 		}
+		c.api = protocolNamed(r.Header.Get(provider.CallerAPIHeader))
 		if a := label(r.Header.Get(AgentHeader)); a != "" {
 			c.agent = usage.AgentOf(a)
 			c.via = label(r.Header.Get(ViaHeader))
@@ -257,6 +282,7 @@ func callerFrom(r *http.Request) caller {
 		// Desktop's keeps a settings.json of its own
 		c.claudeHere = (c.agent == "claude" || fromClaudeCode(r.Header)) && c.agent != "claude-desktop" && local(r)
 	}
+	c.elsewhere = agentElsewhere(r, c)
 	return c
 }
 
@@ -314,7 +340,9 @@ func callerOf(r *http.Request) caller {
 	if c, ok := r.Context().Value(callerCtx{}).(caller); ok {
 		return c
 	}
-	return caller{agent: agentOf(r)}
+	c := caller{agent: agentOf(r)}
+	c.elsewhere = agentElsewhere(r, c)
+	return c
 }
 
 // ruleAgentOf is the agent a group's rules (pause, send-to, agents=)
@@ -374,6 +402,11 @@ func passOnCaller(ctx context.Context, req *http.Request) {
 		// masked here already: the other magpie, masking by the same
 		// settings, doesn't again
 		req.Header.Set(MaskedAsHeader, fp)
+	}
+	req.Header.Del(provider.CallerAPIHeader)
+	if api := clientAPI(ctx); api != "" {
+		// the API the agent speaks, for a plugin there (withClientAPI)
+		req.Header.Set(provider.CallerAPIHeader, string(api))
 	}
 	if !ok {
 		return

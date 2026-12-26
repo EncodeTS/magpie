@@ -790,8 +790,7 @@ func thinkingOffWithLong(body []byte, keepLong bool) ([]byte, *heldLong) {
 		copy(members, oldMembers)
 		members[len(oldMembers)] = memberSpan{k0: ks, k1: ke, v0: vs, v1: ve}
 		end := len(b) - 1
-		seen := seenAfter(body, out, bodyEdit{at: end, old: len(body) - end, now: len(out) - end})
-		return out, &heldLong{n: len(out), valid: true, members: members, seen: seen}
+		return out, longAfter(body, out, members, bodyEdit{at: end, old: len(body) - end, now: len(out) - end})
 	}
 	return out, nil
 }
@@ -820,7 +819,29 @@ func anthropicReplaysThinking(host, model string) bool {
 // group that falls from Claude to DeepSeek sends both (#1611). Every other
 // message, and a body with nothing to change, goes byte for byte.
 func withThinkingOnToolTurns(body []byte) []byte {
-	if !bodyHas(body, `"tool_use"`) && !bodyHas(body, `"redacted_thinking"`) {
+	return thinkingAsRead(body, true, false)
+}
+
+// signedThinkingWanted is whether p's Messages API turns a request away
+// for a thinking block that doesn't say its signature: OpenRouter's, whose
+// request schema has it as a string for every model ("Invalid Anthropic
+// Messages API request"), empty being one. dsh keeps the thinking of a
+// model that signs none without the field (cxzlw on Discord: 209 of the
+// 223 blocks of one request). A Claude model checks what the signature
+// says, and is sent no unsigned thinking (withoutForeignThinking).
+func signedThinkingWanted(p provider.Provider, model string) bool {
+	return !anthropicModel.MatchString(model) &&
+		(p.VendorHost() == "openrouter.ai" || provider.HostOf(p.Base(provider.Anthropic)) == "openrouter.ai")
+}
+
+// thinkingAsRead is withThinkingOnToolTurns where the upstream replays a
+// turn's thinking, and, where it wants it signed (signedThinkingWanted),
+// gives each of the client's thinking blocks with no signature, or a null
+// one, an empty one. The rest goes byte for byte.
+func thinkingAsRead(body []byte, replays, signs bool) []byte {
+	replays = replays && (bodyHas(body, `"tool_use"`) || bodyHas(body, `"redacted_thinking"`))
+	signs = signs && thinkingTyped(body)
+	if !replays && !signs {
 		return body
 	}
 	// every decode shares body's bytes, and every write is marshalRaw's,
@@ -869,9 +890,17 @@ func withThinkingOnToolTurns(body []byte) []byte {
 			switch t.Type {
 			case "thinking":
 				thought = true
+				if signs {
+					if nb, ok := unsignedThinking(b); ok {
+						b, edited = nb, true
+					}
+				}
 			case "tool_use":
 				called = true
 			case "redacted_thinking":
+				if !replays {
+					break
+				}
 				edited = true
 				if thought {
 					continue
@@ -880,7 +909,7 @@ func withThinkingOnToolTurns(body []byte) []byte {
 			}
 			out = append(out, b)
 		}
-		if (called || after) && !thought {
+		if replays && (called || after) && !thought {
 			out = append([]json.RawMessage{space}, out...)
 			edited = true
 		}
@@ -1438,17 +1467,9 @@ func hasSampling(body []byte) bool {
 // 5.5 does: "`temperature` is deprecated for this model." (and `top_p`,
 // `top_k`), or an upstream in OpenAI's words, as Copilot answers its Auto
 // pick: "Unsupported parameter: 'temperature' is not supported with this
-// model." (plugins#2053).
-var samplingDeprecated = lazyre.New("(?i)\\b(?:temperature|top_p|top_k)`?\\W+is (?:deprecated|not supported) (?:for|with) this model")
-
-// withoutSampling is body without temperature, top_p and top_k; false
-// when it has none of them.
-func withoutSampling(body []byte) ([]byte, bool) {
-	if !hasSampling(body) {
-		return nil, false
-	}
-	return withoutFields(body, "temperature", "top_p", "top_k"), true
-}
+// model." (plugins#2053). It captures the field and which of the two it
+// says (fixedRefused).
+var samplingDeprecated = lazyre.New("(?i)\\b(temperature|top_p|top_k)`?\\W+is (deprecated|not supported) (?:for|with) this model")
 
 // AdaptiveThinking is adaptiveOnly for agents told how to ask a model: a
 // Claude that takes thinking.type=adaptive and an effort, never a budget.
@@ -2376,8 +2397,8 @@ func decodeAnthropicDecoded(data string, emit func(Event)) error {
 			// overloaded_error said in other words failed as a 502 (#9421)
 			status = eventStatus(data)
 		}
-		emit(Event{Kind: KError, Text: cmp.Or(ev.Error.Message, ev.Error.Type, streamErrorText(data)), Code: code, Status: status, Said: said,
-			Resets: saidResets(data, time.Now()), VendorCode: streamErrorCode(data, code)})
+		emit(Event{Kind: KError, Text: provider.SaidTyped(cmp.Or(ev.Error.Message, ev.Error.Type, streamErrorText(data)), []byte(data)), Code: code, Status: status, Said: said,
+			Resets: saidResets(data, time.Now()), VendorCode: streamErrorCode(data, code), ErrType: streamErrType(data)})
 	}
 	return nil
 }
@@ -2533,7 +2554,9 @@ func (u aUsage) usage() Usage {
 			}
 			use := aUsage{InputTokens: it.InputTokens, OutputTokens: it.OutputTokens, CacheReadInputTokens: it.CacheReadInputTokens,
 				CacheCreationInputTokens: it.CacheCreationInputTokens, CacheCreation: it.CacheCreation}.usage()
-			a.calls = append(a.calls, advisorCall{served: it.Model, use: use})
+			// a copy: a stream's reader decodes an event where it lies
+			// (sniffOnce.decode), and this outlives it
+			a.calls = append(a.calls, advisorCall{served: strings.Clone(it.Model), use: use})
 		}
 		if len(a.calls) > 0 {
 			out.advised = a
@@ -2633,8 +2656,9 @@ type anthropicEncoder struct {
 	// the open text block is such a line's
 	cite  citer
 	cited bool
-	// req is the client's request, whose estimated prompt message_start
-	// tells when the upstream counted none by then (startUsage)
+	// req is the client's request: whether message_start tells its
+	// estimated prompt when the upstream counted none by then (startUsage),
+	// and whether the counts say which are estimates (marked)
 	req *Request
 	// out is the buffer deltaOf writes each delta into, kept for the next
 	out []byte

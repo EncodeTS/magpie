@@ -5,8 +5,9 @@ package cli
 import (
 	"context"
 	"errors"
-	"fmt"
 	"github.com/yetone/magpie/internal/coderun"
+	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
+	"log"
 	"os"
 	"runtime"
 	"slices"
@@ -29,6 +30,7 @@ import (
 	"github.com/yetone/magpie/internal/davsync"
 	"github.com/yetone/magpie/internal/fasttools"
 	"github.com/yetone/magpie/internal/gateway"
+	"github.com/yetone/magpie/internal/groupshare"
 	"github.com/yetone/magpie/internal/imagemcp"
 	"github.com/yetone/magpie/internal/library"
 	"github.com/yetone/magpie/internal/netproxy"
@@ -105,6 +107,7 @@ const usage = `magpie — one place to pick every agent's model
 
   magpie backup [--no-keys] [--no-library] [file]    providers, keys, settings, profiles, agent models, the library and the usage history in one file, sealed with a passphrase
   magpie restore [--no-agents] [--no-library] <file> put a backup in on this machine; its usage history is merged with the one here
+                                                     it names the plugins that aren't here yet and asks before installing them; --plugins on restore installs them without asking, --no-plugins none
                                                      --no-usage on either: the usage history left out
                                                      --sign-ins on backup: the subscriptions' and plugins' sign-ins too, sealed (off unless given); --no-sign-ins on restore leaves them out
                                                      --move-sign-ins on backup: the sign-ins that work on one computer at a time move into the file too; this computer stops using them
@@ -203,6 +206,7 @@ const usage = `magpie — one place to pick every agent's model
   magpie gateway-key groups [add <name> <account>...|set <group> <account>...|rename <group> <name>|remove <group>]   named account groups a key's accounts can name
   magpie gateway-key quotas <id> [on|off]   whether a key held to a budget, models or accounts is told the quotas of what it may use
   magpie gateway-key kinds <id> [all|chat]   whether a key's /v1/models lists its image, video, embedding and rerank models too
+  magpie gateway-key levels <id> [<lowest> <highest>|any]   the thinking levels a key's requests go at, any for an open end; one above the highest goes at the highest, one below the lowest at the lowest
   magpie gateway-key concurrency <id> [<n>|off] [no-queue|queue]   at most n of a key's requests at once; the rest wait their turn, or with no-queue are turned away at once
   magpie gateway-key sessions <id> [<n>|off]   at most n of a key's conversations at once; a new one past them is turned away until one has been idle 30 minutes
   magpie gateway-key skydive <id> [<minutes>|off]   how many minutes a day a key's Skydive sessions may go on; a key with a token or cost limit has none until it is given some
@@ -212,6 +216,7 @@ const usage = `magpie — one place to pick every agent's model
   magpie gateway-key admin <id> [off|local|any]   let the key manage providers, accounts and gateway keys through /v1/magpie/admin/ (local: from this computer only)
   magpie gateway-key library <id> [off|local|any]   let the key write the Library's instructions and skills through /v1/magpie/admin/library/, and nothing else there
   magpie gateway-key memory <id> [on|off]   let the key's agents on other computers read and save Magpie Memory, and be given the Library's skills whatever models, accounts or budget it is held to
+  magpie gateway-key usage <id> [on|off]   let the magpie on another computer that has the key show this computer's usage and routing: every request's time, model, tokens and cost, no text and no account names
   magpie gateway-key move <id> <place>   put a key at a place in the list (from 1), the order list and the app show them in
   magpie gateway-key issue --ttl 1h [--name n] [--models a,b] [--accounts a,b] [--tokens N] [--cost USD] [--read-only] [--from <id>] [--json]
                                          a short-lived key (1m to 30 days) that stops working by itself; --from holds it to a key that issues keys; prints the key
@@ -281,6 +286,7 @@ var (
 // Main runs magpie with os.Args, at the version the build was stamped with.
 func Main(v string) {
 	version, catalog.Build = v, v
+	log.SetOutput(applog.Stderr())
 	// before anything looks a name up: on Android, Go's resolver finds no
 	// resolv.conf and asks this machine's port 53, where nothing answers
 	// (#2872)
@@ -377,7 +383,7 @@ func Main(v string) {
 // models outlived the command that started it, its Chrome profiles held
 // (#7146).
 func exit(code int) {
-	plugin.EndHosts()
+	endHosts()
 	provider.FlushQuotaHistory()                    // readings a command noted, not yet written
 	provider.FlushServed()                          // and the answers a gateway it ran noted
 	provider.FlushClientShapes()                    // and the headers its agents' requests went with
@@ -431,6 +437,8 @@ var startUp = func() {
 	if _, err := pluginrt.Settle(); err != nil {
 		fmt.Fprintf(os.Stderr, "magpie: plugins.yml: %v\n", err)
 	}
+	// the folder is there now: no other account may open it
+	appdir.KeepPrivate()
 	if _, err := pluginrt.Refresh(); err != nil {
 		fmt.Fprintf(os.Stderr, "magpie: plugins.yml: %v\n", err)
 	}
@@ -719,6 +727,9 @@ func run(args []string) error {
 	// a Claude Code or Claude Desktop whose user turned its tool search
 	// off is given the router's tools on demand (#7349)
 	gateway.HubSearchOff = agent.HubSearchOff
+	// and an OpenCode 2, whose code mode searches its MCP tools, every
+	// tool whole (#6200)
+	gateway.HubFindsFrom = agent.HubFindsFrom
 	// what magpie writes into an agent's TOML, YAML or dotenv config says
 	// so in a comment, for whoever reads it once magpie is gone
 	agent.MarkWritten()
@@ -747,7 +758,8 @@ func run(args []string) error {
 		provider.KeepTimedOffWoken(ctx, agent.SyncCatalogSoon)
 	})
 	// and Cursor Private Inference's variables, which the Mac's launchd
-	// forgets at a restart, for the gateway's address now
+	// forgets at a restart, for the gateway's address now, set only while
+	// the version installed uses them
 	gateway.WhileServing = append(gateway.WhileServing, agent.KeepCursorLocalEnv)
 	// and magpie's models in OpenMausBot's engine, which OpenMausBot
 	// writes back as it held them when an engine is changed in it
@@ -769,6 +781,9 @@ func run(args []string) error {
 	// and the library's skills from GitHub and git repositories, fetched
 	// again by themselves when that is switched on (0xYaCo on X)
 	gateway.WhileServing = append(gateway.WhileServing, library.KeepSkillsCurrent)
+	// and the newer versions of the routing groups the user keeps on
+	// several computers, each set to take them (NG_shiyu on X)
+	gateway.WhileServing = append(gateway.WhileServing, groupshare.KeepTaking)
 	// and the request archive, when it is on, goes to the bucket sync is to
 	gateway.ArchiveBucket = func() (gateway.Putter, bool) {
 		if b, ok := davsync.SyncBucket(); ok {

@@ -176,8 +176,8 @@ func TestPagesSourceIsMagpiesOwn(t *testing.T) {
 	if !strings.Contains(pages, "window.vendorRows = function rows(") {
 		t.Error("vendorrows.js, a page script of magpie's own, isn't read")
 	}
-	if strings.Contains(pages, "__esbuild_esm_mermaid_nm") {
-		t.Error("vendor/mermaid/mermaid.min.js, a library shipped as published, is read as a page")
+	if strings.Contains(pages, "var temml=function(){") {
+		t.Error("vendor/temml/temml.min.js, a library shipped as published, is read as a page")
 	}
 }
 
@@ -243,6 +243,7 @@ var cliForRoute = map[string]string{
 	"POST /api/artifacts/delete":           "magpie artifacts delete",
 	"POST /api/artifacts/share":            "magpie artifacts share",
 	"POST /api/artifacts/unshare":          "magpie artifacts unshare",
+	"POST /api/artifacts/lan":              "magpie artifacts share",
 	"POST /api/artifacts/owner-link":       "magpie artifacts open-shared",
 	"POST /api/artifacts/new":              "magpie artifacts new",
 	"POST /api/artifacts/import":           "magpie artifacts import",
@@ -251,6 +252,7 @@ var cliForRoute = map[string]string{
 	"GET /api/davsync":                     "magpie webdav",
 	"POST /api/backup/export":              "magpie backup",
 	"POST /api/backup/import":              "magpie restore",
+	"POST /api/backup/look":                "magpie restore",
 	"GET /api/datafolder":                  "magpie data",
 	"POST /api/datafolder/{action}":        "magpie data move",
 	"POST /api/davsync/{action}":           "magpie webdav",
@@ -276,6 +278,14 @@ var cliForRoute = map[string]string{
 	"POST /api/settings/mtls/revoke":       "magpie mtls revoke",
 	"GET /api/library":                     "magpie library",
 	"GET /api/library/native":              "magpie library native",
+	"GET /api/library/check/skills":        "magpie library check",
+	"GET /api/library/check/servers":       "magpie library check",
+	"GET /api/library/check/plugins":       "magpie library check",
+	"GET /api/library/check/subagents":     "magpie library check",
+	"GET /api/library/check/commands":      "magpie library check",
+	"GET /api/library/check/found-skills":  "magpie library check",
+	"GET /api/library/check/found-servers": "magpie library check",
+	"GET /api/library/check/found-plugins": "magpie library check",
 	"POST /api/library/{what}/{action}":    "magpie library",
 	"POST /api/library/skills/diff":        "magpie library skill diff",
 	"POST /api/memory/digest":              "magpie library instructions memory",
@@ -334,6 +344,9 @@ var notYet = map[string]string{
 	"GET /api/appearance/css":                    W,  // appearance.go: the stylesheet of the accent and the picture behind the pages; the accent is `magpie settings set accent`
 	"GET /api/appearance/wallpaper":              W,  // appearance.go
 	"POST /api/appearance/wallpaper":             W,  // appearance.go: the picture comes from the window's file picker
+	"GET /api/appearance/folder":                 W,  // wallpaperdir.go: the pictures of the background image folder
+	"POST /api/appearance/folder":                W,  // wallpaperdir.go
+	"GET /api/appearance/folder/thumb":           W,  // wallpaperdir.go
 	"GET /api/quit":                              W,  // api.go: the window's Quit question
 	"POST /api/quit/disconnect":                  W,  // api.go: the Quit question's Disconnect and quit, which quits the app
 	"POST /api/restart":                          W,  // restart.go: the app starting itself again, as the tray's Restart magpie does
@@ -367,8 +380,8 @@ var notYet = map[string]string{
 	"POST /api/settings/agent-telemetry":         A,  // api.go
 	"POST /api/settings/bark":                    S2, // api.go: Bark server, key and daily time
 	"POST /api/bark/test":                        S2, // api.go: a test push to Bark
-	"POST /api/settings/alert-channels":          S2, // api.go: Telegram's bot token, chat and Bot API server, Discord's webhook, Pushover's token and user key, DingTalk's webhook and secret, ServerChan's SendKey
-	"POST /api/alert-channels/test":              S2, // api.go: a test message to Telegram, Discord, Pushover, DingTalk or ServerChan
+	"POST /api/settings/alert-channels":          S2, // api.go: Telegram's bot token, chat and Bot API server, Discord's webhook, Pushover's token and user key, DingTalk's webhook and secret, ServerChan's SendKey, ntfy's server, topic and access token
+	"POST /api/alert-channels/test":              S2, // api.go: a test message to Telegram, Discord, Pushover, DingTalk, ServerChan or ntfy
 	"POST /api/settings/update-hook":             S2, // api.go: the update webhook a container calls, and its token; MAGPIE_UPDATE_HOOK and MAGPIE_UPDATE_HOOK_TOKEN set it from a compose file
 	"POST /api/settings/allowips":                S2, // api.go
 	"POST /api/settings/bare-ids":                S2, // api.go
@@ -390,6 +403,7 @@ var notYet = map[string]string{
 	"POST /api/settings/plugin-wallet":           S2, // api.go
 	"POST /api/settings/codex-daybreak":          S2, // api.go
 	"POST /api/settings/codex-descriptions":      S2, // api.go
+	"POST /api/settings/codex-draw":              L,  // codex_draw.go: Magpie Image given to Codex from its sheet, added to the library first when it has none; `magpie library mcp agents` gives it only once the library has it
 	"POST /api/settings/codex-images":            S2, // api.go
 	"POST /api/settings/codex-open":              S2, // api.go
 	"POST /api/settings/codex-predictions":       S2, // api.go
@@ -448,7 +462,7 @@ var notYet = map[string]string{
 	"POST /api/settings/update-skip":             S2, // api.go
 	"POST /api/settings/workbuddy-checkin":       S2, // api.go
 	"POST /api/served/stats":                     P,  // servedcheck.go: which model answered each account, the marks on its row
-	"POST /api/served/check":                     P,  // servedcheck.go: a small count check on every account that is on, from a model's menu
+	"POST /api/served/check":                     P,  // servedcheck.go: a small count check on the accounts picked of those that are on, at a level picked, from a model's menu
 	"POST /api/usage/arrange":                    W,  // api.go
 	"POST /api/warm-all":                         A,  // api.go: All accounts warms every account in use (5bd41301b)
 	"POST /api/warm-now":                         A,  // api.go
@@ -533,7 +547,6 @@ var notYet = map[string]string{
 	"GET /api/library/rtk":                       L,  // library.go
 	"GET /api/library/share/state":               L,  // library_share.go: what is shared from here; the market has no command yet
 	"GET /api/library/skill":                     L,  // library.go
-	"GET /api/library/check/skills":              L,  // library.go: the skill check's findings; no command yet
 	"POST /api/library/instr-preview":            W,  // library.go: what Save would write, with the page's unsaved texts; the CLI saves at once
 	"POST /api/library/bili":                     L,  // library.go
 	"POST /api/library/bili/install":             L,  // library.go
@@ -543,12 +556,6 @@ var notYet = map[string]string{
 	"POST /api/library/ctxmode/update":           L,  // library.go
 	"POST /api/library/market/about":             L,  // library.go
 	"POST /api/library/check/market":             L,  // library.go: a market skill's check before it is added
-	"GET /api/library/check/servers":             L,  // library.go: the MCP server check's findings; no command yet
-	"GET /api/library/check/plugins":             L,  // library.go: the plugin check's findings (gandli on X); no command yet
-	"GET /api/library/check/subagents":           L,  // library.go: the prompt check's findings (gandli on X); no command yet
-	"GET /api/library/check/commands":            L,  // library.go: the prompt check's findings (gandli on X); no command yet
-	"GET /api/library/check/found-skills":        L,  // library.go: the skill check of the skills outside the library (Hexguu on X); `skill take-over` says its warnings
-	"GET /api/library/check/found-servers":       L,  // library.go: the MCP server check of the ones only an agent has; no command yet
 	"POST /api/library/check/market-server":      L,  // library.go: a market MCP server's check before it is added
 	"POST /api/library/market/translate":         L,  // library.go: Discover's descriptions in the GUI's language
 	"POST /api/library/mcp-account":              L,  // library.go
@@ -691,10 +698,12 @@ var notYet = map[string]string{
 	"GET /api/sessions/search":                   U,  // sessions_manage.go
 	"POST /api/sessions/codex-provider":          U,  // sessions_manage.go
 	"POST /api/sessions/delete":                  U,  // sessions_manage.go
+	"POST /api/sessions/labels":                  U,  // session_labels.go
 	"POST /api/sessions/purge":                   U,  // sessions_manage.go
 	"POST /api/sessions/recording":               U,  // sessions_manage.go
 	"POST /api/sessions/relocate-claude":         U,  // sessions_manage.go
 	"POST /api/sessions/restore":                 U,  // sessions_manage.go
+	"GET /api/sessions/work":                     U,  // sessions_manage.go
 	"GET /api/sessions/markdown":                 U,  // sessions.go
 	"GET /api/sessions/one":                      U,  // sessions.go
 	"GET /api/sessions/overview":                 U,  // sessions.go

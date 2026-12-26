@@ -292,7 +292,7 @@ func toldWhole(w http.ResponseWriter, p provider.Provider, data string) (int, st
 			msg = strings.TrimSpace(str)
 		}
 	}
-	msg = cmp.Or(msg, streamErrorText(data, ev.Response.Error, ev.Error))
+	msg = provider.SaidTyped(cmp.Or(msg, streamErrorText(data, ev.Response.Error, ev.Error)), []byte(data))
 	status, said := requestRefused(data)
 	code, fs, fsaid := filterRefused(data)
 	if status == 0 {
@@ -311,6 +311,7 @@ func toldWhole(w http.ResponseWriter, p provider.Provider, data string) (int, st
 	if v := streamErrorCode(data, code); v != "" && !topGet(said, "error").Get("code").Exists() {
 		said, _ = json.Marshal(map[string]any{"error": map[string]string{"code": v}})
 	}
+	msg, _ = noteStreamRefusal(w, p, topGet(said, "error").Get("code").String(), msg)
 	return writeVendorError(w, provider.Responses, cmp.Or(status, streamStatus(msg)), nameOnce(p, msg), said), msg
 }
 

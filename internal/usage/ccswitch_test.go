@@ -139,7 +139,11 @@ func ccsHome(t *testing.T, now *time.Time, logs *[]sessions.Call, tables ...stri
 // and closes it again.
 func ccsExec(t *testing.T, path string, stmts ...string) {
 	t.Helper()
-	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: filepath.ToSlash(path)}).String())
+	p := filepath.ToSlash(path)
+	if len(p) >= 2 && p[1] == ':' { // C:/… is a path of file:///C:/…, not a host
+		p = "/" + p
+	}
+	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: p}).String())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -361,7 +365,8 @@ func TestCCSwitchSessionsReadLater(t *testing.T) {
 		// as a sync right after a start, before any page read the clears
 		clearedAs.Store(nil)
 		n := 0
-		for _, d := range OwnDays(day.AddDate(0, 0, -1)) {
+		days, _ := OwnDays(day.AddDate(0, 0, -1))
+		for _, d := range days {
 			n += len(d)
 		}
 		if n != want {

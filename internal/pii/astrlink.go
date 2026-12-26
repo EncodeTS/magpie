@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/applog"
+	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/pii/guard"
 	"github.com/yetone/magpie/internal/redact"
 )
@@ -188,7 +189,7 @@ var guardLoading sync.Mutex
 var guardBackend = &backend{
 	turn:     guardTurn,
 	waiting:  new(atomic.Int32),
-	cache:    newLRU(20000),
+	cache:    newLRU(foundMax),
 	disk:     new(diskState),
 	path:     func() string { return filepath.Join(guardRoot(), "found-"+guardRev[:12]+".bin") },
 	classify: guardClassify,
@@ -452,5 +453,6 @@ func (g guardModel) Remove() error {
 	gdl.mu.Lock()
 	gdl.err = ""
 	gdl.mu.Unlock()
+	defer filememo.Again()
 	return os.RemoveAll(guardRoot())
 }

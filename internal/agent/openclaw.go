@@ -397,8 +397,9 @@ func openClawAt(at place) *Agent {
 		var set []edit.KV
 		var del []string
 		p := c.Get(openClawProvider)
-		for k, v := range openClawProviderAt(at.gw()) {
-			if p.Get(k).String() != v || p.Get(k).Type != gjson.String {
+		entry := openClawProviderAt(at.gw())
+		for _, k := range sortedKeys(entry) {
+			if v := entry[k]; p.Get(k).String() != v || p.Get(k).Type != gjson.String {
 				set = append(set, edit.KV{Path: openClawProvider + "." + k, Value: v})
 			}
 		}
@@ -605,7 +606,7 @@ func openClawAt(at place) *Agent {
 			}
 			p := c.Get(openClawProvider)
 			if !p.Exists() {
-				return "OpenClaw's " + openClawProvider + " (openclaw.json) is gone, so it no longer reaches magpie"
+				return keyGone("OpenClaw", path, openClawProvider)
 			}
 			want := openClawProviderAt(at.gw())
 			return wiringOff("OpenClaw", path, func(k string) (string, bool) {

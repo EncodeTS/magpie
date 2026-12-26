@@ -13,7 +13,7 @@ const assets = process.env.MAGPIE_ASSETS || path.resolve(__dirname, "../assets")
 const languages = ["en", "zh", "zh-TW", "ja", "de"];
 const row = (id) => `.row.agent[data-id="${id}"]`;
 // the scripts that draw a row of an agent's Details (agentrows.js)
-const ROWS = ["agentabout", "agentcompact", "agentmask", "agentspeed", "agentsuffix", "agentwindow", "hermesrows", "kimisub", "menucap", "ompadvisor"];
+const ROWS = ["actioncheck", "agentabout", "agentcompact", "agentmask", "agentspeed", "agentsuffix", "agentwindow", "hermesrows", "kimisub", "menucap", "ompadvisor"];
 const models = [{ value: "magpie/relay/m1", label: "m1", ref: "relay/m1" }, { value: "magpie/relay/m2", label: "m2", ref: "relay/m2" }];
 const own = (key, value = "", ...values) => ({ key, label: key.replace(/_/g, " "), value, options: values.length ? values.map((v) => ({ value: v })) : models });
 // agents with rows of their own: omp's Advisor and what its model menu
@@ -21,7 +21,7 @@ const own = (key, value = "", ...values) => ({ key, label: key.replace(/_/g, " "
 // tier, and an agent with no model to set
 const OWN = [
   { ...agentRow("omp", "omp"), models: { shown: 3, listed: 3, menu: 2, by: [{ name: "Relay", icon: "generic", n: 3 }] },
-    fields: [own("model", "magpie/relay/m1"), own("advisor", "magpie/relay/m2"), own("advisor_review", "turn", "off", "turn", "agent-end"), own("advisor_wait", "", "off", "1", "strict"), own("advisor_wake", "", "nit", "concern", "blocker")] },
+    fields: [own("model", "magpie/relay/m1"), own("advisor", "magpie/relay/m2"), own("advisor_review", "turn", "off", "turn", "agent-end"), own("advisor_interval", "", "1", "2", "3", "5", "10"), own("advisor_wait", "", "off", "1", "strict"), own("advisor_wake", "", "nit", "concern", "blocker")] },
   { ...agentRow("kimi", "Kimi Code"), fields: [own("model", "magpie/relay/m1"), own("subagent_model"), own("subagent_pool"), own("subagent_effort", "", "", "off", "high")] },
   { ...agentRow("hermes", "Hermes"), fields: [own("model", "magpie/relay/m1"), ...["vision", "review", "memory"].map((k) => ({ ...own("aux:" + k), label: k, quiet: true }))] },
   { ...agentRow("opencode", "OpenCode"), fields: [{ ...own("model", "magpie/relay/m1"), options: [{ ...models[0], fastFor: "opencode", ultraOk: true }, models[1]] }] },
@@ -245,7 +245,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await new Promise(requestAnimationFrame);
         return [names, before, e.getBoundingClientRect().height];
       }, ROWS);
-      assert.equal(names.filter((n) => n === "ag-advisor").length, 3, `${how}: ${names}`);
+      assert.equal(names.filter((n) => n === "ag-advisor").length, 4, `${how}: ${names}`);
       assert.equal(names.at(-1), "agent-window", `${how}: ${names}`);
       assert.equal(after, before, `${how}: the sheet grows once open`);
       await page.keyboard.press("Escape");

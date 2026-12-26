@@ -93,7 +93,7 @@ func ForRequest(req *http.Request) (p *url.URL, configured bool, err error) {
 		p, err := forChoice(c)
 		return p, p != nil, err
 	}
-	c := strings.TrimSpace(settings.Shared().Proxy)
+	c := strings.TrimSpace(settings.Ref().Proxy)
 	p, err = forURL(req.URL, c)
 	if p != nil && onLAN(req.URL.Hostname()) {
 		return nil, false, nil
@@ -170,7 +170,7 @@ func With(ctx context.Context, choice string) context.Context {
 // vendors without). Its "" leaves ctx as it is, so they follow the
 // global proxy as every other request does.
 func Downloads(ctx context.Context) context.Context {
-	if c := strings.TrimSpace(settings.Shared().PluginProxy); c != "" {
+	if c := strings.TrimSpace(settings.Ref().PluginProxy); c != "" {
 		return With(ctx, c)
 	}
 	return ctx
@@ -179,7 +179,7 @@ func Downloads(ctx context.Context) context.Context {
 // EnvDownloads is Env for a program magpie starts to download plugins
 // (bun add and update, git): plugin downloads' proxy (Downloads), or,
 // when that names none, Env's.
-func EnvDownloads(env []string) []string { return EnvWith(settings.Shared().PluginProxy, env) }
+func EnvDownloads(env []string) []string { return EnvWith(settings.Ref().PluginProxy, env) }
 
 // Choice is the proxy ctx names (With), "" when it names none — for a CLI
 // run on a provider's behalf, whose *_PROXY is set from it (EnvWith).
@@ -244,7 +244,8 @@ var Elsewhere func(req *http.Request) (res *http.Response, ok bool, err error)
 // host alone (uncheckTLS), and one made with a provider's own TLS
 // identity (WithClientCert) through a clone kept for it (clientTLS). A host whose IPv6 is taken but goes nowhere
 // is dialed over IPv4 (v4Fallback), and one on the user's own network
-// is given lanDial to connect (lanDialCap).
+// is given lanDial to connect (lanDialCap). Large bodies going up at once
+// to one host go on connections of their own (lane).
 func Dispatch(base *http.Transport) http.RoundTripper {
 	held(base)
 	lanDialCap(base)
@@ -256,6 +257,8 @@ type dispatch struct {
 	base *http.Transport
 	mu   sync.Mutex
 	own  map[route]*http.Transport
+	// up is the large bodies going up on each of a host's lanes (lane)
+	up map[laneKey][]int
 	// moved is whether the global proxy moved since the dispatch's last
 	// request: a move drops the idle connections, which would carry the
 	// requests after a switch through the old proxy (#4523).
@@ -264,7 +267,7 @@ type dispatch struct {
 
 // route is what a request needs of its transport other than base: a
 // provider's own proxy, HTTP/1.1 only, the host:port whose certificate is
-// not checked, or any of them together.
+// not checked, a connection no other upload is on, or any of them together.
 type route struct {
 	choice    string
 	h1        bool
@@ -272,6 +275,7 @@ type route struct {
 	unchecked string
 	client    string // clientRoute
 	resolve   string // resolveRoute
+	lane      int    // which of the host's connections for uploads (lane)
 }
 
 func (d *dispatch) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -310,6 +314,14 @@ func (d *dispatch) send(req *http.Request) (*http.Response, error) {
 		one := d.oneShot(t, r)
 		res, err := d.sendOn(one, r, req)
 		return dropAfter(one, res, err)
+	}
+	r, sent := d.lane(r, req)
+	if r.lane > 0 {
+		t = d.transport(r)
+	}
+	if sent != nil {
+		defer sent()
+		req = tellSent(req, sent)
 	}
 	return d.sendOn(t, r, req)
 }
@@ -358,7 +370,7 @@ func Watch() func() bool {
 	var seen bool
 	return func() bool {
 		// Shared, not Load: this runs on every request
-		now := Resolve(settings.Shared().Proxy)
+		now := Resolve(settings.Ref().Proxy)
 		mu.Lock()
 		defer mu.Unlock()
 		moved := seen && proxy != now
@@ -373,9 +385,10 @@ func (d *dispatch) transport(r route) *http.Transport {
 	if t, ok := d.own[r]; ok {
 		return t
 	}
-	if len(d.own) >= 32 { // choices come and go as they are edited
+	if len(d.own) >= 4*laneMost { // choices come and go as they are edited
 		for k, t := range d.own {
 			t.CloseIdleConnections()
+			calmed.Delete(t)
 			delete(d.own, k)
 		}
 	}
@@ -463,7 +476,7 @@ func (d *dispatch) CloseIdleConnections() {
 
 // For is the proxy a request to u goes through; nil means direct.
 func For(u *url.URL) (*url.URL, error) {
-	return forURL(u, strings.TrimSpace(settings.Shared().Proxy))
+	return forURL(u, strings.TrimSpace(settings.Ref().Proxy))
 }
 
 func forURL(u *url.URL, s string) (*url.URL, error) {
@@ -507,7 +520,7 @@ func EnvWith(choice string, env []string) []string {
 	var bypass []string
 	s := strings.TrimSpace(choice)
 	if s == "" {
-		s = strings.TrimSpace(settings.Shared().Proxy)
+		s = strings.TrimSpace(settings.Ref().Proxy)
 	}
 	if settings.IsProxyRef(s) {
 		// a saved proxy that is gone: the CLI goes nowhere, not direct
@@ -601,7 +614,7 @@ func Parse(s string) (*url.URL, error) {
 // Describe says, for the settings page, what a request to u would use.
 func Describe() (proxy, source string) {
 	defer func() { proxy = Redact(proxy) }()
-	switch s := strings.TrimSpace(settings.Shared().Proxy); s {
+	switch s := strings.TrimSpace(settings.Ref().Proxy); s {
 	case "direct":
 		return "", "off"
 	case "":
@@ -661,7 +674,7 @@ func Redact(raw string) string {
 // address, not the tunnel's on loopback; "" for any other proxy.
 func sshShown(ref string) string {
 	id := settings.ProxyID(ref)
-	for _, p := range settings.Shared().Proxies {
+	for _, p := range settings.Ref().Proxies {
 		if p.ID == id && p.IsSSH() {
 			return strings.TrimSpace(p.URL)
 		}

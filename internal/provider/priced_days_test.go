@@ -93,6 +93,9 @@ func TestPricedDaysMagpie(t *testing.T) {
 	if os.Getenv("MAGPIE_PRICED_DAYS_RULES") == "before" {
 		provider.PriceSnapshotsAsBefore()
 	}
+	if os.Getenv("MAGPIE_PRICED_DAYS_RULES") == "before Kimi" {
+		provider.PriceKimiFlashAsBefore()
+	}
 	usage.Clock = func() time.Time { return ledgerNow }
 	plugin.UseCached([]plugin.Provider{{
 		ID: "opendesign", Spec: "@magpie-community/opencode-opendesign-auth", Name: "Open Design",
@@ -303,7 +306,9 @@ func (m *machine) start(build, rules string, quit bool) said {
 	cmd := proc.Command(os.Args[0], "-test.run=^TestPricedDaysMagpie$", "-test.count=1", "-test.timeout=10m")
 	cmd.Env = append(os.Environ(), "MAGPIE_PRICED_DAYS_OUT="+out, "MAGPIE_PRICED_DAYS_BUILD="+build, "MAGPIE_PRICED_DAYS_RULES="+rules)
 	if quit {
-		cmd.Env = append(cmd.Env, "MAGPIE_PRICED_DAYS_QUIT=1")
+		// under -race an exit first waits a second, all else still running,
+		// which no kill does
+		cmd.Env = append(cmd.Env, "MAGPIE_PRICED_DAYS_QUIT=1", "GORACE=atexit_sleep_ms=0")
 	}
 	if b, err := cmd.CombinedOutput(); err != nil {
 		m.t.Fatalf("magpie %s: %v\n%s", build, err, b)

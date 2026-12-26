@@ -285,6 +285,13 @@ func (p Provider) Sign(ctx context.Context, req *http.Request, proto Protocol, b
 			req.Header.Set("Authorization", "Bearer "+tok)
 		}
 	}
+	if p.IsCloudflareAI() {
+		// Workers AI is asked under an account, which its preset's address
+		// leaves to be found (cloudflare_ai.go)
+		if err := p.cloudflareAt(ctx, req); err != nil {
+			return err
+		}
+	}
 	for k, v := range AuthHeaders(p, proto) {
 		req.Header.Set(k, v)
 	}
@@ -1101,11 +1108,7 @@ func writeClaudeCredential(loc claudeCredentialLocation, c claudeCredentials) er
 			return err
 		}
 	} else {
-		args := []string{"add-generic-password", "-U", "-s", claudeHomeService()}
-		if loc.account != "" {
-			args = append(args, "-a", loc.account)
-		}
-		if out, err := securityAdd(keychainWait, args, string(b)); err != nil {
+		if out, err := securityAdd(keychainWait, claudeHomeService(), loc.account, string(b)); err != nil {
 			return fmt.Errorf("save Claude Code credentials: %v: %s", err, strings.TrimSpace(string(out)))
 		}
 		// a read of the item answered before, and not taken yet, is not
@@ -1194,7 +1197,7 @@ func askClaudeStatus() (user, plan string, signedOut, ok bool) {
 	// names the account from ~/.claude.json instead (#177).
 	cmd := proc.ProbeContext(ctx, path, "auth", "status", "--json")
 	cmd.Env = withoutClaudeWiring(os.Environ())
-	out, _ := cmd.Output()
+	out, _ := proc.OutputOf(cmd)
 	var status struct {
 		LoggedIn         *bool  `json:"loggedIn"`
 		Email            string `json:"email"`
@@ -2086,68 +2089,6 @@ func copilotExplain(status int, body []byte) string {
 		return "Copilot doesn't serve this model on Anthropic's Messages API; it isn't about your plan"
 	}
 	return ""
-}
-
-// bodyModel is the model a request asks for.
-func bodyModel(body []byte) string {
-	var v struct {
-		Model string `json:"model"`
-	}
-	json.Unmarshal(body, &v)
-	return v.Model
-}
-
-// lastRole is the role of the last message in a chat, Anthropic,
-// Responses or Interactions request. Tool results are "tool" in
-// Anthropic's, where they ride in a user message, and have none in
-// Responses or Interactions.
-func lastRole(body []byte) string {
-	var v struct {
-		Messages []struct {
-			Role    string          `json:"role"`
-			Content json.RawMessage `json:"content"`
-		} `json:"messages"`
-		Input json.RawMessage `json:"input"`
-	}
-	if json.Unmarshal(body, &v) != nil {
-		return ""
-	}
-	if len(v.Messages) > 0 {
-		last := v.Messages[len(v.Messages)-1]
-		var blocks []struct {
-			Type string `json:"type"`
-		}
-		if last.Role == "user" && json.Unmarshal(last.Content, &blocks) == nil && len(blocks) > 0 {
-			results := 0
-			for _, b := range blocks {
-				if b.Type == "tool_result" {
-					results++
-				}
-			}
-			if results == len(blocks) {
-				return "tool"
-			}
-		}
-		return last.Role
-	}
-	var text string
-	if json.Unmarshal(v.Input, &text) == nil {
-		return "user"
-	}
-	var items []struct {
-		Role string `json:"role"`
-		Type string `json:"type"`
-	}
-	if json.Unmarshal(v.Input, &items) != nil || len(items) == 0 {
-		return ""
-	}
-	last := items[len(items)-1]
-	// an Interactions request's steps: the user's input, or the results
-	// of the model's calls, which have no role
-	if last.Role == "" && last.Type == "user_input" {
-		return "user"
-	}
-	return last.Role
 }
 
 func copilotToken(ctx context.Context, app copilotApp) (copilotSession, error) {

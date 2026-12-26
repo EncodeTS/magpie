@@ -116,6 +116,61 @@ func TestGroupPlanRouteAccounts(t *testing.T) {
 	}
 }
 
+// The preview is what requests do once the draft is saved: a pin the
+// draft's order lets go (another put first, missdeerme on X) isn't held in
+// it, and one made after that order, in the open editor, is, by the save
+// too.
+func TestGroupPlanAndSaveOverAPin(t *testing.T) {
+	for _, c := range []struct {
+		name, members, since string
+		row, first           string
+	}{
+		{"as saved", `"acme/one", "acme/two"`, "", "acme/two", "member:acme/two"},
+		{"another put first", `"acme/three", "acme/one", "acme/two"`, "", "acme/three", ""},
+		{"pinned since", `"acme/three", "acme/one", "acme/two"`, `, "pinnedSince": true`, "acme/two", "member:acme/two"},
+		{"pinned since, then taken out", `"acme/three", "acme/one"`, `, "pinnedSince": true`, "acme/three", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			sandboxHome(t)
+			if err := provider.Save(provider.Provider{ID: "acme", Name: "Acme", Key: "k", Chat: "http://127.0.0.1:1/v1", Models: []string{"one", "two", "three"}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := provider.SaveGroup(provider.Group{ID: "duo", Name: "Duo", Members: []string{"acme/one", "acme/two"}, Routing: provider.Ordered}); err != nil {
+				t.Fatal(err)
+			}
+			if err := provider.FirstInGroup("duo", "member:acme/two"); err != nil {
+				t.Fatal(err)
+			}
+			mux := http.NewServeMux()
+			groupRoutes(mux)
+			post := func(path, body string) []byte {
+				t.Helper()
+				w := httptest.NewRecorder()
+				mux.ServeHTTP(w, httptest.NewRequest("POST", path, strings.NewReader(body)))
+				if w.Code != 200 {
+					t.Fatalf("%s: %d %s", path, w.Code, w.Body)
+				}
+				return w.Body.Bytes()
+			}
+			group := func(more string) string {
+				return `{"id": "duo", "from": "duo", "name": "Duo", "members": [` + c.members + `], "routing": "order"` + c.since + more + `}`
+			}
+			var got gateway.GroupPlan
+			if err := json.Unmarshal(post("/api/groups/plan", `{"group": `+group(`, "first": "member:acme/two"`)+`}`), &got); err != nil {
+				t.Fatal(err)
+			}
+			if len(got.Rows) == 0 || got.Rows[0].Member != c.row {
+				t.Errorf("previewed: %+v, want %s first", got.Rows, c.row)
+			}
+			post("/api/groups/save", group(""))
+			gs, err := provider.StoredGroups()
+			if err != nil || len(gs) != 1 || gs[0].First != c.first {
+				t.Errorf("saved: %+v %v, want %q pinned", gs, err, c.first)
+			}
+		})
+	}
+}
+
 // groups/patterns reads what is typed into a group's editor as the
 // gateway reads a saved group's patterns: Go's regexp syntax the editor's
 // JavaScript reads otherwise or refuses, and an id after "magpie/", match
@@ -181,5 +236,32 @@ func TestGroupPatternsRoute(t *testing.T) {
 				t.Errorf("%q: the editor offers %s for %v, the group is read with %v", ask[i], g.Meant, g.MeantModels, grp.Matched)
 			}
 		}
+	}
+}
+
+// A pattern magpie gave up on, as it backtracks without end, is said to be
+// one it can't read, not one that matches nothing.
+func TestGroupPatternsRouteSaysWhatIsGivenUpOn(t *testing.T) {
+	sandboxHome(t)
+	models := make([]string, 8)
+	for i := range models {
+		models[i] = fmt.Sprintf("some-models-long-name-%d", i)
+	}
+	if err := provider.Save(provider.Provider{ID: "acme", Name: "Acme", Key: "k", Chat: "http://127.0.0.1:1/v1", Models: models}); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	groupRoutes(mux)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest("POST", "/api/groups/patterns", strings.NewReader(`{"patterns":["re:acme/(?!y)(.*)*(.*)*(.*)*!","re:acme/(?!y).*-7"]}`)))
+	var got struct{ Patterns []patternSaid }
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || len(got.Patterns) != 2 {
+		t.Fatalf("%v %s", err, w.Body)
+	}
+	if s := got.Patterns[0]; s.Refused != "regexp" || s.Error == "" || s.Clean != "" || len(s.Models) != 0 {
+		t.Errorf("the endless one is said to be %+v", s)
+	}
+	if s := got.Patterns[1]; s.Refused != "" || fmt.Sprint(s.Models) != "[acme/some-models-long-name-7]" {
+		t.Errorf("the lookahead is said to be %+v", s)
 	}
 }

@@ -256,11 +256,15 @@ func ompProfiles(home string) []*Agent {
 // distro's variables that move it aren't read. The omp there isn't the one
 // on Windows' PATH: its version is the one the distro's probe asked it
 // (whqtian on Discord: a WSL omp's max became xhigh while its version wasn't
-// known), and without one its models offer xhigh rather than a max an older
-// omp would refuse.
+// known), else the one ompMarkerFile names there, and without either its
+// models offer xhigh rather than a max an older omp would refuse.
 func ompIn(at place) *Agent {
-	return ompAt(at, at.join(".omp", "agent"), func() ompProviderEntry { return ompProviderAt(at.gw(), at.version) })
+	dir := at.join(".omp", "agent")
+	return ompAt(at, dir, func() ompProviderEntry { return ompProviderAt(at.gw(), at.ompVersion(dir)) })
 }
+
+// what Check says of a default role enabledModels leaves out (#1769)
+var noticeOmpLeftOut = newNotice("omp's enabledModels ({file}) leaves out {model}, so new sessions start on another of its models.")
 
 // ompAt is omp with its agent folder at dir, magpie's entry in its
 // models.yml being entry's.
@@ -278,7 +282,7 @@ func ompAt(at place, dir string, entry func() ompProviderEntry) *Agent {
 	// magpie's entry, on the protocol picked, laid over the one in the
 	// models file at path (ompKept), an api the user typed there kept
 	ompProvider := func(path string) any {
-		return ompKept(path, ompRemoteCompactionKept(path, ompAPIKept(path, ompOn(entry(), ompProtocol(protocol)))))
+		return ompKept(path, ompSamplingKept(path, ompRemoteCompactionKept(path, ompAPIKept(path, ompOn(entry(), ompProtocol(protocol))))))
 	}
 	path := pick("config")
 	// the entries of enabledModels a sync took out (scope_gone.go)
@@ -555,7 +559,7 @@ func ompAt(at place, dir string, entry func() ompProviderEntry) *Agent {
 		ListOnly:    true,
 		Sync: func() error {
 			models := pick("models")
-			if err := syncYAML(models, "providers."+magpieID, func() any { return ompProvider(models) }); err != nil {
+			if err := syncYAML(at, models, "providers."+magpieID, func() any { return ompProvider(models) }); err != nil {
 				return err
 			}
 			// an entry on a model magpie no longer gives omp names nothing
@@ -625,7 +629,7 @@ func ompAt(at place, dir string, entry func() ompProviderEntry) *Agent {
 			// starts; setting it again adds it there (#1769)
 			if def := roleGet("default")(); ompOnMagpie(def) {
 				if m := ompScopeLeavesOut(path, def); m != "" {
-					return "omp's enabledModels (" + filepath.Base(path) + ") leaves out " + m + ", so new sessions start on another of its models"
+					return noticeOmpLeftOut.say("file", filepath.Base(path), "model", m)
 				}
 			}
 			return ""
@@ -681,6 +685,11 @@ type ompModel struct {
 	// compaction where the provider compacts natively
 	// (ompRemoteCompaction)
 	RemoteCompaction *ompRemoteCompaction `yaml:"remoteCompaction,omitempty"`
+	// Compat is what omp may send the model: magpie writes
+	// supportsSamplingParams: false on one that takes no temperature, and
+	// keeps the user's own keys (omp_sampling.go). omp lays it over the
+	// provider's compat key by key.
+	Compat map[string]any `yaml:"compat,omitempty"`
 }
 
 // ompCost is a model's cost in omp's models.yml (omp 18.9.1,
@@ -692,9 +701,13 @@ type ompCost struct {
 	CacheWrite float64 `yaml:"cacheWrite"`
 }
 
+// ompThinking is a model's levels in omp's models.yml: each by name, and for
+// an omp before ompEffortsSince the lowest and the highest (ompLevels).
 type ompThinking struct {
 	Mode    string   `yaml:"mode"`
 	Efforts []string `yaml:"efforts"`
+	Min     string   `yaml:"minLevel,omitempty"`
+	Max     string   `yaml:"maxLevel,omitempty"`
 }
 
 type ompProviderEntry struct {
@@ -726,6 +739,12 @@ const ompSessionSince = "16.0.6"
 // effort (pi-ai 16.4.0); 16.3.5's schema stops at xhigh and turns the whole
 // file away over a max.
 const ompMaxSince = "16.4.0"
+
+// ompEffortsSince is the first omp whose models.yml takes a model's levels
+// by name (thinking.efforts). One before it asks for minLevel and maxLevel,
+// and without them turns the whole file away, the user's own providers with
+// it (15.0.0 and 15.10.10 run on such a file, and 15.10.11, which reads it).
+const ompEffortsSince = "15.10.11"
 
 // ompNamedSince is the first omp that names itself to every provider: its
 // requests carry User-Agent omp/<version> (pi-ai 18.1.6, transportFetch's
@@ -765,8 +784,8 @@ func ompOwnUserAgent(v string) bool {
 
 var ompVersionRe = lazyre.New(`^v?[0-9]+(\.[0-9]+)*([-+][0-9A-Za-z.+-]*)?$`)
 
-// ompVersion is the version of the omp on PATH, "" when not known; a var so
-// tests can fake it.
+// ompVersion is the version of the omp magpie writes for (ompInUse), ""
+// when not known; a var so tests can fake it.
 var ompVersion = func() string { return (&Agent{ID: "omp", Bin: "omp"}).InstalledVersion() }
 
 // ompTakesMax says whether omp at version v takes max in models.yml. One
@@ -775,6 +794,20 @@ var ompVersion = func() string { return (&Agent{ID: "omp", Bin: "omp"}).Installe
 // level of a model that has both.
 func ompTakesMax(v string) bool {
 	return v != "" && !Newer(ompMaxSince, v)
+}
+
+// ompLevels says a model's efforts, in omp's order, the way omp at version
+// takes them. An omp before ompEffortsSince offers every level from the
+// lowest to the highest; the gateway fits one the model hasn't. A later one
+// lists the same levels with the two as without them (15.10.11, 16.0.0,
+// 16.3.15, 16.4.0, 18.0.0 and 19.8.14 run on both), so one whose version
+// isn't known is given both.
+func ompLevels(version, mode string, efforts []string) *ompThinking {
+	t := &ompThinking{Mode: mode, Efforts: efforts}
+	if version == "" || Newer(ompEffortsSince, version) {
+		t.Min, t.Max = efforts[0], efforts[len(efforts)-1]
+	}
+	return t
 }
 
 // ompProvider is magpie's entry in models.yml. The thinking efforts are the
@@ -800,8 +833,13 @@ func ompProviderAt(gw, version string) ompProviderEntry {
 	takesImageCountBudget := version != "" && !Newer(ompImageCountBudgetSince, version)
 	compacts := ompCompactsNatively(version)
 	ms := []ompModel{}
-	for _, m := range sharedModels("omp") {
+	shared := sharedModels("omp")
+	noTemperature := noTemperatureIn(shared)
+	for _, m := range shared {
 		e := ompModel{ID: m.ID, Name: m.Name, Context: m.Context, MaxTokens: maxTokens(m)}
+		if noTemperature[m.ID] {
+			e.Compat = ompNoSampling()
+		}
 		if compacts != nil && compacts(m.ID) {
 			e.RemoteCompaction = ompRemoteCompactionOn()
 		}
@@ -862,7 +900,7 @@ func ompProviderAt(gw, version string) ompProviderEntry {
 		}
 		if len(efforts) > 0 {
 			e.Reasoning = true
-			e.Thinking = &ompThinking{Mode: mode, Efforts: efforts}
+			e.Thinking = ompLevels(version, mode, efforts)
 		}
 		ms = append(ms, e)
 	}
@@ -952,6 +990,8 @@ func ompGeminiMode(id string) string {
 // ProviderConfigSchema). Each stays; the address, API, auth, key and model
 // list are magpie's, an auth or key it no longer writes gone with it, so a
 // loopback's auth: none never sits beside the key a WSL omp needs (#2030).
+// What the user typed in one of those models' compat stays too
+// (ompSamplingKept).
 //
 // A User-Agent header is magpie's while it is one magpie writes
 // (ompOwnUserAgent): the one it writes now takes its place, or none, so an

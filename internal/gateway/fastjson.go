@@ -152,6 +152,8 @@ var heldBodies struct {
 	// seen: what the searches of a held body found, by its first byte;
 	// every held body has one
 	seen map[*byte]*bodySeen
+	// ends: what ends each body's hold, by its first byte, for endHold
+	ends map[*byte]func()
 }
 
 // heldString is a string value of a held body, decoded: n is its length
@@ -168,6 +170,7 @@ type heldLong struct {
 	valid   bool
 	members []memberSpan
 	seen    *bodySeen // for holdBodyScoped's pre: what is known of it already
+	talkRead
 }
 
 // heldBodiesMost bounds heldBodies: a body past it is decoded with copies, as
@@ -197,7 +200,8 @@ func holdBody(ctx context.Context, body []byte) {
 // context.AfterFunc goroutine. When pre is non-nil, its validated top-level
 // member spans are recorded immediately so readers never re-validate or hash
 // a rewritten body. Returns nil when body is short, already held, or past
-// heldBodiesMost.
+// heldBodiesMost. The hold ends once: the function run again does nothing, and
+// kept past its first run it keeps none of body's memory.
 func holdBodyScoped(body []byte, pre *heldLong) func() {
 	if len(body) < validMemoMin {
 		return nil
@@ -220,7 +224,7 @@ func holdBodyScoped(body []byte, pre *heldLong) func() {
 		if heldBodies.long == nil {
 			heldBodies.long = map[*byte]heldLong{}
 		}
-		heldBodies.long[key] = heldLong{n: pre.n, valid: pre.valid, members: pre.members}
+		heldBodies.long[key] = heldLong{n: pre.n, valid: pre.valid, members: pre.members, talkRead: pre.talkRead}
 		if pre.seen != nil {
 			seen = pre.seen
 		}
@@ -234,23 +238,54 @@ func holdBodyScoped(body []byte, pre *heldLong) func() {
 	if checkHeldBody != nil {
 		unchanged = checkHeldBody(body)
 	}
-	return func() {
-		if unchanged != nil {
-			unchanged()
+	end := func() {
+		// once: another body may be read into the same memory when this
+		// one is let go, and be held by the same first byte
+		heldBodies.Lock()
+		held, same := key, unchanged
+		key, unchanged = nil, nil
+		heldBodies.Unlock()
+		if held == nil {
+			return
+		}
+		if same != nil {
+			same()
 		}
 		heldBodies.Lock()
 		defer heldBodies.Unlock()
 		cur := *heldBodies.list.Load()
-		i := slices.IndexFunc(cur, func(b []byte) bool { return unsafe.SliceData(b) == key })
+		i := slices.IndexFunc(cur, func(b []byte) bool { return unsafe.SliceData(b) == held })
 		if i < 0 {
 			return
 		}
-		delete(heldBodies.facts, key)
-		delete(heldBodies.long, key)
-		delete(heldBodies.unq, key)
-		delete(heldBodies.seen, key)
+		delete(heldBodies.facts, held)
+		delete(heldBodies.long, held)
+		delete(heldBodies.unq, held)
+		delete(heldBodies.seen, held)
+		delete(heldBodies.ends, held)
 		next := slices.Delete(slices.Clone(cur), i, i+1)
 		heldBodies.list.Store(&next)
+	}
+	heldBodies.Lock()
+	if heldBodies.ends == nil {
+		heldBodies.ends = map[*byte]func(){}
+	}
+	heldBodies.ends[key] = end
+	heldBodies.Unlock()
+	return end
+}
+
+// endHold ends the hold of body before whoever took it does: nothing reads
+// body from here on, or it is read as one no longer held is.
+func endHold(body []byte) {
+	if len(body) < validMemoMin {
+		return
+	}
+	heldBodies.Lock()
+	end := heldBodies.ends[unsafe.SliceData(body)]
+	heldBodies.Unlock()
+	if end != nil {
+		end()
 	}
 }
 
@@ -808,6 +843,10 @@ func eachElement(arr []byte, f func(el []byte) bool) {
 	if len(arr) == 0 || arr[0] != '[' {
 		return
 	}
+	if ends, ok := talkEndsOf(arr); ok {
+		ends.each(arr, 0, f)
+		return
+	}
 	i := skipJSONSpace(arr, 1)
 	if arr[i] == ']' {
 		return
@@ -1315,16 +1354,9 @@ func heldLongOf(data []byte) (heldLong, bool) {
 	if f := validScanned.Load(); f != nil {
 		(*f)(data)
 	}
-	if e.valid = jsonCheck(data); e.valid {
-		if raw := trimJSON(data); raw[0] == '{' {
-			if f := topSplit.Load(); f != nil {
-				(*f)(data)
-			}
-			e.members = []memberSpan{}
-			eachMemberAt(raw, func(k0, k1, v0, v1 int) bool {
-				e.members = append(e.members, memberSpan{k0, k1, v0, v1})
-				return true
-			})
+	if e.valid, e.members, e.talkRead = checkTop(data); e.members != nil {
+		if f := topSplit.Load(); f != nil {
+			(*f)(data)
 		}
 	}
 	heldBodies.Lock()
@@ -1722,29 +1754,7 @@ func withoutTopMember(body []byte, key string) []byte {
 			return true
 		})
 	}
-	// each run of members named key is cut from its first key to the next
-	// member's key, or, when it ends the object, from the end of the member
-	// before it (its comma with it) to the end of its last value
-	var cuts [][2]int
-	for i := 0; i < len(members); {
-		if !keyIs(raw[members[i].k0:members[i].k1], key) {
-			i++
-			continue
-		}
-		j := i + 1
-		for j < len(members) && keyIs(raw[members[j].k0:members[j].k1], key) {
-			j++
-		}
-		switch {
-		case j < len(members):
-			cuts = append(cuts, [2]int{members[i].k0, members[j].k0})
-		case i > 0:
-			cuts = append(cuts, [2]int{members[i-1].v1, members[j-1].v1})
-		default:
-			cuts = append(cuts, [2]int{1, len(raw) - 1})
-		}
-		i = j
-	}
+	cuts := memberCuts(raw, members, func(k, _ []byte) bool { return keyIs(k, key) })
 	if len(cuts) == 0 {
 		return body
 	}
@@ -1757,6 +1767,106 @@ func withoutTopMember(body []byte, key string) []byte {
 	}
 	out = append(out, raw[last:]...)
 	return append(out, body[start+len(raw):]...)
+}
+
+// memberCuts are the stretches of raw, a valid JSON object of members, to
+// leave out for the members drop picks to be gone, the comma and spaces of
+// each with it: a run of them is cut from its first key to the next
+// member's key, or, when it ends the object, from the end of the member
+// before it (its comma with it) to the end of its last value.
+func memberCuts(raw []byte, members []memberSpan, drop func(key, val []byte) bool) [][2]int {
+	picked := func(m memberSpan) bool { return drop(raw[m.k0:m.k1], raw[m.v0:m.v1:m.v1]) }
+	var cuts [][2]int
+	for i := 0; i < len(members); {
+		if !picked(members[i]) {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(members) && picked(members[j]) {
+			j++
+		}
+		switch {
+		case j < len(members):
+			cuts = append(cuts, [2]int{members[i].k0, members[j].k0})
+		case i > 0:
+			cuts = append(cuts, [2]int{members[i-1].v1, members[j-1].v1})
+		default:
+			cuts = append(cuts, [2]int{1, len(raw) - 1})
+		}
+		i = j
+	}
+	return cuts
+}
+
+// withoutMembers is obj, a valid JSON object, without the members drop
+// picks, every other byte as it came; obj itself, and false, when it picks
+// none.
+func withoutMembers(obj []byte, drop func(key, val []byte) bool) ([]byte, bool) {
+	var room [8]memberSpan
+	members := room[:0]
+	eachMemberAt(obj, func(k0, k1, v0, v1 int) bool {
+		members = append(members, memberSpan{k0, k1, v0, v1})
+		return true
+	})
+	cuts := memberCuts(obj, members, drop)
+	if len(cuts) == 0 {
+		return obj, false
+	}
+	out := make([]byte, 0, len(obj))
+	at := 0
+	for _, c := range cuts {
+		out = append(out, obj[at:c[0]]...)
+		at = c[1]
+	}
+	return append(out, obj[at:]...), true
+}
+
+// rewriteMember is obj, a valid JSON object, with the value of its member
+// key given by f, every other byte as it came; obj itself, and false, when
+// it has no such member or f leaves it as it is.
+func rewriteMember(obj []byte, key string, f func(old []byte) ([]byte, bool)) ([]byte, bool) {
+	old, ok := memberOf(obj, key)
+	if !ok {
+		return obj, false
+	}
+	at, ok := offsetIn(obj, old)
+	if !ok {
+		return obj, false
+	}
+	val, ok := f(old)
+	if !ok {
+		return obj, false
+	}
+	return slices.Concat(obj[:at], val, obj[at+len(old):]), true
+}
+
+// rewriteElements is arr, valid JSON, with each element as f gives it,
+// every byte between them as it came; arr itself, and false, when f leaves
+// them all as they are or arr isn't an array.
+func rewriteElements(arr []byte, f func(el []byte) ([]byte, bool)) ([]byte, bool) {
+	var out []byte
+	last := 0
+	eachElement(arr, func(el []byte) bool {
+		at, ok := offsetIn(arr, el)
+		if !ok {
+			return true
+		}
+		val, ok := f(el)
+		if !ok {
+			return true
+		}
+		if out == nil {
+			out = make([]byte, 0, len(arr))
+		}
+		out = append(append(out, arr[last:at]...), val...)
+		last = at + len(el)
+		return true
+	})
+	if out == nil {
+		return arr, false
+	}
+	return append(out, arr[last:]...), true
 }
 
 // rewriteTopMember is body with the value of its top-level member key

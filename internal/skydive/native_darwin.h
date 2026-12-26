@@ -47,18 +47,22 @@ int sdStripTried(sdShape shape, int bgra, uint8_t *out);
 
 char *sdMicStart(void);
 void sdMicStop(void);
+// reads text aloud: sdGoPlayed says how loud it is as it goes out, sdGoSpoken
+// that n is over, neither once sdHush has returned
+char *sdSpeak(int n, const char *text);
+void sdHush(void);
 
 char *sdTapStart(void);
 void sdTapStop(void);
 void sdCursor(double *x, double *y);
 void sdMouse(int type, double x, double y, int button, int clicks, uint64_t flags);
 void sdScroll(double dx, double dy, uint64_t flags);
-void sdKey(uint16_t code, int down, uint64_t flags, int modifier);
+void sdKey(uint16_t code, int down, uint64_t flags, int modifier, const uint16_t *s, int n);
 void sdType(const uint16_t *s, int n);
 void sdLetGo(void);
 int sdKeyFor(uint32_t ch, int *shift);
 int sdCmdQ(uint16_t code);
-void sdPlainKeyboard(int on);
+int sdPlainKeyboard(int on);
 int sdOverWindow(double x, double y, const uint32_t *ids, int n);
 uint32_t sdWindowAt(double x, double y);
 

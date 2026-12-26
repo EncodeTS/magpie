@@ -2,7 +2,6 @@ package cli
 
 import (
 	"encoding/json"
-	"fmt"
 	"io"
 	"os"
 	"path"
@@ -12,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/yetone/magpie/internal/library"
+	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
 )
 
 const libraryProjectUsage = `magpie library project [--json]      the projects (Library › Projects) and the skills each has
@@ -528,9 +528,9 @@ func listProjects(dir string, asJSON bool) error {
 	return nil
 }
 
-// quoteArg is a path as a shell takes it back.
+// quoteArg is an argument as a shell takes it back.
 func quoteArg(s string) string {
-	if s != "" && !strings.ContainsAny(s, " \t'\"$`\\!*?[]{}()&;|<>#~") {
+	if s != "" && !strings.ContainsAny(s, " \t\r\n'\"$`\\!*?[]{}()&;|<>#~") {
 		return s
 	}
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"

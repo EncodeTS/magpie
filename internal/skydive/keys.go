@@ -3,7 +3,10 @@ package skydive
 import (
 	"sort"
 	"strings"
+	"time"
+	"unicode/utf16"
 	"unicode/utf8"
+	"unsafe"
 )
 
 // Mod is a set of modifier keys held down.
@@ -242,4 +245,58 @@ func hotkeyChord(name string, keys []string) (chord, bool) {
 		c.key = foldKey(p)
 	}
 	return c, c.key != ""
+}
+
+// keystroke is one key's press while text is typed: a key by its name, or a
+// character, in UTF-16.
+type keystroke struct {
+	key  string
+	text []uint16
+}
+
+// units is the text to set on the key's event and its length: nil and 0 for a
+// key by its name, which has none.
+func (k keystroke) units() (*uint16, int) { return unsafe.SliceData(k.text), len(k.text) }
+
+// keystrokes are the presses that type text, one for each character: an event
+// can hold more, but an app that reads its keys one by one, as Calculator
+// does, takes the first of them and drops the rest. A new line and a tab
+// are their keys, which is what an app looks for.
+func keystrokes(text string) []keystroke {
+	var out []keystroke
+	for _, r := range text {
+		switch r {
+		case '\r':
+		case '\n':
+			out = append(out, keystroke{key: "return"})
+		case '\t':
+			out = append(out, keystroke{key: "tab"})
+		default:
+			out = append(out, keystroke{text: utf16.AppendRune(nil, r)})
+		}
+	}
+	return out
+}
+
+// pressed is how long a key that is pressed stays down: a game looks once a
+// frame at what is.
+const pressed = 20 * time.Millisecond
+
+// An app that has the user's input method takes up the plain keyboard a
+// moment after it is switched to: of a text typed at once the first
+// characters were lost or came twice, up to 5ms after and not 10ms after.
+const plainTaken = 50 * time.Millisecond
+
+// typeText types the text with the plain keyboard. plain switches to it, and
+// back, and says whether the user had another.
+func typeText(text string, plain func(on bool) bool, press func(keystroke), wait func(time.Duration)) {
+	switched := plain(true)
+	defer plain(false)
+	if switched {
+		wait(plainTaken)
+	}
+	for _, k := range keystrokes(text) {
+		press(k)
+		wait(time.Millisecond)
+	}
 }

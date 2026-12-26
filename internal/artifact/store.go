@@ -113,6 +113,16 @@ type Version struct {
 	// caps.go), set at publish; a publish with no folder of its own (a
 	// page publishing itself) keeps the one before
 	FilesDir string `json:"filesDir,omitempty"`
+	// Asked: a visitor's comment asked for it, so a shared link stays at
+	// the version before until the user updates it (UpdateLink)
+	Asked bool `json:"asked,omitempty"`
+	// Title is what the artifact was called at this version, kept when one
+	// that waits for the user (Asked) came after it: its own title is the
+	// newest version's
+	Title string `json:"title,omitempty"`
+	// Left are the capabilities, or settings of one, that the version was
+	// published with on another computer and doesn't have here (carry.go)
+	Left []string `json:"left,omitempty"`
 }
 
 // Latest is the newest version.
@@ -121,6 +131,14 @@ func (a *Artifact) Latest() *Version {
 		return nil
 	}
 	return &a.Versions[len(a.Versions)-1]
+}
+
+// keepTitle has v, a's newest version, keep what a is called now, as one
+// that waits for the user is to come after it.
+func (v *Version) keepTitle(a *Artifact) {
+	if v.Title == "" {
+		v.Title = a.Title
+	}
 }
 
 // Version is version n, nil when there is none; 0 is the newest.
@@ -168,6 +186,8 @@ type Publish struct {
 	// Contract: runtime contract version (empty carries forward or defaults
 	// to RuntimeContract)
 	Contract string
+	// Asked is the version's own
+	Asked bool
 	// Optional artifact-level metadata updates (nil keeps existing value)
 	Icon           *string
 	SessionContext *string
@@ -351,10 +371,18 @@ func Delete(id string) error {
 	if err := unshare(context.Background(), id, false); err != nil && !errors.Is(err, ErrNotFound) {
 		return fmt.Errorf("its shared link couldn't be taken down, so it is kept: %w", err)
 	}
+	UnshareLAN(id) // what can't be removed goes with the folder
 	defer lock()()
-	if _, err := readMeta(id); err != nil {
+	a, err := readMeta(id)
+	if err != nil {
 		return err
 	}
+	noteDelete(a)
+	return removePage(id)
+}
+
+// removePage takes the artifact's folder away; the store is locked.
+func removePage(id string) error {
 	// meta.json goes first: a delete cut short leaves no artifact listed
 	if err := os.Remove(filepath.Join(folder(id), metaName)); err != nil {
 		return err
@@ -552,8 +580,9 @@ func PublishPage(p Publish) (*Artifact, error) {
 		n = prev.N + 1
 	}
 	caps := p.Capabilities
+	var left []string
 	if caps == nil && prev != nil {
-		caps = prev.Capabilities
+		caps, left = prev.Capabilities, prev.Left
 	}
 	if len(caps) == 0 {
 		caps = nil
@@ -706,6 +735,9 @@ func PublishPage(p Publish) (*Artifact, error) {
 	if title == "" {
 		title = "Untitled"
 	}
+	if p.Asked && prev != nil {
+		prev.keepTitle(a)
+	}
 	a.Title = title
 	if desc != "" || prev == nil {
 		a.Description = desc
@@ -720,7 +752,7 @@ func PublishPage(p Publish) (*Artifact, error) {
 		a.Pinned = *p.Pin
 	}
 	a.Updated = now
-	a.Versions = append(a.Versions, Version{N: n, At: now, Label: label, Agent: oneLine(p.Agent, 64), Cwd: p.Cwd, Files: all, Size: size, Capabilities: caps, Contract: contract, FilesDir: filesDir})
+	a.Versions = append(a.Versions, Version{N: n, At: now, Label: label, Agent: oneLine(p.Agent, 64), Cwd: p.Cwd, Files: all, Size: size, Capabilities: caps, Contract: contract, FilesDir: filesDir, Asked: p.Asked, Left: left})
 	if err := writeMeta(a); err != nil {
 		os.RemoveAll(versionDir(a.ID, n))
 		return nil, err
@@ -729,19 +761,18 @@ func PublishPage(p Publish) (*Artifact, error) {
 	return a, nil
 }
 
-// pageMayWrite refuses, in a page's own publish, the files an endpoint may
-// run: that code is given the artifact's secrets (ctx.env), so a page that
-// could write it would read them, and so would whatever got into the page.
-// They are refused whether or not endpoints is declared yet, or a page could
-// leave one for the day an agent declares it.
+// pageMayWrite refuses, in a page's own publish, the page's server code. An
+// endpoint's is given the artifact's secrets (ctx.env), so a page that could
+// write it would read them, and so would whatever got into the page: what an
+// endpoint may run is refused whether or not endpoints is declared yet, or a
+// page could leave one for the day an agent declares it. The server's
+// reducers decide what everyone with the page is shown.
 func pageMayWrite(caps Capabilities, files map[string][]byte, from map[string]string, removed map[string]bool) error {
 	names := slices.Concat(mapKeys(files), slices.Collect(maps.Keys(from)), slices.Collect(maps.Keys(removed)))
 	slices.Sort(names)
-	for _, h := range endpointHandlers(caps) {
-		for _, f := range names {
-			if strings.EqualFold(f, h) {
-				return fmt.Errorf("%w: %s is what the artifact's endpoints run, with its secrets", ErrAgentsFile, f)
-			}
+	for _, f := range names {
+		if mayRun(caps, f) {
+			return fmt.Errorf("%w: %s is the artifact's server code, which only an agent changes", ErrAgentsFile, f)
 		}
 	}
 	return nil
@@ -905,6 +936,9 @@ func Duplicate(id string) (*Artifact, error) {
 	return dup, nil
 }
 
+// MaxEdits is the most edits ApplyEdits takes at once.
+const MaxEdits = 100
+
 // ApplyEdits applies search-and-replace edits against version n (0: newest)
 // of artifact id, returning the resulting page and/or supporting files to pass
 // into PublishPage, along with the base version number that was read.
@@ -912,8 +946,8 @@ func ApplyEdits(id string, version int, edits []FileEdit) (page []byte, files ma
 	if len(edits) == 0 {
 		return nil, nil, 0, refuse(ErrInvalid, errors.New("edits must not be empty"))
 	}
-	if len(edits) > 100 {
-		return nil, nil, 0, refuse(ErrInvalid, errors.New("at most 100 edits per call"))
+	if len(edits) > MaxEdits {
+		return nil, nil, 0, refuse(ErrInvalid, fmt.Errorf("at most %d edits per call", MaxEdits))
 	}
 	a, err := readMeta(id)
 	if err != nil {

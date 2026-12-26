@@ -52,10 +52,12 @@ func codexSign(token func(context.Context) (tok, accountID string, err error)) f
 		// the version and the User-Agent name one Codex, never older than
 		// the client whose request this is (its version header, relayed)
 		ver := newerVersion(codexVersion(), req.Header.Get("version"))
-		req.Header.Set("version", ver)
-		if !keepCodexClient(req.Header, ver) {
-			codexClientHeaders(req.Header, ver)
+		if own := keepCodexClient(req.Header, ver); own != "" {
+			ver = own
+		} else {
+			ver = codexClientHeaders(req.Header, ver)
 		}
+		req.Header.Set("version", ver)
 		if body == nil {
 			return nil
 		}
@@ -159,14 +161,20 @@ func CodexTurnModelHeader(h http.Header, path, model string) {
 // Which Codex that is is settings.CodexClient's: Codex CLI by default, the
 // Codex app when the user chose it (ouhthuo on X: the backend routes some
 // models by the client's originator).
-func codexClientHeaders(h http.Header, ver string) {
+//
+// It gives the version it said, which the version header of a model's
+// request says too: ver, or as the Codex app on this machine writes that
+// release (codexAppSeen).
+func codexClientHeaders(h http.Header, ver string) string {
 	if CodexClient() == "desktop" {
+		ver, build := codexAppSeen.as(ver)
 		h.Set("originator", codexDesktopOriginator)
-		h.Set("User-Agent", codexDesktopUserAgent(ver))
-		return
+		h.Set("User-Agent", codexDesktopUserAgent(ver, build))
+		return ver
 	}
 	h.Set("originator", "codex_cli_rs")
 	h.Set("User-Agent", codexUserAgent(ver))
+	return ver
 }
 
 // CodexOwnClient says originator and ua, a request's, name one of OpenAI's
@@ -181,9 +189,15 @@ func CodexOwnClient(originator, ua string) bool {
 }
 
 // keepCodexClient keeps the originator and User-Agent of the Codex client
-// whose turn h carries (CodexOwnClient), its version in the User-Agent
-// made ver, the version header's; false, and nothing changed, when the
-// user chose a client in Settings or the turn names none of Codex's.
+// whose turn h carries (CodexOwnClient), and gives the version that client
+// is to say it is: its own, with a pre-release's tag (0.180.0-alpha.5.1),
+// when ver is the same release, else ver, put in the User-Agent too. "",
+// and nothing changed, when the turn names none of Codex's clients or the
+// user chose another one in Settings.
+//
+// feng on Discord: with the Codex app chosen in Settings, the app's own
+// turns went out as magpie's idea of the app, its version without the tag
+// and an app build two months old, where the app itself said both right.
 //
 // AdamLin on Discord: the Codex app's turns on gpt-6.2-sol at max, through
 // magpie's four ChatGPT accounts, ended on 529 server_is_overloaded, and
@@ -192,28 +206,29 @@ func CodexOwnClient(originator, ua string) bool {
 // Desktop", and the backend routes some models by the originator
 // (35aaaa4b9, ouhthuo on X). A turn relayed as it came to the app's own
 // sign-in kept the app's name; one magpie's accounts served did not.
-func keepCodexClient(h http.Header, ver string) bool {
-	if CodexClient() != "" {
-		return false
-	}
+func keepCodexClient(h http.Header, ver string) string {
 	o := strings.TrimSpace(h.Get("originator"))
 	ua := h.Get("User-Agent")
-	if !CodexOwnClient(o, ua) {
-		return false
+	if !CodexOwnClient(o, ua) || CodexClient() == "desktop" && o != codexDesktopOriginator {
+		return ""
 	}
 	rest := ua[len(o)+1:]
 	m := claudeSemverRE.FindStringIndex(rest)
 	if m == nil || m[0] != 0 {
-		return false
+		return ""
 	}
-	end := m[1] // past a pre-release's tag too (0.174.0-alpha.2)
-	for end < len(rest) && rest[end] != ' ' {
-		end++
+	own, system, _ := strings.Cut(rest, " ") // own has a pre-release's tag too
+	if rest[:m[1]] == ver && codexVersionRe.MatchString(own) {
+		ver = own
 	}
 	h.Set("originator", o)
-	h.Set("User-Agent", o+"/"+ver+rest[end:])
-	return true
+	h.Set("User-Agent", strings.TrimSuffix(o+"/"+ver+" "+system, " "))
+	return ver
 }
+
+// codexVersionRe is a version as codex-rs says its own: a release's, or a
+// pre-release's (0.180.0-alpha.5.1).
+var codexVersionRe = lazyre.New(`^\d+\.\d+\.\d+(-[0-9A-Za-z.]{1,40})?$`)
 
 // codexDesktopOriginator is the originator the Codex app gives
 // (set_default_originator, which codex-rs login/src/auth/default_client.rs
@@ -222,20 +237,28 @@ func keepCodexClient(h http.Header, ver string) bool {
 const codexDesktopOriginator = "Codex Desktop"
 
 // codexDesktopBuild is the app's own version, the last part of the
-// User-Agent it sends, from the app's logs (26.1026.10807 is the newest
-// build seen); its codex-rs version is ver.
-const codexDesktopBuild = "26.1026.10807"
+// User-Agent it sends, until an app on this machine has said its own
+// (codexAppSeen): the newest known when this was written, from an app's
+// request (feng on Discord).
+const codexDesktopBuild = "26.1218.51556"
+
+// codexBuildRe finds it in the app's User-Agent, after the version of
+// Codex the app carries.
+var codexBuildRe = lazyre.New(`^Codex Desktop/(\S+) .*\(Codex Desktop; (\d{1,4}\.\d{1,6}\.\d{1,8})\)$`)
+
+// codexAppBuildRe is that version alone.
+var codexAppBuildRe = lazyre.New(`^\d{1,4}\.\d{1,6}\.\d{1,8}$`)
 
 // codexDesktopUserAgent is the User-Agent the Codex app of codex-rs version
-// v sends: "Codex Desktop/0.166.0 (Mac OS 26.6.0; arm64) unknown (Codex
-// Desktop; 26.1026.10807)". The terminal is "unknown" on every system,
-// since the app has none.
-func codexDesktopUserAgent(v string) string {
+// v and the app's own version build sends: "Codex Desktop/0.166.0 (Mac OS
+// 26.6.0; arm64) unknown (Codex Desktop; 26.1026.10807)". The terminal is
+// "unknown" on every system, since the app has none.
+func codexDesktopUserAgent(v, build string) string {
 	ua := codexUserAgent(v)
 	if i := strings.Index(ua, ") "); i >= 0 {
 		ua = ua[:i+2]
 	}
-	return codexDesktopOriginator + strings.TrimPrefix(ua, "codex_cli_rs") + "unknown (" + codexDesktopOriginator + "; " + codexDesktopBuild + ")"
+	return codexDesktopOriginator + strings.TrimPrefix(ua, "codex_cli_rs") + "unknown (" + codexDesktopOriginator + "; " + build + ")"
 }
 
 // codexAccountHeaders are the headers of a call Codex makes about the
@@ -269,22 +292,16 @@ func codexAccountHeaders(accountID string) map[string]string {
 func sessionHeaders(h http.Header, body []byte) {
 	h.Del("session_id")
 	h.Del("conversation_id")
-	var v struct {
-		Key  string `json:"prompt_cache_key"`
-		Meta struct {
-			Install string `json:"x-codex-installation-id"`
-		} `json:"client_metadata"`
-	}
-	json.Unmarshal(body, &v)
-	if v.Key == "" {
+	key, install := cacheKey(body)
+	if key == "" {
 		return
 	}
 	// by what Codex puts on every turn, whoever runs it: its name is the
 	// app's in an app, and what the user chose in Settings by now
-	codex := v.Meta.Install != "" || h.Get("x-codex-window-id") != "" || h.Get("x-codex-turn-metadata") != ""
+	codex := install != "" || h.Get("x-codex-window-id") != "" || h.Get("x-codex-turn-metadata") != ""
 	for _, k := range []string{"session-id", "thread-id"} {
 		if !codex || h.Get(k) == "" {
-			h.Set(k, v.Key)
+			h.Set(k, key)
 		}
 	}
 }
@@ -312,7 +329,7 @@ var versionRE = lazyre.New(`\d+(\.\d+)+`)
 var codexRun = func(name string, args ...string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	out, _ := proc.CommandContext(ctx, name, args...).Output()
+	out, _ := proc.OutputOf(proc.CommandContext(ctx, name, args...))
 	return strings.TrimSpace(string(out))
 }
 

@@ -126,7 +126,8 @@ func codexOverKey(who, model string) string {
 // up to overloadRestMost. Overloaded again while it still rests keeps
 // the step. Before, Codex's one account was asked again every turn, up
 // to 1+lastRetries times each, for as long as the overload lasted
-// (#9333).
+// (#9333). After the first rest a real Codex's turn asks it once a rest
+// (codexOverloadGoing).
 func noteCodexOverload(who, model string, status int, header http.Header, body []byte) {
 	key := codexOverKey(who, model)
 	if key == "" {
@@ -151,6 +152,21 @@ func noteCodexOverload(who, model string, status int, header http.Header, body [
 		return // a longer hold stands
 	}
 	codexHolds.m[key] = codexHold{until: until, status: status, why: "overloaded", body: append([]byte(nil), body...)}
+}
+
+// codexOverloadGoing says who's model was overloaded when last asked, its
+// spell not ended by an answer (codexOverloadAnswered) or by
+// overloadForget: at the next 529 a real Codex, which asks again for one
+// by itself, is told at once rather than the account asked again.
+func codexOverloadGoing(who, model string, now time.Time) bool {
+	key := codexOverKey(who, model)
+	if key == "" {
+		return false
+	}
+	codexHolds.Lock()
+	defer codexHolds.Unlock()
+	run, ok := codexHolds.over[key]
+	return ok && run.n > 0 && now.Sub(run.at) < overloadForget
 }
 
 // codexOverloadAnswered ends who's model's overload run: it answered.
@@ -184,10 +200,15 @@ func codexHeld(who string, now time.Time) (codexHold, bool) {
 // spent for it, or its window started again (restarted). A rate limit's
 // stands: a new window says nothing of it.
 func liftCodexHold(user string) {
+	liftCodexHoldTill(user, func(time.Time) bool { return true })
+}
+
+// liftCodexHoldTill is liftCodexHold for a hold whose end till picks.
+func liftCodexHoldTill(user string, till func(until time.Time) bool) {
 	codexHolds.Lock()
 	defer codexHolds.Unlock()
 	who := strings.ToLower(user)
-	if h, ok := codexHolds.m[who]; ok && h.why != failRate {
+	if h, ok := codexHolds.m[who]; ok && h.why != failRate && till(h.until) {
 		delete(codexHolds.m, who)
 	}
 }

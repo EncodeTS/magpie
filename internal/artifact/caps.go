@@ -314,10 +314,12 @@ func CommentsCustomAnchors(c Capabilities) bool {
 
 // SampleConfig is the sample capability's declaration: {images: true}
 // lets the page send images with its calls; {webSearch: true} or
-// {webSearch: {maxSearches: N}} lets the page ask the model to search the web.
+// {webSearch: {maxSearches: N}} lets the page ask the model to search the web;
+// {shared: true} opts into cloud AI sampling when shared on usemagpie.ai.
 type SampleConfig struct {
 	Images      bool            `json:"images,omitempty"`
 	WebSearch   json.RawMessage `json:"webSearch,omitempty"`
+	Shared      bool            `json:"shared,omitempty"`
 	maxSearches int             // parsed from WebSearch (0 when disabled)
 }
 
@@ -1143,14 +1145,25 @@ func (rs *ruleSet) can(v Viewer, segs []string, write bool) bool {
 }
 
 // EndpointsConfig is the endpoints capability's OpenAPI 3.1 + handler declaration.
-type EndpointsConfig struct {
-	OpenAPI string                                `json:"openapi,omitempty"`
-	Info    map[string]string                     `json:"info,omitempty"`
-	Paths   map[string]map[string]json.RawMessage `json:"paths,omitempty"`
-	Entry   string                                `json:"entry,omitempty"`
+type EndpointSchedule struct {
+	Name         string `json:"name"`
+	EverySeconds int    `json:"everySeconds"`
+	Method       string `json:"method,omitempty"`
+	Path         string `json:"path"`
 }
 
-var endpointMethods = map[string]bool{"GET": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true}
+type EndpointsConfig struct {
+	OpenAPI   string                                `json:"openapi,omitempty"`
+	Info      map[string]string                     `json:"info,omitempty"`
+	Paths     map[string]map[string]json.RawMessage `json:"paths,omitempty"`
+	Entry     string                                `json:"entry,omitempty"`
+	Schedules []EndpointSchedule                    `json:"schedules,omitempty"`
+}
+
+var (
+	endpointMethods      = map[string]bool{"GET": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true}
+	endpointScheduleName = lazyre.New(`^[A-Za-z0-9_.-]{1,64}$`)
+)
 
 // ParseEndpointsConfig validates the endpoints capability declaration.
 func ParseEndpointsConfig(raw json.RawMessage) (*EndpointsConfig, error) {
@@ -1182,6 +1195,38 @@ func ParseEndpointsConfig(raw json.RawMessage) (*EndpointsConfig, error) {
 			return nil, fmt.Errorf("entry: %w", err)
 		}
 		c.Entry = clean
+	}
+	if len(c.Schedules) > 8 {
+		return nil, errors.New("endpoints declares at most 8 schedules")
+	}
+	seenSched := map[string]bool{}
+	for i := range c.Schedules {
+		sc := &c.Schedules[i]
+		if !endpointScheduleName.MatchString(sc.Name) {
+			return nil, fmt.Errorf("schedule %q: name must match ^[A-Za-z0-9_.-]{1,64}$", sc.Name)
+		}
+		if seenSched[sc.Name] {
+			return nil, fmt.Errorf("schedule %q declared twice", sc.Name)
+		}
+		seenSched[sc.Name] = true
+		if sc.EverySeconds < 60 || sc.EverySeconds > 86400 {
+			return nil, fmt.Errorf("schedule %s: everySeconds must be 60 to 86400", sc.Name)
+		}
+		if sc.Method == "" {
+			sc.Method = "POST"
+		}
+		sc.Method = strings.ToUpper(strings.TrimSpace(sc.Method))
+		if !endpointMethods[sc.Method] {
+			return nil, fmt.Errorf("schedule %s: invalid method %q", sc.Name, sc.Method)
+		}
+		if !strings.HasPrefix(sc.Path, "/") || len(sc.Path) > 200 {
+			return nil, fmt.Errorf("schedule %s: path must start with '/'", sc.Name)
+		}
+		if len(c.Paths) > 0 {
+			if _, ok := MatchEndpointPath(c.Paths, sc.Method, sc.Path); !ok {
+				return nil, fmt.Errorf("schedule %s: %s %s does not match any declared endpoint", sc.Name, sc.Method, sc.Path)
+			}
+		}
 	}
 	return c, nil
 }

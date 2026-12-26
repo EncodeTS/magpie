@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -50,6 +51,13 @@ type visitorsFile struct {
 	// shown when it can't be
 	At      time.Time `json:"at,omitzero"`
 	Threads []Thread  `json:"threads"`
+	// Runs are what an agent did with a thread, by its id: apart from the
+	// threads, which each read of the link replaces
+	Runs map[string]*visitorRun `json:"runs,omitempty"`
+	// From is which computer a comment on the local network's link came
+	// from, by the comment's id: a mark that says only which came from the
+	// same one (lanFrom)
+	From map[string]string `json:"from,omitempty"`
 }
 
 func visitorsPath(id string) string { return filepath.Join(folder(id), visitorsName) }
@@ -92,6 +100,16 @@ func changeVisitors(id string, fn func(*visitorsFile) bool) error {
 	if f.Threads == nil {
 		f.Threads = []Thread{}
 	}
+	maps.DeleteFunc(f.Runs, func(tid string, _ *visitorRun) bool { return threadAt(f.Threads, tid) < 0 })
+	if len(f.From) > 0 {
+		there := map[string]bool{}
+		for _, t := range f.Threads {
+			for _, c := range t.Comments {
+				there[c.ID] = true
+			}
+		}
+		maps.DeleteFunc(f.From, func(cid, _ string) bool { return !there[cid] })
+	}
 	b, err := json.MarshalIndent(f, "", "  ")
 	if err != nil {
 		return err
@@ -109,7 +127,7 @@ func changeVisitors(id string, fn func(*visitorsFile) bool) error {
 // which agents wait on.
 func LinkStamp(id string) string {
 	st := ""
-	for _, name := range []string{visitorsName, shareName} {
+	for _, name := range []string{visitorsName, shareName, lanName} {
 		if fi, err := os.Stat(filepath.Join(folder(id), name)); err == nil {
 			st += fmt.Sprintf("%d-%d ", fi.ModTime().UnixNano(), fi.Size())
 		}
@@ -515,39 +533,57 @@ type LinkState struct {
 	At *time.Time `json:"at,omitempty"`
 	// Failed: the last ask failed, so what is listed is as of At
 	Failed bool `json:"failed,omitempty"`
+	// Held is the newest version while the link waits for the viewer to
+	// give it that (held)
+	Held int `json:"held,omitempty"`
 }
 
 // ListAll is what the viewer lists on version n of a: its own threads, and
-// the link's. link is nil for an artifact with no link that takes comments
-// or has some. The link's own that can't be read never take the viewer's
-// from the list.
+// the link's. link is nil for an artifact with no link that takes comments,
+// has some or waits for a version. The link's own that can't be read never
+// take the viewer's from the list.
 func ListAll(a *Artifact, n int) (list []ListedThread, link *LinkState, err error) {
 	ts, err := Threads(a.ID)
 	if err != nil {
 		return nil, nil, err
 	}
-	f, err := readVisitors(a.ID)
+	f, err := visitorsNow(a.ID)
 	s, serr := Shared(a.ID)
-	if err != nil || serr != nil {
+	l, lerr := LANShared(a.ID)
+	if err != nil || serr != nil || lerr != nil {
 		return ListThreads(a, ts, n), &LinkState{Failed: true}, nil
 	}
-	on := map[string]bool{}
+	// a link takes comments, or it is shared on the local network
+	siteOn := s != nil && s.Comments != nil && *s.Comments
+	on, drafts := map[string]bool{}, map[string]*Draft{}
 	for _, v := range f.Threads {
 		if threadAt(ts, v.ID) >= 0 {
 			continue // never over one of the viewer's own
 		}
-		on[v.ID] = s != nil && s.ID == v.Link
+		on[v.ID], drafts[v.ID] = s != nil && s.ID == v.Link && (siteOn || l == nil) || l != nil && l.ID == v.Link, f.listed(&v)
 		ts = append(ts, v)
 	}
 	slices.SortStableFunc(ts, func(a, b Thread) int { return a.Created.Compare(b.Created) })
 	list = ListThreads(a, ts, n)
 	for i, t := range list {
-		list[i].OnLink = on[t.ID]
+		list[i].OnLink, list[i].Draft = on[t.ID], drafts[t.ID]
+	}
+	heldLAN := 0
+	if l != nil && l.shown(a) != a.Latest().N {
+		heldLAN = a.Latest().N
 	}
 	if s == nil {
-		return list, nil, nil
+		if l == nil {
+			return list, nil, nil
+		}
+		// nothing to read elsewhere: its comments are written here
+		now := time.Now().UTC().Truncate(time.Second)
+		return list, &LinkState{On: true, At: &now, Held: heldLAN}, nil
 	}
-	link = &LinkState{On: s.Comments != nil && *s.Comments}
+	link = &LinkState{On: siteOn || l != nil, Held: heldLAN}
+	if held(a, s.Version) {
+		link.Held = a.Latest().N
+	}
 	at := f.At
 	if f.Share != s.ID {
 		at = time.Time{}
@@ -560,7 +596,7 @@ func ListAll(a *Artifact, n int) (list []ListedThread, link *LinkState, err erro
 		}
 	}
 	r.Unlock()
-	if !link.On && !(link.Failed && s.Comments == nil) && !slices.ContainsFunc(f.Threads, func(t Thread) bool { return t.Link == s.ID }) {
+	if !link.On && link.Held == 0 && !(link.Failed && s.Comments == nil) && !slices.ContainsFunc(f.Threads, func(t Thread) bool { return t.Link == s.ID }) {
 		return list, nil, nil
 	}
 	if !at.IsZero() {
@@ -620,12 +656,12 @@ func ReplyVisitor(ctx context.Context, id string, t *Thread, text string) (Comme
 	if err != nil {
 		return Comment{}, err
 	}
-	if s == nil {
-		return Comment{}, errLinkClosed
-	}
 	me, err := viewerID()
 	if err != nil {
 		return Comment{}, err
+	}
+	if s == nil {
+		return replyLAN(id, t, me, text)
 	}
 	var got struct {
 		Reply linkComment `json:"reply"`
@@ -647,8 +683,13 @@ func ReplyVisitor(ctx context.Context, id string, t *Thread, text string) (Comme
 	if !ok {
 		return Comment{}, errors.New("the site's answer to the reply doesn't read")
 	}
-	return c, changeVisitors(id, func(f *visitorsFile) bool {
-		i := threadAt(f.Threads, t.ID)
+	return c, addReply(id, t.ID, c)
+}
+
+// addReply keeps c in thread tid, once.
+func addReply(id, tid string, c Comment) error {
+	return changeVisitors(id, func(f *visitorsFile) bool {
+		i := threadAt(f.Threads, tid)
 		if i < 0 || slices.ContainsFunc(f.Threads[i].Comments, func(o Comment) bool { return o.ID == c.ID }) {
 			return false
 		}

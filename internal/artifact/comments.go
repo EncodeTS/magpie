@@ -142,6 +142,8 @@ type ListedThread struct {
 	Home int  `json:"home"`
 	// OnLink is whether the link a visitor's thread is on is still up
 	OnLink bool `json:"onLink,omitempty"`
+	// Draft is what an agent made of a visitor's thread, until it is used
+	Draft *Draft `json:"draft,omitempty"`
 }
 
 // ListThreads is ts as the viewer lists them on version n of a. A
@@ -306,8 +308,12 @@ func ShellToken(id string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	at, err := addressOf(id)
+	if err != nil {
+		return "", err
+	}
 	m := hmac.New(sha256.New, k)
-	m.Write([]byte("artifact-shell\x00" + id))
+	m.Write([]byte("artifact-shell\x00" + at))
 	return hex.EncodeToString(m.Sum(nil)), nil
 }
 
@@ -319,8 +325,25 @@ func ShellTokenOK(id, t string) bool {
 
 func commentsPath(id string) string { return filepath.Join(folder(id), commentsName) }
 
-// readThreads is the artifact's threads; none when it has no file yet.
+// readThreads is the artifact's threads, a run whose magpie is gone ended;
+// none when it has no file yet.
 func readThreads(id string) ([]Thread, error) {
+	ts, gone, err := sure(func() ([]Thread, error) { return savedThreads(id) }, func(ts []Thread) (gone map[string]string) {
+		for _, t := range ts {
+			gone = t.Run.left(gone, id, t.ID)
+		}
+		return gone
+	})
+	for i, t := range ts {
+		if _, ok := gone[t.ID]; ok {
+			ts[i].Run = t.Run.quit()
+		}
+	}
+	return ts, err
+}
+
+// savedThreads is the threads as their file has them.
+func savedThreads(id string) ([]Thread, error) {
 	if !ValidID(id) {
 		return nil, ErrNotFound
 	}
@@ -340,11 +363,6 @@ func readThreads(id string) ([]Thread, error) {
 	if err := json.Unmarshal(b, &f); err != nil {
 		// unknown, not empty: a write over it would lose every thread
 		return nil, fmt.Errorf("%s: %w", commentsPath(id), err)
-	}
-	for i, t := range f.Threads {
-		if r := t.Run; r.lost(id, t.ID) {
-			f.Threads[i].Run = &Run{Agent: r.Agent, State: "failed", Error: QuitEarly, At: r.At}
-		}
 	}
 	return f.Threads, nil
 }

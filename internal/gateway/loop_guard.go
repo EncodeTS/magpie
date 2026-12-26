@@ -73,7 +73,7 @@ type unitRun struct {
 	// lettered: cur has a letter in it, for a stop after it to end a
 	// sentence
 	lettered bool
-	ring     [loopWindow]uint64
+	ring     loopRing[uint64]
 	n        int // units seen
 	counts   map[uint64]*unitCount
 	cycle    unitCycle
@@ -663,23 +663,29 @@ func eventSays(ev []byte) (think, text, args string, rawArgs bool) {
 	}
 	_, data := eventPartsBytes(ev)
 	raw := trimJSON(data)
-	if len(raw) < 2 || raw[0] != '{' || !jsonCheck(raw) {
+	var h eventHead
+	read := h.read(raw) // whole and valid: not checked again
+	if !read && (len(raw) < 2 || raw[0] != '{' || !jsonCheck(raw)) {
 		return
 	}
 	var typRaw, deltaRaw, choicesRaw, candRaw []byte
-	eachMember(raw, func(k, v []byte) bool {
-		switch {
-		case keyIs(k, "type"):
-			typRaw = v
-		case keyIs(k, "delta"):
-			deltaRaw = v
-		case keyIs(k, "choices"):
-			choicesRaw = v
-		case keyIs(k, "candidates"):
-			candRaw = v
-		}
-		return true
-	})
+	if read && !h.more {
+		typRaw, deltaRaw = h.raw(h.typ), h.raw(h.delta)
+	} else {
+		eachMember(raw, func(k, v []byte) bool {
+			switch {
+			case keyIs(k, "type"):
+				typRaw = v
+			case keyIs(k, "delta"):
+				deltaRaw = v
+			case keyIs(k, "choices"):
+				choicesRaw = v
+			case keyIs(k, "candidates"):
+				candRaw = v
+			}
+			return true
+		})
+	}
 	var typ string
 	if len(typRaw) > 0 && typRaw[0] == '"' {
 		typ = sseStr(typRaw)
@@ -970,7 +976,7 @@ func (r *unitRun) end() (loopTrip, bool) {
 			}
 		}
 	}
-	r.ring[slot] = sum
+	r.ring.put(slot, sum)
 	c := r.counts[sum]
 	if c == nil {
 		trimmed := trimSpaceBytes(raw)
@@ -1086,10 +1092,31 @@ func trimSpaceBytes(b []byte) []byte {
 // date, 0x1f): left out of the low-diversity window like any unit with no
 // word, but a different one each time is progress (dataDistinct).
 type unitCycle struct {
-	ring  [loopWindow]uint64
-	words [loopWindow]bool
-	data  [loopWindow]bool
+	ring  loopRing[uint64]
+	words loopRing[bool]
+	data  loopRing[bool]
 	n     int
+}
+
+// loopRing is a channel's last loopWindow units, by the unit's place among
+// all of them & loopWindowMask. It grows with the units: a guard of whole
+// windows was 9 KB for every reply, most of a few lines.
+type loopRing[T any] []T
+
+// put is r[slot] = v, slot being at most one past the last put.
+func (r *loopRing[T]) put(slot int, v T) {
+	if slot == len(*r) {
+		*r = append(*r, v)
+		return
+	}
+	(*r)[slot] = v
+}
+
+func (c *unitCycle) put(slot int, sum uint64, word, data bool) {
+	c.ring.put(slot, sum)
+	c.words.put(slot, word)
+	c.data.put(slot, data)
+	c.n++
 }
 
 func (c *unitCycle) add(raw string, word bool) {
@@ -1098,8 +1125,7 @@ func (c *unitCycle) add(raw string, word bool) {
 		return
 	}
 	slot := c.n & loopWindowMask
-	c.ring[slot], c.words[slot], c.data[slot] = fnv64aString(s), word, false
-	c.n++
+	c.put(slot, fnv64aString(s), word, false)
 }
 
 func (c *unitCycle) addBytes(raw []byte, word, data bool) {
@@ -1108,8 +1134,7 @@ func (c *unitCycle) addBytes(raw []byte, word, data bool) {
 		return
 	}
 	slot := c.n & loopWindowMask
-	c.ring[slot], c.words[slot], c.data[slot] = fnv64aBytes(s), word, data
-	c.n++
+	c.put(slot, fnv64aBytes(s), word, data)
 }
 
 // dataDistinct says whether the last loopWindow units hold more than room

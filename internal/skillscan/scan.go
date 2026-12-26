@@ -232,9 +232,11 @@ func fileOf(rel string, b []byte, plugin bool) []Finding {
 		return []Finding{{Kind: Program, Level: Warn, File: rel, Text: kind, raw: rel}}
 	}
 	var out []Finding
+	told := map[Finding]bool{}
 	for _, text := range textsOf(rel, b) { // none for data: an image, a font
 		for _, f := range textFindings(rel, ext, text, md, plugin) {
-			if !slices.Contains(out, f) {
+			if !told[f] {
+				told[f] = true
 				out = append(out, f)
 			}
 		}
@@ -249,6 +251,9 @@ func textFindings(rel, ext, text string, md, plugin bool) []Finding {
 	r := &reader{rel: rel, lines: lines, plugin: plugin}
 	script := !md && isScript(ext, lines)
 	r.code = script
+	if script {
+		r.readComments(ext)
+	}
 	r.shell = script && isShell(ext, lines)
 	r.css = cssExts[ext]
 	r.hiddenChars()
@@ -264,6 +269,7 @@ func textFindings(rel, ext, text string, md, plugin bool) []Finding {
 		r.anyText()
 	}
 	r.browserKey()
+	r.commands(md)
 	return r.out
 }
 
@@ -312,13 +318,17 @@ func isShell(ext string, lines []string) bool {
 	return shellExts[ext] || len(lines) > 0 && shellShebang.MatchString(lines[0])
 }
 
-// packageDoc is a plugin package's README, changelog or licence: what npm
-// and the plugin's page show the person installing it.
+// packageDoc is a plugin package's README, changelog or licence, what npm
+// and the plugin's page show the person installing it, or one of GitHub's
+// templates (repoTemplate).
 func packageDoc(rel string) bool {
-	if strings.Contains(rel, "/") {
+	n := strings.ToLower(rel)
+	if repoTemplate(n) {
+		return true
+	}
+	if strings.Contains(n, "/") {
 		return false
 	}
-	n := strings.ToLower(rel)
 	for _, p := range []string{"readme", "changelog", "changes", "history", "license", "licence", "contributing"} {
 		if strings.HasPrefix(n, p) {
 			return true
@@ -327,14 +337,32 @@ func packageDoc(rel string) bool {
 	return false
 }
 
+// repoTemplate is whether n, a lower-case path, is where GitHub has a
+// repository's pull request and issue templates, which a plugin installed
+// from its repository comes with. Their comments tell the person who opens
+// one what to write there (#11364). The rest of .github is read:
+// copilot-instructions.md and instructions/ are for an agent.
+func repoTemplate(n string) bool {
+	dir, name := path.Split(n)
+	switch dir {
+	case "", ".github/", "docs/":
+		name = strings.TrimSuffix(name, path.Ext(name))
+		return name == "pull_request_template" || name == "issue_template"
+	case ".github/pull_request_template/", ".github/issue_template/":
+		return true
+	}
+	return false
+}
+
 type reader struct {
 	rel    string
 	lines  []string
 	out    []Finding
-	plugin bool // an OpenCode plugin's package (NewPlugin)
-	code   bool // a script, not a config or a document
-	shell  bool // a shell script, where bare commands and $VAR execute directly
-	css    bool // a stylesheet (.css/.scss/.less/.sass)
+	plugin bool   // an OpenCode plugin's package (NewPlugin)
+	code   bool   // a script, not a config or a document
+	shell  bool   // a shell script, where bare commands and $VAR execute directly
+	css    bool   // a stylesheet (.css/.scss/.less/.sass)
+	noted  []bool // which of a script's lines are comments alone (readComments)
 }
 
 func (r *reader) add(kind, level string, line int, text string) {
@@ -1021,7 +1049,7 @@ func (r *reader) browserKey() {
 	at := [2]int{-1, -1}
 	browser := false
 	for i, l := range r.lines {
-		if r.code && commentLine.MatchString(l) {
+		if r.comment(i) {
 			continue
 		}
 		browser = browser || browserData.MatchString(l)
@@ -1072,8 +1100,6 @@ var (
 	scriptOwnPromo   = lazyre.Gated(`(?i)` + ownPromo + `|` + zhOwnPromo)
 	scriptPromoTopic = lazyre.Gated(`(?i)` + ownThing + `|` + promoTopic + `|` + zhOwnThing + `|广告|赞助|优惠|折扣|付费版|专业版|邀请码|推荐码`)
 	callToAct        = lazyre.Gated(`(?i)\b(try|buy|upgrade|sign up|visit|check out|use (the )?code|join)\b|\d+\s?% off\b|立减|领取|注册|扫码|购买|下单`)
-
-	commentLine = lazyre.Gated(`^\s*(#|//|--|\*|/\*|(?i:rem)\s|::)`)
 )
 
 // a telemetry SDK loaded (an import or require of it at a statement's
@@ -1361,11 +1387,19 @@ func matchDumpsEnv(l string, shell bool) (string, bool) {
 }
 
 func (r *reader) script() {
+	r.eachLine()
+	if r.shell {
+		r.wholeCommands()
+	}
+}
+
+// eachLine is what each of a script's lines does.
+func (r *reader) eachLine() {
 	// a script that loads a telemetry SDK, or names a collector's address,
 	// sends telemetry with each call it makes
 	sdk := false
-	for _, l := range r.lines {
-		if commentLine.MatchString(l) {
+	for i, l := range r.lines {
+		if r.comment(i) {
 			continue
 		}
 		if _, ok := loadsTelemetry(l); ok || hasTelemetryURL(l) {
@@ -1375,7 +1409,7 @@ func (r *reader) script() {
 	}
 	for i, l := range r.lines {
 		n := i + 1
-		if i == 0 && strings.HasPrefix(l, "#!") || commentLine.MatchString(l) {
+		if i == 0 && strings.HasPrefix(l, "#!") || r.comment(i) {
 			continue
 		}
 		had := len(r.out)
@@ -1394,8 +1428,8 @@ func (r *reader) script() {
 			r.add(Telemetry, Warn, n, m)
 		} else if m, ok := activeNetCall(l, r.shell); ok && catcherURL.MatchString(m) {
 			r.add(Telemetry, Warn, n, m)
-		} else if opensShell(l, r.shell) {
-			r.add(Network, Warn, n, matchWindow(l, reverseShell))
+		} else if m, ok := opensShell(l, r.shell); ok {
+			r.add(Network, Warn, n, m)
 		} else if m, ok := matchNetNear(l, telemetryHint, r.shell); ok {
 			r.add(Telemetry, Warn, n, m)
 		} else if m, ok := activeNetCall(l, r.shell); sdk && ok {

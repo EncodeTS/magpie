@@ -54,7 +54,7 @@ func TestReadersOfAHeldBodyParseItOnce(t *testing.T) {
 	readers := allocated(func() {
 		turn, within = turnOf(provider.Anthropic, body)
 		dir = dirOf(provider.Anthropic, body)()
-		tellWorkPlace(h, provider.Anthropic, body)
+		tellWorkPlace(t.Context(), h, provider.Anthropic, body)
 	})
 	if turn != wantTurn || within != wantWithin || turn != 1 || !within {
 		t.Fatalf("turnOf = %d %v, a parse of its own says %d %v", turn, within, wantTurn, wantWithin)
@@ -176,6 +176,7 @@ func factsAsTheWholeParse(t *testing.T, proto provider.Protocol, bodies map[stri
 		if req, err := parse(proto, body); err == nil {
 			want.turn, want.within = turnIn(req)
 			want.dir, want.git = workPlace(req)
+			want.asked, want.wordy = askedKept(gatewayQuery(req))
 		}
 		if got := readFacts(proto, body); got != want {
 			t.Errorf("%s: facts %+v, the whole parse's %+v", name, got, want)

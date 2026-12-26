@@ -259,7 +259,7 @@ process.stdout.write = (chunk, enc, cb) => process.stderr.write(chunk, enc, cb)
 const loadScope = new AsyncLocalStorage()
 
 function reportUnhandled(kind, err) {
-  if (outFail) return
+  if (outFail || err instanceof PluginExit) return // refuse said that one
   let detail
   try {
     detail = err?.stack || err?.message || (typeof err === "string" ? err : Bun.inspect(err))
@@ -274,6 +274,175 @@ function reportUnhandled(kind, err) {
 
 process.on("unhandledRejection", (reason) => reportUnhandled("unhandledRejection", reason))
 process.on("uncaughtException", (err) => reportUnhandled("uncaughtException", err))
+
+// ---- a plugin that ends the process ------------------------------------------
+
+// Every plugin runs in this one process, so one that ended it ended them
+// all: npm's orca, a command and no plugin, prints its usage and calls
+// process.exit(1) as it is imported, and from then on no plugin started and
+// every sign-in failed with that one line (meetingzw on X). What ends the
+// process throws here instead: the code that asked goes no further, as after
+// a real exit, and the error is its plugin's. A Worker, and a program a
+// plugin starts, has a process object of its own and ends as ever.
+const ends = {}
+for (const name of ["exit", "reallyExit", "abort", "execve", "kill", "_kill"]) ends[name] = process[name]
+let leaving = false
+
+class PluginExit extends Error {}
+
+// leave is this process's own end: once it is leaving, exit is the real one
+// again, as what a plugin does as the process ends may call it too.
+function leave(code) {
+  leaving = true
+  try {
+    process.exit(code)
+  } finally {
+    ends.exit.call(process, code)
+  }
+}
+
+for (const name of ["exit", "reallyExit"]) {
+  process[name] = function (code) {
+    if (leaving) return ends[name].call(process, code)
+    refuse(`process.${name}(${/^\d{1,3}$/.test(String(code)) ? code : ""})`)
+  }
+}
+for (const name of ["abort", "execve"]) {
+  if (typeof ends[name] !== "function") continue
+  process[name] = function (...args) {
+    if (leaving) return ends[name].apply(process, args)
+    refuse(`process.${name}()`)
+  }
+}
+for (const name of ["kill", "_kill"]) {
+  if (typeof ends[name] !== "function") continue
+  process[name] = function (pid, signal) {
+    const how = leaving ? "" : endsUs(pid, signal)
+    if (how) refuse(how)
+    const sent = ends[name].call(process, pid, signal)
+    const term = signal == null || signal === "SIGTERM" || signal === os.constants.signals.SIGTERM
+    // true from kill, 0 from _kill, when it went
+    if (term && (sent === true || sent === 0) && [process.pid, -process.pid, 0].includes(Number(pid))) ownTerm = true
+    return sent
+  }
+}
+
+// endsUs is the kill, as it is written, when a signal to pid would end this
+// process or stop it: sent to itself, to its group, to every process, or to
+// magpie, which started it. "" for one that ends nothing here: 0 only asks
+// whether the process is there, a few are ignored unless listened for, and
+// a signal this process listens for is its listener's.
+const IGNORED = new Set(["SIGCHLD", "SIGCONT", "SIGURG", "SIGWINCH", "SIGINFO"])
+function endsUs(pid, signal) {
+  const who = new Map([[process.pid, "process.pid"], [-process.pid, "-process.pid"], [0, "0"], [process.ppid, "process.ppid"], [-1, "-1"]]).get(Number(pid))
+  if (!who) return ""
+  const all = os.constants.signals
+  const name = signal == null ? "SIGTERM" : typeof signal === "number" ? Object.keys(all).find((k) => all[k] === signal) : String(signal)
+  if (!Object.hasOwn(all, name ?? "") || IGNORED.has(name)) return ""
+  // not by the host's own (endTold), which ends it for every plugin
+  const heard = process.platform !== "win32" && name !== "SIGKILL" && name !== "SIGSTOP" && process.listeners(name).some((f) => f !== endTold)
+  if (heard && who !== "process.ppid" && who !== "-1") return ""
+  return `process.kill(${who}, "${name}")`
+}
+
+// REFUSED_MAX is how many ends are refused before the event loop turns: code
+// that catches the error and asks again for ever, its exit never having come
+// back before, would hold every plugin up, so this process does end then.
+const REFUSED_MAX = 1000
+const EXIT_SAID_GAP = 60 * 1000
+const exitSaid = new Map() // who → when its end was last logged
+const nextTurn = setImmediate
+let refused = 0
+
+function refuse(how) {
+  const limit = Error.stackTraceLimit
+  Error.stackTraceLimit = 100
+  const err = new PluginExit()
+  let stack = ""
+  try { stack = String(err.stack) } catch {}
+  Error.stackTraceLimit = limit
+  const spec = whose(stack)
+  const who = spec || "a plugin"
+  if (++refused === 1) nextTurn(() => { refused = 0 })
+  if (refused > REFUSED_MAX) {
+    try { fs.writeSync(2, `${who} called ${how} over and over\n`) } catch {}
+    leave(1)
+  }
+  err.name = "PluginExit"
+  err.plain = true
+  err.how = how
+  err.message = `${who} called ${how}, which would end every plugin, so it was stopped there. If it keeps doing that, switch it off or remove it on Plugins › Installed.`
+  const now = Date.now()
+  if (!(now - exitSaid.get(who) < EXIT_SAID_GAP)) {
+    exitSaid.set(who, now)
+    const said = `${err.message}\n${stack.split("\n").slice(1).join("\n")}`
+    try { toErr(said) } catch {}
+    try { send({ event: "log", level: "error", message: said }) } catch {}
+  }
+  loading.get(spec)?.(err)
+  throw err
+}
+
+// whose is the plugin the code at stack is of, by its spec: the innermost
+// frame that is in one's folder, else the plugin whose load, or whose
+// account's work, it came from. A module's own top level has no scope
+// (Bun drops it across an import), and a timer's call may have no frame.
+let places = [] // {spec, dirs}: where each plugin's files are
+function whose(stack) {
+  let best = { at: Infinity, long: 0, spec: "" }
+  for (const { spec, dirs } of places) {
+    for (const d of dirs) {
+      const at = stack.indexOf(d)
+      if (at >= 0 && (at < best.at || (at === best.at && d.length > best.long))) best = { at, long: d.length, spec }
+    }
+  }
+  if (best.spec) return best.spec
+  const id = scope.getStore()?.provider
+  return loadScope.getStore()?.spec ?? (id ? auths().get(id)?.spec : undefined) ?? ""
+}
+
+function placeOf(p) {
+  const dirs = new Set([p.target])
+  try { dirs.add(fs.realpathSync(p.target)) } catch {}
+  const dir = fs.statSync(p.target, { throwIfNoEntry: false })?.isDirectory()
+  return { spec: p.spec, dirs: [...dirs].map((d) => (dir ? d + path.sep : d)) }
+}
+
+// whileLoading runs a step of the plugin's load in its loadScope. An end it
+// asks for fails the load at once, though it catches the error: what it
+// went on to export, or not, is no answer.
+const loading = new Map() // spec → what fails its load
+function whileLoading(spec, step) {
+  return new Promise((resolve, reject) => {
+    loading.set(spec, reject)
+    loadScope.run({ spec }, async () => step()).then(resolve, reject)
+  }).finally(() => loading.delete(spec))
+}
+
+// notLoaded is the entry of a plugin whose load failed with e. ended is the
+// call by which it would have ended the process, for the page to say so in
+// the user's language.
+function notLoaded(spec, e) {
+  if (e instanceof PluginExit) return { spec, ended: e.how, error: `${spec} called ${e.how} while loading, which would end every plugin, so it was left out. Switch it off or remove it on Plugins › Installed.` }
+  return { spec, error: e?.plain ? e.message : String(e?.stack ?? e) }
+}
+
+// about tells magpie that the plugins' loads begin (no spec) or, when they
+// load one at a time, whose is next: a crash no code here can catch (a
+// native module's) is then that plugin's (startWithout in host.go). It is
+// written before the load runs, and the plugin before it has SETTLE to
+// crash in, on a timer its load began.
+const SETTLE = 200
+let oneByOne = false
+let was = ""
+async function about(spec) {
+  if (spec && !oneByOne) return
+  if (spec !== was) await settled()
+  was = spec
+  await send({ event: "loading", spec })
+  await new Promise((done) => rpcWrite("", () => done()))
+}
+const settled = () => (was ? new Promise((done) => setTimeout(done, SETTLE)) : undefined)
 
 // Nor may a program a plugin starts have them: one given the host's stdin
 // reads magpie's messages away (pi-devin-plus runs `devin auth login` with
@@ -317,8 +486,20 @@ function proxied(env) {
 // the user's MCP servers this way and runs their tools for a model,
 // whose fetched pages and saved files (jiakun_zhao on 𝕏 asked whose
 // page_<hash>.html and magpie_*.md files they had found) belong in a
-// folder of their own. A folder the plugin gives is kept.
-const workDir = path.join(process.cwd(), "plugin-work")
+// folder of their own. So does one started in the host's own folder by
+// name: that is what a plugin gets from process.cwd() and from the
+// directory OpenCode hands it, where OpenCode's is the user's project.
+// Any other folder the plugin gives is kept.
+const hostDir = process.cwd()
+const workDir = path.join(hostDir, "plugin-work")
+const realDir = (d) => {
+  try {
+    return fs.realpathSync.native(d)
+  } catch {
+    return d
+  }
+}
+const noFolder = (d) => d == null || d === "" || (typeof d === "string" && realDir(path.resolve(hostDir, d)) === realDir(hostDir))
 let workReady = false
 function workCwd() {
   if (!workReady) {
@@ -334,7 +515,7 @@ function workCwd() {
 const guard = (o) => {
   if (o != null && typeof o !== "object") return o
   o = { ...o }
-  if (o.cwd == null || o.cwd === "") {
+  if (noFolder(o.cwd)) {
     const d = workCwd()
     if (d) {
       o.cwd = d
@@ -357,6 +538,30 @@ for (const name of ["spawn", "spawnSync"]) {
   Bun[name] = function (a, b) {
     return Array.isArray(a) ? run.call(this, a, guard(b)) : run.call(this, guard(a))
   }
+}
+
+// Bun's shell ($ from "bun", and the $ a plugin is handed) starts its
+// programs, and saves what > names, without Bun.spawn. Its folder is held
+// to the same: one read when a command is made ($ and every new $.Shell()
+// keep theirs under the shell's own cwd symbol), one given to a command. A
+// Bun whose shell is built otherwise keeps its own way: the host starts.
+try {
+  const shell = Object.getPrototypeOf(Bun.$)
+  const cwd = Object.getOwnPropertySymbols(Bun.$).find((s) => s.description === "cwd")
+  if (!cwd) throw new Error("no folder of its own found on it")
+  const given = new WeakMap()
+  delete Bun.$[cwd]
+  Object.defineProperty(shell, cwd, {
+    get() { return given.get(this) ?? workCwd() },
+    set(d) { given.set(this, noFolder(d) ? undefined : d) },
+  })
+  const command = Bun.$.ShellPromise.prototype
+  const set = command.cwd
+  command.cwd = function (d) {
+    return set.call(this, noFolder(d) ? workCwd() : d)
+  }
+} catch (e) {
+  console.error(`plugin: what Bun ${Bun.version}'s shell starts isn't given plugin-work: ${e?.message ?? e}`)
 }
 
 let authPath = ""
@@ -861,10 +1066,10 @@ function asked(input, init) {
 // subagent and parent subagent the agent named (SessionToPluginHeader,
 // SubagentToPluginHeader, ParentSubagentToPluginHeader), the effort asked
 // of a model with variants (EffortHeader), and the agent the request came
-// from (CallerAgentHeader and the two beside it): for the plugin to read,
+// from (CallerAgentHeader and the four beside it): for the plugin to read,
 // never for its vendor, so a plugin that sends on the headers it was given
 // sends them nowhere.
-const MAGPIE_ONLY = ["x-magpie-work-dir", "x-magpie-work-git", "x-magpie-fallback", "x-magpie-session", "x-magpie-subagent", "x-magpie-parent-subagent", "x-magpie-effort", "x-magpie-caller-agent", "x-magpie-caller-name", "x-magpie-caller-via"]
+const MAGPIE_ONLY = ["x-magpie-work-dir", "x-magpie-work-git", "x-magpie-fallback", "x-magpie-session", "x-magpie-subagent", "x-magpie-parent-subagent", "x-magpie-effort", "x-magpie-caller-agent", "x-magpie-caller-name", "x-magpie-caller-via", "x-magpie-caller-elsewhere", "x-magpie-caller-api"]
 
 function unsaid(input, init) {
   if (input instanceof Request && MAGPIE_ONLY.some((k) => input.headers.has(k))) {
@@ -1840,7 +2045,9 @@ function servers(mod) {
   return out
 }
 
-async function loadPlugins(list) {
+async function loadPlugins(list, ahead) {
+  places = list.map(placeOf)
+  await about()
   const input = {
     client: makeClient(),
     project: { id: "magpie", worktree: directory, vcs: undefined, time: { created: Date.now() } },
@@ -1877,13 +2084,18 @@ async function loadPlugins(list) {
       toErr("pi.js:", e)
     }
   }
-  const pis = pi ? list.filter((p) => pi.isPi(p.target)) : []
+  // the order they load in, one at a time: the ones magpie looks at first
+  const place = (p) => (ahead.indexOf(p.spec) + 1 || ahead.length + 1) * list.length + list.indexOf(p)
+  const inTurn = [...list].sort((a, b) => place(a) - place(b))
+  const pis = pi ? (oneByOne ? inTurn : list).filter((p) => pi.isPi(p.target)) : []
   if (pis.length) {
-    const h = { readAuth: authCopy, changeAuth, keyFor, send, directory }
-    const got = await pi.load(h, pis).catch((e) => pis.map((p) => ({ spec: p.spec, error: String(e?.stack ?? e) })))
+    const h = { readAuth: authCopy, changeAuth, keyFor, send, directory, about, whileLoading, notLoaded }
+    await about(pis[0].spec) // pi itself, loaded for it
+    const got = await pi.load(h, pis).catch((e) => pis.map((p) => notLoaded(p.spec, e)))
+    got.sort((a, b) => list.findIndex((p) => p.spec === a.spec) - list.findIndex((p) => p.spec === b.spec))
     for (const r of got) {
       for (const x of r.hooks ?? []) hooks.push(x)
-      loaded.push(r.error ? { spec: r.spec, error: r.error } : { spec: r.spec })
+      loaded.push(r.error ? r : { spec: r.spec })
     }
   }
   // each plugin loads by itself, side by side, so one that is slow or
@@ -1913,19 +2125,26 @@ async function loadPlugins(list) {
     }
     return { got, gateway }
   }
-  const results = await Promise.all(list.map((p) => {
+  const load = (p) => {
     const isPi = pis.includes(p)
     if (isPi && !p.gateway) return null
-    return inTime(() => loadScope.run({ spec: p.spec }, () => one(p, isPi)), loadWait, "the plugin's load").then((r) => ({ p, isPi, ...r }), (e) => ({ p, isPi, e }))
-  }))
+    return inTime(() => whileLoading(p.spec, () => one(p, isPi)), loadWait, "the plugin's load").then((r) => ({ p, isPi, ...r }), (e) => ({ p, isPi, e }))
+  }
+  let results = []
+  if (oneByOne) {
+    for (const p of inTurn) {
+      if (pis.includes(p) && !p.gateway) continue
+      await about(p.spec)
+      results[list.indexOf(p)] = await load(p)
+    }
+  } else results = await Promise.all(list.map(load))
   for (const r of results) {
     if (!r) continue
     const { p, isPi } = r
     if (r.e) {
-      const e = r.e
-      const error = e?.plain ? e.message : String(e?.stack ?? e)
-      if (isPi) loaded.find((x) => x.spec === p.spec).error = error
-      else loaded.push({ spec: p.spec, error })
+      const l = notLoaded(p.spec, r.e)
+      if (isPi) Object.assign(loaded.find((x) => x.spec === p.spec), l)
+      else loaded.push(l)
       continue
     }
     for (const x of r.got) hooks.push(x)
@@ -1936,8 +2155,8 @@ async function loadPlugins(list) {
   }
   config = { provider: {}, ...structuredClone(userConfig) }
   ownConfig = new Map()
-  for (const h of hooks) {
-    if (typeof h.hooks.config !== "function") continue
+  for (const h of [...hooks]) {
+    if (typeof h.hooks.config !== "function" || !hooks.includes(h)) continue
     // a provider the plugin signs in to is built from the user's own
     // entry, or what this plugin made of it before, never from another
     // plugin's that signs in to it too: a third party's that set it
@@ -1951,12 +2170,20 @@ async function loadPlugins(list) {
     }
     try {
       // one at a time, as each may build on the last, but none for long
-      await inTime(() => h.hooks.config(config), loadWait, "config hook")
+      await about(h.spec)
+      await inTime(() => whileLoading(h.spec, () => h.hooks.config(config)), loadWait, "config hook")
     } catch (e) {
+      if (e instanceof PluginExit) {
+        // as one that asked for it as it was imported: it isn't loaded
+        for (const xs of [hooks, gatewayHooks]) xs.splice(0, xs.length, ...xs.filter((x) => x.spec !== h.spec))
+        Object.assign(loaded.find((x) => x.spec === h.spec), notLoaded(h.spec, e))
+        continue
+      }
       send({ event: "log", level: "error", message: `${h.spec}: config hook: ${e?.message ?? e}` })
     }
     for (const id of ids) ownConfig.set(ownKey(h.spec, id), config.provider?.[id])
   }
+  await settled()
 }
 
 // ownConfig is each provider's config entry as the config hook of each
@@ -4085,21 +4312,62 @@ function renewal(provider, key) {
   pending++ // the host doesn't leave in the middle of it
   r = renew(provider, key, a).finally(() => {
     renewing.delete(key)
-    // nor does magpie stop it in the middle of one (host.go's stop)
-    tellRenewing()
     done()
   })
   renewing.set(key, r)
-  tellRenewing()
   return r
 }
 
-// tellRenewing tells magpie how many renewals are under way: magpie's own
-// (renewing) and those a plugin makes in a request under the account's
-// renewal lock (renewLocking), which a stopped host is let finish alike.
-function tellRenewing() {
-  send({ event: "renewing", count: renewing.size + renewLocking })
+// renewsNow runs fn holding the renewal lock of the account at key: magpie's
+// own renewal (renew), or one a plugin makes in a request (underRenewLock).
+// While it runs the vendor may have spent the old token and the new one not
+// be saved yet, so the host doesn't exit, nor magpie kill it, in the middle
+// of one (host.go's stop, told by the count): one only waiting for its lock
+// has asked the vendor nothing and isn't counted. A host being stopped
+// starts none: with several accounts due, the time a stop allows would run
+// out in the middle of a later one.
+let renewsUnderWay = 0
+async function renewsNow(key, fn) {
+  const unlock = await lockRenew(key)
+  if (stopping()) {
+    unlock()
+    throw new Error("magpie is stopping; the sign-in is not renewed now")
+  }
+  pending++
+  renewsUnderWay++
+  tellRenewing()
+  try {
+    return await fn()
+  } finally {
+    unlock()
+    renewsUnderWay--
+    tellRenewing()
+    if (told && !renewsUnderWay) leave(143)
+    done()
+  }
 }
+
+function tellRenewing() {
+  send({ event: "renewing", count: renewsUnderWay })
+}
+
+// told is set once the system asked this process itself to end: systemd
+// stopping a magpie service sends its SIGTERM to every process of the
+// service, the host among them, which ended there and then in the middle of
+// a renewal. It ends once the renewals under way are saved, at once with none.
+// One a plugin sends itself, for a listener of its own, ends nothing.
+let told = false
+let ownTerm = false
+const stopping = () => closed || told
+function endTold() {
+  if (ownTerm) {
+    ownTerm = false
+    return
+  }
+  told = true
+  if (!renewsUnderWay) leave(143)
+}
+process.on("SIGTERM", endTold)
 
 // fresh renews the sign-in at key when it is due, waiting at most
 // RENEW_WAIT for it: a renewal that takes longer goes on, and is kept when
@@ -4155,16 +4423,34 @@ function keepsAlive(a) {
 // away, and the account was marked signed out under the token the first
 // had saved (plugins #331). So a renewal is made under a lock file of the
 // account's beside plugin-auth.json, held across the plugin's refresh,
-// and the sign-in is read again under it. The lock names its holder's pid:
-// one whose holder is gone is taken over at once, and one held longer
-// than RENEW_LOCK_STALE by anyone. A pid is this host's to ask about only
+// and the sign-in is read again under it. The lock names its holder: its
+// pid, and when that process started (born), since a pid is given out
+// again. While that very process runs the lock is its own, however long it
+// takes: one held longer than RENEW_LOCK_STALE used to be anyone's, so a
+// computer asleep in the middle of a renewal, or a vendor slow to answer,
+// had a second host spend the token the first had sent. Once it is gone
+// the lock is taken over at once. A pid is this host's to ask about only
 // in its own pid namespace: two Kubernetes pods on one volume (a rolling
 // update's old pod and new one) each run magpie as pid 1 and a host as a
 // low pid of their own, and a pod asking after the other's pid asked after
 // a process of its own, found none, and took a lock the other held: both
 // spent one refresh token. So a lock names where its pid is (renewHost), and
-// one from elsewhere is judged by its age alone.
+// one from elsewhere, or with no start (a magpie from before it, a system
+// that doesn't tell), is judged by its age, RENEW_LOCK_STALE.
 const RENEW_LOCK_STALE = 60 * 1000
+
+// A renewal waits lockWait for the lock, then isn't made (RenewBusy): what
+// asked for it goes on with the token it has, and the refresh token isn't
+// spent. Nothing waits for ever either: a lock seen unchanged through
+// LOCK_HUNG ticks of lockTick (10 minutes the computer was awake) is taken
+// from a holder that hangs, and one judged by its age through LOCK_UNSURE
+// (2 minutes: a computer whose clock is ahead).
+let lockWait = 35 * 1000
+let lockTick = 5 * 1000
+const LOCK_HUNG = 120
+const LOCK_UNSURE = 24
+
+class RenewBusy extends Error {}
 
 // renewHost is where this host's pid means something: the machine's (or
 // pod's) name and, on Linux, its pid namespace.
@@ -4185,11 +4471,95 @@ function alive(pid) {
   }
 }
 
+// born is this process's start as proc.StartStamp says it, handed over by
+// magpie (init); "" when the system doesn't tell.
+let born = ""
+
+// bornOf asks magpie for another process's: "" when it can't be told, null
+// when magpie doesn't answer (it is gone, stdin closed).
+const bornAsks = new Map() // what bornOf waits for, by its number
+let asks = 0
+function bornOf(pid) {
+  if (pid === process.pid) return born
+  if (closed) return null
+  return new Promise((ok) => {
+    const n = ++asks
+    const over = (v) => {
+      clearTimeout(t)
+      bornAsks.delete(n)
+      ok(v)
+    }
+    const t = setTimeout(over, 2000, null)
+    bornAsks.set(n, over)
+    send({ event: "born", pid, count: n })
+  })
+}
+
+// holding says whether the holder a lock names (h) still runs: true, false,
+// or undefined when that can't be told here.
+async function holding(h) {
+  if (!Number.isInteger(h?.pid) || (h.host !== undefined && h.host !== renewHost)) return undefined
+  if (!alive(h.pid)) return false
+  if (!h.born) return undefined
+  const b = await bornOf(h.pid)
+  return b === "" ? undefined : b === null || b === h.born
+}
+
+// seenFor is how many ticks the lock has held raw since it was first seen
+// held so. A tick is a timer's, not the clock's: a computer asleep makes
+// none, and a clock set forward none either.
+const watched = new Map() // lock file → { raw, ticks }
+function seenFor(lock, raw) {
+  const was = watched.get(lock)
+  if (was?.raw === raw) return was.ticks
+  const w = { raw, ticks: 0 }
+  watched.set(lock, w)
+  const t = setInterval(() => {
+    let now = null
+    try {
+      now = fs.readFileSync(lock, "utf8")
+    } catch {}
+    if (now === raw && watched.get(lock) === w) return void w.ticks++
+    clearInterval(t)
+    if (watched.get(lock) === w) watched.delete(lock)
+  }, lockTick)
+  t.unref?.()
+  return 0
+}
+
+// takeOver removes the lock while it still holds raw, true when it did. One
+// process at a time (the .take file, which move.go's makes too): two that
+// judged one lock at once could each remove it, the second the lock the
+// first had just made its own.
+function takeOver(lock, raw) {
+  const guard = `${lock}.take`
+  try {
+    fs.writeFileSync(guard, "", { flag: "wx", mode: 0o600 })
+  } catch {
+    try {
+      // left by one that died at it
+      if (Math.abs(Date.now() - fs.statSync(guard).mtimeMs) > 10 * 1000) fs.unlinkSync(guard)
+    } catch {}
+    return false
+  }
+  try {
+    if (fs.readFileSync(lock, "utf8") !== raw) return false
+    fs.unlinkSync(lock)
+    return true
+  } catch {
+    return false
+  } finally {
+    try {
+      fs.unlinkSync(guard)
+    } catch {}
+  }
+}
+
 async function lockRenew(key) {
   const lock = `${authPath}.renew-${createHash("sha256").update(key).digest("hex").slice(0, 16)}.lock`
-  const me = JSON.stringify({ pid: process.pid, host: renewHost, at: Date.now(), n: randomUUID() })
+  const me = JSON.stringify({ pid: process.pid, host: renewHost, born: born || undefined, at: Date.now(), n: randomUUID() })
   fs.mkdirSync(path.dirname(authPath), { recursive: true })
-  for (let start = Date.now(), wait = 10; ; wait = Math.min(wait * 2, 500)) {
+  for (let start = performance.now(), wait = 10; ; wait = Math.min(wait * 2, 500)) {
     try {
       fs.writeFileSync(lock, me, { flag: "wx", mode: 0o600 })
       return () => {
@@ -4208,18 +4578,15 @@ async function lockRenew(key) {
       age = Date.now() - fs.statSync(lock).mtimeMs
       h = JSON.parse(raw)
     } catch {}
-    // a holder gone, or one too long at it; a file not written yet is
-    // judged by its age, and one whose pid is another pod's or machine's
-    // by its own time (a host before renewHost names none: its pid is asked
-    // after here, as it was)
-    const here = h?.host === undefined || h.host === renewHost
-    const stale = Number.isInteger(h?.pid) ? (here && !alive(h.pid)) || Date.now() - h.at > RENEW_LOCK_STALE : age > RENEW_LOCK_STALE
-    if (raw !== null && (stale || Date.now() - start > 2 * RENEW_LOCK_STALE)) {
-      try {
-        if (fs.readFileSync(lock, "utf8") === raw) fs.unlinkSync(lock)
-      } catch {}
-      continue
+    if (raw !== null) {
+      const held = await holding(h)
+      const ticks = seenFor(lock, raw)
+      // a file not written yet names no time: its own is taken
+      const old = (Number.isInteger(h?.pid) ? Date.now() - h.at : age) > RENEW_LOCK_STALE
+      const over = held === undefined ? old || ticks >= LOCK_UNSURE : !held || ticks >= LOCK_HUNG
+      if (over && takeOver(lock, raw)) continue
     }
+    if (performance.now() - start > lockWait) throw new RenewBusy("the sign-in is being renewed by another process of magpie's; not renewed a second time")
     await new Promise((ok) => setTimeout(ok, wait))
   }
 }
@@ -4258,14 +4625,13 @@ async function authNow() {
 // {id}}, fn): fn(stored) runs holding the account's renewal lock, stored
 // being the sign-in as plugin-auth.json holds it now (authNow), so a token
 // another host renewed and saved meanwhile is taken rather than spent
-// again. When the file can't be read as it is now, fn isn't run and the
+// again. When the file can't be read as it is now, or another process is at
+// the account's renewal still (lockRenew's RenewBusy), fn isn't run and the
 // lock throws: a plugin renews nothing then. What fn saves (auth.set) is
 // saved before the lock is let go.
-// It counts as a renewal while it runs: the host doesn't exit, nor magpie
-// kill it, in the middle of one. Called again for the same account within
-// fn, or from magpie's own renewal (auth.refresh, which holds the lock
-// already), it runs fn at once.
-let renewLocking = 0
+// It counts as a renewal while it runs (renewsNow). Called again for the
+// same account within fn, or from magpie's own renewal (auth.refresh, which
+// holds the lock already), it runs fn at once.
 const renewHeld = new AsyncLocalStorage() // the accounts whose lock is held here
 const heldWith = (key) => new Set([...(renewHeld.getStore() ?? []), key])
 
@@ -4275,29 +4641,23 @@ async function underRenewLock(key, fn) {
     return v === undefined ? undefined : structuredClone(v)
   }
   if (renewHeld.getStore()?.has(key)) return fn(await stored())
-  const unlock = await lockRenew(key)
-  pending++
-  renewLocking++
-  tellRenewing()
-  try {
-    return await renewHeld.run(heldWith(key), async () => fn(await stored()))
-  } finally {
-    unlock()
-    renewLocking--
-    tellRenewing()
-    done()
-  }
+  return renewsNow(key, () => renewHeld.run(heldWith(key), async () => fn(await stored())))
 }
 
 async function renew(provider, key, a) {
   const was = readAuth()[key]
   const at = renewAt(a, was)
   if (!at || Date.now() < at) return // renewed meanwhile
-  const unlock = await lockRenew(key)
   try {
-    await renewLocked(provider, key, a, was)
-  } finally {
-    unlock()
+    await renewsNow(key, () => renewLocked(provider, key, a, was))
+  } catch (e) {
+    if (e instanceof RenewBusy) {
+      // the token that is here goes on, and is asked about again in a while
+      unrenewed.set(key, { at: Date.now(), secret: secretOf(was), gone: false, error: e.message, n: 1 })
+      send({ event: "log", level: "warn", message: `${renewedWhose(provider)}: ${e.message}` })
+      return
+    }
+    if (!stopping()) throw e // else the sign-in goes on as it is
   }
 }
 
@@ -4496,31 +4856,35 @@ async function load({ provider, account, proxy }) {
 // (plugins#1923), with the user there if Google asks them to sign in.
 // usageCmdOnly says the read is magpie's ten-minute auto-read of the
 // account agy is on: agy-cli runs `agy usage` alone on the agy it picks,
-// or answers { notRead: true } without running `agy -p /usage`.
-async function usage({ provider, account, proxy, printOnly, asked, usageCmdOnly }, signal) {
-  return via.run(proxy ?? "", () => usageOf(provider, account, signal, printOnly === true, asked === true, usageCmdOnly === true))
+// or answers { notRead: true } without running `agy -p /usage`. timed says
+// magpie reads by itself (the menu bar, an alert, routing, the open page):
+// workbuddy may keep what seldom changes for a while then (#2156), and
+// reads everything without it.
+async function usage({ provider, account, proxy, printOnly, asked, usageCmdOnly, timed }, signal) {
+  return via.run(proxy ?? "", () => usageOf(provider, account, signal, printOnly === true, asked === true, usageCmdOnly === true, timed === true))
 }
 
 // usageOptions are the options a usage hook is handed: none when there
 // is nothing to say, as before any was
-function usageOptions(signal, printOnly, asked = false, usageCmdOnly = false) {
-  if (signal === undefined && !printOnly && !asked && !usageCmdOnly) return undefined
+function usageOptions(signal, printOnly, asked = false, usageCmdOnly = false, timed = false) {
+  if (signal === undefined && !printOnly && !asked && !usageCmdOnly && !timed) return undefined
   return {
     ...(signal === undefined ? {} : { signal }),
     ...(printOnly ? { printOnly: true } : {}),
     ...(asked ? { asked: true } : {}),
     ...(usageCmdOnly ? { usageCmdOnly: true } : {}),
+    ...(timed ? { timed: true } : {}),
   }
 }
 
-async function usageOf(provider, account, signal, printOnly = false, asked = false, usageCmdOnly = false) {
+async function usageOf(provider, account, signal, printOnly = false, asked = false, usageCmdOnly = false, timed = false) {
   const a = auths().get(provider)?.auth
   if (typeof a?.usage !== "function") throw new Error(`${provider}'s plugin doesn't tell its usage`)
   const key = accountKey(provider, account)
   if (!readAuth()[key]) throw new Error("not signed in")
   await fresh(provider, key)
   const p = await infoOf(provider, key)
-  const u = (await inScope(provider, key, () => a.usage(async () => authCopy(key), JSON.parse(JSON.stringify(p)), usageOptions(signal, printOnly, asked, usageCmdOnly)))) ?? {}
+  const u = (await inScope(provider, key, () => a.usage(async () => authCopy(key), JSON.parse(JSON.stringify(p)), usageOptions(signal, printOnly, asked, usageCmdOnly, timed)))) ?? {}
   const when = (v) => {
     if (v === undefined || v === null || v === "") return ""
     const d = new Date(typeof v === "number" && v < 1e11 ? v * 1000 : v)
@@ -4966,10 +5330,18 @@ const handlers = {
     chosen = p.options ?? {}
     if (p.loadMillis > 0) loadWait = p.loadMillis
     if (p.listMillis > 0) listWait = p.listMillis
+    if (typeof p.born === "string") born = p.born
+    if (p.lockMillis > 0) lockWait = p.lockMillis
+    if (p.lockTickMillis > 0) lockTick = p.lockTickMillis
     if (Number.isSafeInteger(p.lineMax) && p.lineMax > 0) wireLineMax = p.lineMax
-    await loadPlugins(p.plugins ?? [])
+    oneByOne = p.oneByOne === true
+    await loadPlugins(p.plugins ?? [], p.ahead ?? [])
     // from here on, when magpie holds this host as the one calls go to
     watchHeavy(p.heavy)
+    if (p.rest?.quietMillis > 0) {
+      rest.quiet = p.rest.quietMillis
+      rest.every = Math.max(Number(p.rest.everyMillis) || 0, 0)
+    }
     const paths = new Map((p.plugins ?? []).filter((x) => x.path).map((x) => [x.spec, x.target]))
     return { plugins: loaded.map(withProviders).map((l) => withFiles(l, paths.get(l.spec))) }
   },
@@ -5103,8 +5475,30 @@ function waitForReady(record) {
 }
 let pending = 0
 let closed = false
+
+// rest is when a quiet host gives its memory back: once it has had no call
+// to answer for quiet ms, and no more often than every ms. Bun.shrink runs
+// a full collection, drops the compiled code and hands the system the
+// pages the allocator kept; a host left to itself goes on holding what its
+// busiest moment took. What is called again is compiled again, a few ms of
+// the next call, so a host asked nothing since its last rest is left alone.
+const rest = { quiet: 0, every: 0, at: -Infinity, timer: undefined }
+function restLater() {
+  if (!(rest.quiet > 0)) return
+  clearTimeout(rest.timer)
+  const wait = Math.max(rest.quiet, rest.at + rest.every - performance.now())
+  rest.timer = setTimeout(() => {
+    if (pending > 0) return // its end asks for the next
+    rest.at = performance.now()
+    Bun.shrink?.()
+  }, wait)
+  rest.timer.unref?.()
+}
+
 const done = () => {
-  if (--pending === 0 && closed) process.exit(0)
+  if (--pending !== 0) return
+  if (closed) leave(0)
+  else restLater()
 }
 
 const gatewayInflight = new Map() // RPC id -> AbortController
@@ -5131,6 +5525,10 @@ rl.on("line", (line) => {
     gatewayInflight.get(id)?.abort()
     signInInflight.get(id)?.abort()
     rpcInflight.get(id)?.abort()
+    return
+  }
+  if (msg.method === "born") {
+    bornAsks.get(msg.params?.n)?.(msg.params.born ?? "")
     return
   }
   if (msg.method === "credit") {
@@ -5250,5 +5648,5 @@ rl.on("line", (line) => {
 })
 rl.on("close", () => {
   closed = true
-  if (pending === 0) process.exit(0)
+  if (pending === 0) leave(0)
 })

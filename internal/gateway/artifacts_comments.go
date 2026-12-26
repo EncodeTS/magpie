@@ -45,6 +45,10 @@ type artifactCommentCall struct {
 	Page bool `json:"page"`
 	// Version is the version the comment was made on
 	Version int `json:"version"`
+	// Comments are the ids of a visitor's thread the viewer sees as it
+	// sends it to an agent, and Sum the change they see as they use it
+	Comments []string `json:"comments"`
+	Sum      string   `json:"sum"`
 }
 
 // commentPageOps are what a page's own token may do, with the full
@@ -136,7 +140,7 @@ func (s *Server) artifactComments(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case err != nil:
 	case visitors != nil:
-		out, err = visitorComments(r.Context(), id, visitors, c)
+		out, err = s.visitorComments(r.Context(), id, visitors, c)
 	default:
 		out, err = s.ownComments(r.Context(), a, who.ID, c)
 	}
@@ -171,8 +175,9 @@ func artifactLinkError(w http.ResponseWriter, err error) {
 
 // visitorComments does a comments call on t, a thread the artifact's
 // visitors started on its shared link: the viewer answers, resolves and
-// deletes it there. None of it goes to an agent.
-func visitorComments(ctx context.Context, id string, t *artifact.Thread, c artifactCommentCall) (any, error) {
+// deletes it there, or has an agent draft what it asks for
+// (artifacts_visitors.go) and looks at that before it is used.
+func (s *Server) visitorComments(ctx context.Context, id string, t *artifact.Thread, c artifactCommentCall) (any, error) {
 	switch {
 	case c.Op == "reply" && !c.Send && len(c.Images) == 0:
 		cm, err := artifact.ReplyVisitor(ctx, id, t, c.Text)
@@ -181,6 +186,23 @@ func visitorComments(ctx context.Context, id string, t *artifact.Thread, c artif
 		return map[string]any{}, artifact.ResolveVisitor(ctx, id, t, c.Resolved)
 	case c.Op == "delete":
 		return map[string]any{}, artifact.DeleteVisitor(ctx, id, t, c.Comment)
+	case c.Op == "send":
+		return map[string]any{}, s.sendVisitor(id, t, c.Comments)
+	case c.Op == "stop":
+		if !stopVisitorRuns(nil, func(v *visitorRun) bool { return v.id == id && v.thread == t.ID }) {
+			return nil, &artifact.CommentError{Code: "not_found", Message: "no agent is on it"}
+		}
+		return map[string]any{}, nil
+	case c.Op == "changes":
+		return draftChanges(id, t.ID)
+	case c.Op == "use":
+		a, err := artifact.UseDraft(id, t.ID, c.Sum)
+		if err != nil {
+			return nil, draftError(err)
+		}
+		return map[string]any{"version": a.Latest().N}, nil
+	case c.Op == "discard":
+		return map[string]any{}, artifact.SetVisitorRun(id, t.ID, nil)
 	}
 	return nil, &artifact.CommentError{Code: "unavailable", Message: "a visitor's comment is answered in words, resolved or deleted"}
 }
@@ -199,6 +221,9 @@ func (s *Server) ownComments(ctx context.Context, a *artifact.Artifact, me strin
 		var link *artifact.LinkState
 		if ts, link, err = artifact.ListAll(a, c.Version); err == nil {
 			out = map[string]any{"threads": ts, "link": link, "version": a.Latest().N, "versions": shellVersions(a), "agent": s.commentAgent(a), "me": me, "customAnchors": pageAnchors(a, c.Version)}
+			if slices.ContainsFunc(ts, func(t artifact.ListedThread) bool { return t.Link != "" }) {
+				out.(map[string]any)["visitorAgent"] = s.visitorOffer()
+			}
 		}
 	case "can":
 		out = map[string]any{"can": s.commentAgent(a).Can}
@@ -392,7 +417,8 @@ func (s *Server) artifactShellEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, _, ok := ArtifactRef(r.PathValue("ref"))
-	if !ok || strings.Contains(r.PathValue("ref"), "/") || !artifact.ShellTokenOK(id, r.URL.Query().Get("t")) {
+	token := r.URL.Query().Get("t")
+	if !ok || strings.Contains(r.PathValue("ref"), "/") || !artifact.ShellTokenOK(id, token) {
 		artifactAPIError(w, http.StatusForbidden, "not_granted", "this isn't the artifact's viewer")
 		return
 	}
@@ -403,61 +429,57 @@ func (s *Server) artifactShellEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	changes, stop := artifact.Watch(id)
 	defer stop()
-	rc := http.NewResponseController(w)
-	defer rc.SetWriteDeadline(time.Time{})
-	h.Set("Content-Type", "text/event-stream")
-	h.Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
-	send := func(line string) bool {
-		_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		if _, err := io.WriteString(w, line); err != nil {
-			return false
-		}
-		return rc.Flush() == nil
-	}
-	if !send("retry: 2000\n: magpie\n\n") {
+	newest, stamp, linkStamp := a.Latest().N, artifact.CommentsStamp(id), artifact.LinkStamp(id)
+	p, ok := openPageStream(w, r, true)
+	if !ok {
 		return
 	}
-	ctx, leave := context.WithCancel(r.Context())
+	defer p.close()
+	ctx, leave := context.WithCancel(p.ctx)
 	left := make(chan struct{})
 	go func() {
 		defer close(left)
 		artifact.FollowVisitors(ctx, id)
 	}()
 	defer func() { leave(); <-left }()
-	newest, stamp, linkStamp := a.Latest().N, artifact.CommentsStamp(id), artifact.LinkStamp(id)
 	poll := time.NewTicker(artifactPollEvery)
 	defer poll.Stop()
 	beat := time.NewTicker(artifactBeat)
 	defer beat.Stop()
-	const comments, link = "data: {\"comments\":true}\n\n", "data: {\"link\":true}\n\n"
+	comments, link := map[string]any{"comments": true}, map[string]any{"link": true}
 	for {
-		var line string
+		var tell []any
 		select {
-		case <-r.Context().Done():
+		case <-p.ctx.Done():
 			return
 		case <-s.streamsEnding():
 			return
 		case c := <-changes:
+			if artifactLeft(p, id, token) {
+				return
+			}
 			switch {
 			case c.Comments:
 				stamp = artifact.CommentsStamp(id)
-				line = comments
+				tell = append(tell, comments)
 			case c.Link:
 				linkStamp = artifact.LinkStamp(id)
-				line = link
+				tell = append(tell, link)
 			case c.Version > newest:
 				newest = c.Version
-				line = fmt.Sprintf("data: {\"version\":%d}\n\n", newest)
+				tell = append(tell, map[string]any{"version": newest})
 			case c.Version == 0 && c.Paths == nil:
 				// fell behind: the threads again, and the newest version
-				line = link
+				tell = append(tell, link)
 				if a, err := artifact.Get(id); err == nil && a.Latest().N > newest {
 					newest = a.Latest().N
-					line += fmt.Sprintf("data: {\"version\":%d}\n\n", newest)
+					tell = append(tell, map[string]any{"version": newest})
 				}
 			}
 		case <-poll.C:
+			if artifactLeft(p, id, token) {
+				return
+			}
 			a, err := artifact.Get(id)
 			if errors.Is(err, artifact.ErrNotFound) {
 				return
@@ -465,20 +487,22 @@ func (s *Server) artifactShellEvents(w http.ResponseWriter, r *http.Request) {
 			// another process's writes (`magpie mcp artifacts`)
 			if st := artifact.CommentsStamp(id); st != stamp {
 				stamp = st
-				line = comments
+				tell = append(tell, comments)
 			}
 			if st := artifact.LinkStamp(id); st != linkStamp {
 				linkStamp = st
-				line = link
+				tell = append(tell, link)
 			}
 			if err == nil && a.Latest().N > newest {
 				newest = a.Latest().N
-				line += fmt.Sprintf("data: {\"version\":%d}\n\n", newest)
+				tell = append(tell, map[string]any{"version": newest})
 			}
 		case <-beat.C:
-			line = ": beat\n\n"
+			if !p.beat() {
+				return
+			}
 		}
-		if line != "" && !send(line) {
+		if !p.send(tell...) {
 			return
 		}
 	}

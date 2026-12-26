@@ -20,6 +20,13 @@ import (
 // listed order, so two channels a few milliseconds apart don't trade
 // places on every request.
 //
+// A request much bigger than those the seat was timed by takes longer to
+// go up, which its first token doesn't tell: a seat whose upload was seen
+// to be slow counts what this request adds to it (Seat.Upload), so for
+// one with images in it a slow way up goes behind (cheez_ai on X). One
+// whose upload told nothing adds none, and so does a request no bigger
+// than those timed.
+//
 // One not measured lately isn't starved: kept behind those measured, it
 // would never answer and never be measured, and one that got slower an
 // hour ago would never be found faster again. So one request in
@@ -38,6 +45,11 @@ import (
 // was given goes to the next, as Weighted gives a kept request's round
 // back (MoveRound). Counted, a long conversation spent the turns on its
 // own kept requests and a new one was seldom given one.
+//
+// A seat whose answers to such a request are never timed (Seat.Untimed: a
+// picture, a clip of speech, an embedding, a decision) is given no turn:
+// trying it measures nothing, and one request in ProbeEvery left the
+// listed order for no reason (cheez_ai on X).
 //
 // Speed only orders the awake: one resting after a failure goes behind
 // them, in its listed order, and one all but used up (UsedShare) behind
@@ -89,7 +101,11 @@ func kinds(seats []Seat) (fast, unmeasured, resting, spent []int) {
 // probeTurns are the seats a probe's turn goes round: those not measured
 // lately, when one is; else all but the first not measured, which goes
 // first anyway. None: the request isn't counted toward a probe.
-func probeTurns(fast, unmeasured []int) []int {
+func probeTurns(seats []Seat, fast, unmeasured []int) []int {
+	// one whose answers are never timed would take its turn for nothing
+	if slices.ContainsFunc(unmeasured, func(i int) bool { return seats[i].Untimed }) {
+		unmeasured = slices.DeleteFunc(slices.Clone(unmeasured), func(i int) bool { return seats[i].Untimed })
+	}
 	if len(fast) > 0 {
 		return unmeasured
 	}
@@ -104,7 +120,7 @@ func probeTurns(fast, unmeasured []int) []int {
 // probe's: one of the probe's turns put first.
 func Probing(seats []Seat, order []int) (counted, probed bool) {
 	fast, unmeasured, _, _ := kinds(seats)
-	turns := probeTurns(fast, unmeasured)
+	turns := probeTurns(seats, fast, unmeasured)
 	if len(turns) == 0 {
 		return false, false
 	}
@@ -153,7 +169,7 @@ var Fastest = Strategy{BySpeed: true, Order: func(pool string, seats []Seat) []i
 	}
 	est := make(map[int]float64, len(fast))
 	for _, i := range fast {
-		est[i] = Estimate(seats[i].TTFT, seats[i].TPS, mid)
+		est[i] = Estimate(seats[i].TTFT+seats[i].Upload, seats[i].TPS, mid)
 	}
 	sort.SliceStable(fast, func(a, b int) bool { return est[fast[a]] < est[fast[b]] })
 	// bands drawn from the fastest down, then each band in its listed
@@ -175,7 +191,7 @@ var Fastest = Strategy{BySpeed: true, Order: func(pool string, seats []Seat) []i
 		return fast[a] < fast[b]
 	})
 	awake := append(fast, unmeasured...)
-	if turns := probeTurns(fast, unmeasured); len(turns) > 0 {
+	if turns := probeTurns(seats, fast, unmeasured); len(turns) > 0 {
 		pool, peek := peeked(pool)
 		probes.Lock()
 		p := probes.m[pool]

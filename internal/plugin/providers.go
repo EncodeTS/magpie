@@ -1322,9 +1322,26 @@ func Answered() bool {
 	return provGood
 }
 
-// Settle waits for Cached's refreshes to end, stops the host, waits for
-// the hooks told of a change (Told) and forgets the plugins (UseCached
-// nil): for tests, whose folders the host runs in go when they end, so
+var (
+	onSettleMu sync.Mutex
+	onSettle   []func()
+)
+
+// OnSettle registers f for Settle to wait for before it stops anything: the
+// work a package above this one leaves running behind an answer, which asks
+// the plugins and writes in the test's folder. The last registered runs
+// first, as a package's init runs after those of the packages it imports,
+// and its work is what may begin theirs.
+func OnSettle(f func()) {
+	onSettleMu.Lock()
+	onSettle = append(onSettle, f)
+	onSettleMu.Unlock()
+}
+
+// Settle waits for the work left running over the plugins (OnSettle) and
+// Cached's refreshes to end, stops the host, waits for the hooks told of a
+// change (Told) and forgets the plugins (UseCached nil): for tests, whose
+// folders the host runs in go when they end, so
 // the next test starts with nothing of this one's running or seen. Each
 // ask is bounded and the retries are few, so this waits a bounded time
 // even for a host that never answers.
@@ -1334,6 +1351,12 @@ func Answered() bool {
 // folder as it went, or in the next test's, while that one signed in
 // (#2449).
 func Settle() {
+	onSettleMu.Lock()
+	fs := slices.Clone(onSettle)
+	onSettleMu.Unlock()
+	for _, f := range slices.Backward(fs) {
+		f()
+	}
 	// no change to the plugins waits to start a host (staleLater), and
 	// the next test's path plugins are looked at whole until loaded
 	staleStop()
@@ -2335,7 +2358,7 @@ func AccountCalls(ctx context.Context, provider, account string, since time.Time
 
 // AccountUsage asks the plugin for account's usage of provider.
 func AccountUsage(ctx context.Context, provider, account string) (Usage, error) {
-	return accountUsage(ctx, provider, account, false, false, false)
+	return accountUsage(ctx, provider, account, false, false, false, false)
 }
 
 // AccountUsagePrintOnly is AccountUsage with printOnly in the hook's
@@ -2343,7 +2366,7 @@ func AccountUsage(ctx context.Context, provider, account string) (Usage, error) 
 // or agy's TUI (plugins#1824). magpie asks so for the one reading of agy's
 // usage the user asks for; a plugin that doesn't know it reads as usual.
 func AccountUsagePrintOnly(ctx context.Context, provider, account string) (Usage, error) {
-	return accountUsage(ctx, provider, account, true, false, false)
+	return accountUsage(ctx, provider, account, true, false, false, false)
 }
 
 // AccountUsageCmdOnly is AccountUsagePrintOnly with usageCmdOnly in the
@@ -2354,7 +2377,7 @@ func AccountUsagePrintOnly(ctx context.Context, provider, account string) (Usage
 // `agy usage`, is missing or of unknown version, or sits behind the
 // Antigravity app's gateway.
 func AccountUsageCmdOnly(ctx context.Context, provider, account string) (Usage, error) {
-	return accountUsage(ctx, provider, account, true, false, true)
+	return accountUsage(ctx, provider, account, true, false, true, false)
 }
 
 // AccountUsageAsked is AccountUsagePrintOnly with asked in the hook's
@@ -2364,10 +2387,18 @@ func AccountUsageCmdOnly(ctx context.Context, provider, account string) (Usage, 
 // makes by itself (plugins#1923). A plugin that doesn't know it reads as
 // usual.
 func AccountUsageAsked(ctx context.Context, provider, account string) (Usage, error) {
-	return accountUsage(ctx, provider, account, true, true, false)
+	return accountUsage(ctx, provider, account, true, true, false, false)
 }
 
-func accountUsage(ctx context.Context, provider, account string, printOnly, asked, usageCmdOnly bool) (Usage, error) {
+// AccountUsageTimed is AccountUsage with timed in the hook's options:
+// magpie makes this read by itself, not for the user. workbuddy asks for
+// the credits alone then, while the lists behind them are recent (#2156).
+// A plugin that doesn't know it reads as usual.
+func AccountUsageTimed(ctx context.Context, provider, account string) (Usage, error) {
+	return accountUsage(ctx, provider, account, false, false, false, true)
+}
+
+func accountUsage(ctx context.Context, provider, account string, printOnly, asked, usageCmdOnly, timed bool) (Usage, error) {
 	var u Usage
 	params := map[string]any{"provider": provider, "account": account, "proxy": proxyOf(ctx)}
 	if printOnly {
@@ -2378,6 +2409,9 @@ func accountUsage(ctx context.Context, provider, account string, printOnly, aske
 	}
 	if usageCmdOnly {
 		params["usageCmdOnly"] = true
+	}
+	if timed {
+		params["timed"] = true
 	}
 	err := Call(ctx, "usage", params, &u)
 	return u, err

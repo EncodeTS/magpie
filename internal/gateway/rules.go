@@ -11,7 +11,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"fmt"
+	"hash/fnv"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -37,8 +38,10 @@ type RuleHit struct {
 	More []string `json:"more,omitempty"`
 	When []string `json:"when,omitempty"`
 	Held bool     `json:"held,omitempty"` // decided when the turn began
-	// Waits: the turn began before magpie saw it (or its rule was changed
-	// since), so no rule moves it; the next turn is looked at afresh
+	// Waits: the turn began before magpie saw it, in a conversation one of
+	// its models has been answering (or its rule was changed since), so no
+	// rule moves it off that model's cache; the next turn is looked at
+	// afresh
 	Waits bool `json:"waits,omitempty"`
 	// Grown: within the turn the conversation grew past what the model it
 	// was on can take, so the rules were looked at again — the one time a
@@ -215,7 +218,12 @@ func failsOver(err error) bool {
 }
 
 type turnRule struct {
-	turn  int
+	turn int
+	// said and nth are what the turn began with (turnSaid): the turn is
+	// known by them once the agent rewrote the conversation in the middle
+	// of it, and the user's turns count another number (carryRewritten)
+	said  string
+	nth   int
 	use   string // "" when no rule matched
 	n     int
 	at    time.Time
@@ -259,6 +267,8 @@ var turnRules = struct {
 	// compacted is each conversation (ruleConv) magpie saw compact, until
 	// its next request: the key its turn was decided under then
 	compacted map[string]compaction
+	// when m and compacted are trimmed (trimMap)
+	bound, compactedBound mapBound
 }{m: map[string]turnRule{}, compacted: map[string]compaction{}}
 
 // compaction is a conversation's compaction as ruleFor saw it: the rule
@@ -299,6 +309,13 @@ var compactedLeads = []string{
 // of them (a tool's results may follow). The user's words are read only
 // after a summary found.
 func compactedAt(req *Request) (found, alone bool) {
+	text, alone := summaryAt(req)
+	return text != "", alone
+}
+
+// summaryAt is the text of the last compaction's summary req holds, ""
+// for none, and whether the user said nothing after it (compactedAt).
+func summaryAt(req *Request) (text string, alone bool) {
 	for i := len(req.Messages) - 1; i >= 0; i-- {
 		m := req.Messages[i]
 		if m.Role != "user" {
@@ -306,12 +323,34 @@ func compactedAt(req *Request) (found, alone bool) {
 		}
 		for j := len(m.Parts) - 1; j >= 0; j-- {
 			if p := m.Parts[j]; p.Kind == Text && slices.ContainsFunc(compactedLeads, func(lead string) bool { return strings.HasPrefix(strings.TrimSpace(p.Text), lead) }) {
-				return true, !saidAfter(req, i, j)
+				return p.Text, !saidAfter(req, i, j)
 			}
 		}
 	}
-	return false, false
+	return "", false
 }
+
+// summedOf is which compaction req goes on from: a digest of the opening
+// of its last summary, never 0 or notSummed, and 0 for none.
+func summedOf(req *Request) uint64 {
+	text, _ := summaryAt(req)
+	if text == "" {
+		return 0
+	}
+	h := fnv.New64a()
+	text = strings.TrimSpace(text)
+	io.WriteString(h, text[:min(len(text), summedMost)])
+	return max(h.Sum64(), notSummed+1)
+}
+
+const (
+	// notSummed is summedOf of a conversation answered with no summary in
+	// it, where 0 is one not known (a stick kept before this was).
+	notSummed = 1
+	// summedMost is how much of a summary summedOf reads: an agent may put
+	// more after it in the same text later on.
+	summedMost = 8 << 10
+)
 
 // saidAfter is whether the user said anything, or sent an image or a
 // file, after part j of message i.
@@ -370,7 +409,7 @@ func carryCompacted(key string, req *Request, tr turnRule, had bool, turn int, w
 	conv := ruleConv(key)
 	if compacting(req) {
 		if had {
-			turnRules.compacted[conv] = compaction{from: key, at: now}
+			keepCompaction(conv, compaction{from: key, at: now}, now)
 		}
 		return turnRule{}, false
 	}
@@ -415,7 +454,43 @@ func carryCompacted(key string, req *Request, tr turnRule, had bool, turn int, w
 		return turnRule{}, false
 	}
 	was.turn = turn
-	turnRules.m[key] = was
+	keepRule(key, was, now)
+	return was, true
+}
+
+// carryRewritten is the decision of the turn under way for a request whose
+// conversation the agent rewrote in the middle of it: older messages
+// dropped or summed up to fit the model leave fewer of the user's turns
+// than the decision was kept with, or another first message (another rule
+// key), and the turn's tool rounds after it waited for the next one. The
+// turn is the one decided when it began with the same words (turnSaid),
+// and no more turns begun with them are in the request than were then: one
+// more is another turn, whose start magpie didn't see. Another key's turn
+// is taken only for an agent that names its session, as no other
+// conversation shares it, and never for a subagent, which shares its
+// agent's.
+func carryRewritten(key string, req *Request, had bool, turn int, said string, nth int, now time.Time) (turnRule, bool) {
+	if said == "" {
+		return turnRule{}, false
+	}
+	turnRules.Lock()
+	defer turnRules.Unlock()
+	same := func(o turnRule) bool { return o.said == said && nth <= o.nth && now.Sub(o.at) <= stickKeep }
+	was, ok := turnRules.m[key]
+	ok = ok && same(was)
+	if !had && req.sessioned && !req.subagent {
+		conv := ruleConv(key)
+		for k, o := range turnRules.m {
+			if same(o) && (!ok || o.at.After(was.at)) && ruleConv(k) == conv {
+				was, ok = o, true
+			}
+		}
+	}
+	if !ok {
+		return turnRule{}, false
+	}
+	was.turn = turn
+	keepRule(key, was, now)
 	return was, true
 }
 
@@ -475,13 +550,30 @@ func ruleFor(key string, g provider.Group, ms []provider.Member, req *Request, a
 	return ruleIn(key, g, ms, req, agent, ask, pick, false)
 }
 
+// holdsImage is whether a part is an image to a rule for images, or holds
+// one: the user's own, one attached as a file (a Chat file part or an
+// input_file with an image's data), and one a tool gave back (a screenshot,
+// a picture an agent read from the disk): the model is asked to look at each
+// alike (#10133).
+func holdsImage(p Part) bool {
+	return p.Kind == Image || p.Kind == File && strings.HasPrefix(strings.ToLower(p.MediaType), "image/") ||
+		slices.ContainsFunc(p.Images, holdsImage)
+}
+
+// answeredBefore is whether one of the models the request may go to is
+// known to have answered its conversation (answered): that model's vendor
+// has it cached.
+func (req *Request) answeredBefore() bool { return req.answered != nil && req.answered() }
+
 // ruleIn is ruleFor for a group in a group. movedIn says the group above
 // saw the turn begin: a turn it moves into this group part way through
 // (a step up from auto-flash into pro, Pluviophile on Discord) is one this
 // group has decided nothing of yet, and it decides now, by its own rules,
 // classifier and effort, as at a turn's start; the turn's later requests
-// keep that. Without it, a group with nothing decided for the turn waits
-// for the next one: magpie didn't see this one begin.
+// keep that. Without it, a group with nothing decided for the turn, which
+// magpie didn't see begin, decides now too when no model it knows has been
+// answering the conversation (Request.answeredBefore), and waits for the
+// next turn when one has: the turn goes on where the conversation is cached.
 func ruleIn(key string, g provider.Group, ms []provider.Member, req *Request, agent string, ask classifier, pick string, movedIn bool) *RuleHit {
 	if !g.Ruled() || req == nil {
 		return nil
@@ -499,12 +591,7 @@ func ruleIn(key string, g provider.Group, ms []provider.Member, req *Request, ag
 	if provider.RulesRead(g.Rules, "last") {
 		q.Last = lastUserTexts(req)
 	}
-	for _, m := range req.Messages {
-		if slices.ContainsFunc(m.Parts, func(p Part) bool { return p.Kind == Image }) {
-			q.Images = true
-			break
-		}
-	}
+	q.Images = slices.ContainsFunc(req.Messages, func(m Message) bool { return slices.ContainsFunc(m.Parts, holdsImage) })
 	turnRules.Lock()
 	tr, had := ruleOf(key) // the file's, after a restart
 	if had && now.Sub(tr.at) > stickKeep {
@@ -515,10 +602,26 @@ func ruleIn(key string, g provider.Group, ms []provider.Member, req *Request, ag
 		// was decided
 		tr, had, within = was, true, true
 	}
-	if within && movedIn && (!had || tr.turn != turn && turn > 0) {
-		within = false // moved in part way through: decided now
-	}
 	turnRules.Unlock()
+	said, nth := "", 0
+	if !within || !had || tr.turn != turn {
+		// what the turn began with: kept with its decision, and what
+		// finds the decision again. A turn held on one reads neither
+		said, nth = turnSaid(req)
+	}
+	if within && (!had || tr.turn != turn) {
+		// the turn went on under another count of the user's turns, or
+		// other first words: the agent rewrote the conversation in it
+		if was, ok := carryRewritten(key, req, had, turn, said, nth, now); ok {
+			tr, had = was, true
+		}
+	}
+	if within && (!had || tr.turn != turn && turn > 0) && (movedIn || !(had && tr.by.model != "") && !req.answeredBefore()) {
+		// moved in part way through, or a turn magpie first sees in its
+		// middle, of a conversation none of its models has answered: no
+		// cache of it to keep, so it is decided now, as at its start
+		within = false
+	}
 	if had && tr.input > q.Tokens {
 		q.Tokens = tr.input // what the vendor counted last, a floor: the conversation only grew since
 	}
@@ -608,7 +711,7 @@ func ruleIn(key string, g provider.Group, ms []provider.Member, req *Request, ag
 		}
 		if grown, ok := outgrown(g, ctx, hit, q); ok {
 			hit = grown
-			turnRules.m[key] = turnRule{turn: turn, use: hit.Use, n: hit.N, at: now, input: tr.input, intent: q.Intent, by: tr.by, effort: tr.effort, wanted: tr.wanted, answered: tr.answered, size: size, hour: tr.hour, cold: tr.cold, down: tr.down, reqs: tr.reqs + 1, upAt: tr.upAt, downAt: tr.downAt}
+			keepRule(key, turnRule{turn: turn, said: tr.said, nth: tr.nth, use: hit.Use, n: hit.N, at: now, input: tr.input, intent: q.Intent, by: tr.by, effort: tr.effort, wanted: tr.wanted, answered: tr.answered, size: size, hour: tr.hour, cold: tr.cold, down: tr.down, reqs: tr.reqs + 1, upAt: tr.upAt, downAt: tr.downAt}, now)
 			return hit
 		}
 		if up, ok := stepUp(g, ctx, tr, hit, q, steps); ok {
@@ -617,7 +720,7 @@ func ruleIn(key string, g provider.Group, ms []provider.Member, req *Request, ag
 			// before keeps that it was, and moves down no more
 			hit = up
 			hit.Down = tr.down
-			turnRules.m[key] = turnRule{turn: turn, use: hit.Use, n: hit.N, at: now, input: tr.input, intent: q.Intent, ruleIntent: provider.IntentHard, by: tr.by, effort: tr.effort, wanted: tr.wanted, answered: tr.answered, size: size, hour: tr.hour, cold: tr.cold, step: hit.Step, down: tr.down, reqs: tr.reqs + 1, upAt: cmp.Or(tr.upAt, tr.reqs+1), downAt: tr.downAt}
+			keepRule(key, turnRule{turn: turn, said: tr.said, nth: tr.nth, use: hit.Use, n: hit.N, at: now, input: tr.input, intent: q.Intent, ruleIntent: provider.IntentHard, by: tr.by, effort: tr.effort, wanted: tr.wanted, answered: tr.answered, size: size, hour: tr.hour, cold: tr.cold, step: hit.Step, down: tr.down, reqs: tr.reqs + 1, upAt: cmp.Or(tr.upAt, tr.reqs+1), downAt: tr.downAt}, now)
 			return hit
 		} else if dn, ok := stepDown(g, ctx, tr, hit, q, steps, down, downCost); ok {
 			// held on the easy rule from here, which a stuck round can
@@ -627,7 +730,7 @@ func ruleIn(key string, g provider.Group, ms []provider.Member, req *Request, ag
 			// requests, instead of spending the strong model's price on
 			// the rest of it; the trace names the latest move, this one
 			hit = dn
-			turnRules.m[key] = turnRule{turn: turn, use: hit.Use, n: hit.N, at: now, input: tr.input, intent: q.Intent, ruleIntent: provider.IntentEasy, by: tr.by, effort: tr.effort, wanted: tr.wanted, answered: tr.answered, size: size, hour: tr.hour, cold: tr.cold, step: tr.step, down: hit.Down, reqs: tr.reqs + 1, upAt: tr.upAt, downAt: tr.reqs + 1}
+			keepRule(key, turnRule{turn: turn, said: tr.said, nth: tr.nth, use: hit.Use, n: hit.N, at: now, input: tr.input, intent: q.Intent, ruleIntent: provider.IntentEasy, by: tr.by, effort: tr.effort, wanted: tr.wanted, answered: tr.answered, size: size, hour: tr.hour, cold: tr.cold, step: tr.step, down: hit.Down, reqs: tr.reqs + 1, upAt: tr.upAt, downAt: tr.reqs + 1}, now)
 			return hit
 		} else if hit.Held && tr.step != nil && (tr.down == nil || tr.ruleIntent == provider.IntentHard) {
 			hit.Step, hit.Down = tr.step, tr.down // moved up earlier in the turn, and held there
@@ -640,7 +743,7 @@ func ruleIn(key string, g provider.Group, ms []provider.Member, req *Request, ag
 				if cur.reqs > 0 {
 					cur.reqs++
 				}
-				turnRules.m[key] = cur
+				keepRule(key, cur, now)
 			}
 		}
 		return hit
@@ -799,19 +902,7 @@ func ruleIn(key string, g provider.Group, ms []provider.Member, req *Request, ag
 		// answered while the classifier was asked
 		input, answered, hour, cold, by = cur.input, cur.answered, cur.hour, cur.cold, cur.by
 	}
-	turnRules.m[key] = turnRule{turn: turn, use: hit.Use, n: hit.N, at: now, input: input, intent: q.Intent, ruleIntent: ruleIntent, by: by, effort: hit.Pick, wanted: hit.Wanted, answered: answered, size: size, hour: hour, cold: cold, reqs: 1}
-	if len(turnRules.m) > 4096 {
-		for k, tr := range turnRules.m {
-			if now.Sub(tr.at) > stickKeep {
-				delete(turnRules.m, k)
-			}
-		}
-		for k, c := range turnRules.compacted {
-			if now.Sub(c.at) > stickKeep {
-				delete(turnRules.compacted, k)
-			}
-		}
-	}
+	keepRule(key, turnRule{turn: turn, said: said, nth: nth, use: hit.Use, n: hit.N, at: now, input: input, intent: q.Intent, ruleIntent: ruleIntent, by: by, effort: hit.Pick, wanted: hit.Wanted, answered: answered, size: size, hour: hour, cold: cold, reqs: 1}, now)
 	return hit
 }
 
@@ -1183,7 +1274,7 @@ func ruleAnswered(key string, u Usage, cold time.Duration, c candidate) {
 			by.before = &priorAnswer{by: was, at: tr.answered, input: tr.input, cold: tr.cold, hour: tr.hour}
 		}
 		tr.input, tr.answered, tr.hour, tr.cold, tr.by = n, now, tr.hour.after(u, now), cold, by
-		turnRules.m[key] = tr
+		keepRule(key, tr, now)
 	}
 }
 
@@ -1421,19 +1512,21 @@ func keepsEffort(tr turnRule, pick string, tokens int, now time.Time) bool {
 // members as the group's do, keeping what they decided for the turn by
 // their own key (at, the group's, and the group's way down), asking ask
 // of the message as the group's own rules do. It gives what each decided
-// and their keys.
-func (s *Server) nestedRules(at string, req *Request, agent string, ask classifier, ms []provider.Member, cands []candidate, pl planned, aff *Affinity, picked string, seen bool) ([]NestedRule, []string, []candidate, planned) {
+// and their keys. A group's Stays goes before its rules, as the group's
+// own does (stays). req is nil where no group has any rules.
+func (s *Server) nestedRules(stays *nestedStays, at string, req *Request, agent string, ask classifier, ms []provider.Member, cands []candidate, pl planned, aff *Affinity, picked string, seen bool) ([]NestedRule, []string, []candidate, planned) {
 	var out []NestedRule
 	var keys []string
 	for depth := 0; ; depth++ { // as deep as the one going first is
-		i := slices.IndexFunc(ms, func(m provider.Member) bool { return ofMember(cands[0], m) })
+		i := slices.IndexFunc(ms, func(m provider.Member) bool { return len(cands) > 0 && ofMember(cands[0], m) })
 		if i < 0 || len(ms[i].Via) <= depth {
 			break
 		}
 		lead := ms[i]
 		sub := lead.Via[depth]
 		at += ">" + sub.ID
-		if !sub.Ruled() {
+		cands, pl = stays.keep(sub, reached(ms, lead.Path[:depth+1]), cands, pl, aff)
+		if req == nil || !sub.Ruled() {
 			continue
 		}
 		var subMs []provider.Member
@@ -1455,7 +1548,7 @@ func (s *Server) nestedRules(at string, req *Request, agent string, ask classifi
 		if h == nil || h.Use == "" {
 			continue
 		}
-		cands, pl = ruleOver(h, subMs, cands, pl, aff, lead.Groups()[:depth+1])
+		cands, pl = ruleOver(h, subMs, cands, pl, aff, lead.Via[:depth+1])
 		if led := ruleLed(h, subMs, cands); strings.HasPrefix(led, provider.GroupPrefix) {
 			// further down, the way the group it chose has its models
 			ms = homed(ms, append(slices.Clone(lead.Path[:depth+1]), led))
@@ -1586,13 +1679,14 @@ func ruleOrder(hit *RuleHit, ms []provider.Member) []provider.Member {
 }
 
 // ruleFirst puts first the keys or accounts of the members in ms that
-// aren't resting, a member's before the next's and each's in the order
-// they had; everyone else follows as they were, to fail over to. own is
-// how many of ms are the rule's own members, ahead of the rules after
-// it's. lead is the one in ms whose goes first, -1 when none is ready.
+// aren't resting nor signed out (signed_out.go), a member's before the
+// next's and each's in the order they had; everyone else follows as they
+// were, to fail over to. own is how many of ms are the rule's own members,
+// ahead of the rules after it's. lead is the one in ms whose goes first, -1
+// when none is ready.
 func ruleFirst(ms []provider.Member, cs []candidate, pl planned, own int, home map[int]bool) (out []candidate, _ planned, lead int) {
 	rank := func(i int) int {
-		if pl.order[i].Rest != nil {
+		if pl.order[i].Rest != nil || pl.order[i].SignedOut {
 			return -1
 		}
 		at := slices.IndexFunc(ms, func(m provider.Member) bool { return ofMember(cs[i], m) })
@@ -1651,8 +1745,8 @@ func ruleFirst(ms []provider.Member, cs []candidate, pl planned, own int, home m
 // going outside it. One kept outside it, which took over when it failed,
 // isn't held there: the turn goes back to the rule's member once one of it
 // is ready again, its rest over.
-func ruleOver(hit *RuleHit, ms []provider.Member, cs []candidate, pl planned, aff *Affinity, via []string) (out []candidate, plan planned) {
-	defer func() { homeCands(out, ruleMembers(hit, ms), plan.order, via) }()
+func ruleOver(hit *RuleHit, ms []provider.Member, cs []candidate, pl planned, aff *Affinity, above []provider.Group) (out []candidate, plan planned) {
+	defer func() { homeCands(out, ruleMembers(hit, ms), plan.order, above) }()
 	if hit.UseEffort != "" {
 		hit.members = ruleMembers(hit, ms)
 	}
@@ -1675,7 +1769,7 @@ func ruleOver(hit *RuleHit, ms []provider.Member, cs []candidate, pl planned, af
 		}
 		best := -1
 		for i := range cs {
-			if p := place(i); p >= 0 && pl.order[i].Rest == nil && (best < 0 || p < best) {
+			if p := place(i); p >= 0 && pl.order[i].Rest == nil && !pl.order[i].SignedOut && (best < 0 || p < best) {
 				best = p
 			}
 		}
@@ -1692,6 +1786,10 @@ func ruleOver(hit *RuleHit, ms []provider.Member, cs []candidate, pl planned, af
 				if p > 0 {
 					hit.Instead = ids[p]
 				}
+			} else {
+				// one outside the rule has the turn, and none of the
+				// rule's could take it back: as the turn's first said
+				hit.Unready = true
 			}
 			return cs, pl
 		}
@@ -1750,17 +1848,24 @@ func ruleEffort(c candidate, hit *RuleHit, nested []NestedRule, ms []provider.Me
 }
 
 // homeCands sends the keys or accounts of the rule's members as the
-// member the rule names has them: fast, and its first token's wait, where
-// a group ahead of it has the same model too (#2361), with the trace
-// following that place and the full parent path for a nested group's rule.
+// member the rule names has them: fast, its first token's wait and how long
+// it is waited out, where a group ahead of it has the same model too
+// (#2361), with the trace following that place. above are the groups the
+// rule's own group is reached through, itself last, none for the group
+// asked for: a nested group's rule has its members from that group down
+// (Member.Below), so what they set of the two waits is above's when no
+// group further in sets its own (Pluviophile on Discord).
 // A trace row is written only where order has one for the candidate: a
 // plan shorter than cs (none made) leaves the candidates homed, untraced.
-func homeCands(cs []candidate, ms []provider.Member, order []Weighed, via []string) {
+func homeCands(cs []candidate, ms []provider.Member, order []Weighed, above []provider.Group) {
 	for i := range cs {
 		if j := slices.IndexFunc(ms, func(m provider.Member) bool { return ofMember(cs[i], m) }); j >= 0 {
-			cs[i].fast, cs[i].ultra, cs[i].firstToken = ms[j].Fast, ms[j].Ultra, innerFirstToken(ms[j])
+			m := ms[j]
+			m.Via = slices.Concat(above, m.Via)
+			cs[i].fast, cs[i].ultra = m.Fast, m.Ultra
+			cs[i].firstToken, cs[i].patience = innerFirstToken(m), innerPatience(m)
 			if i < len(order) {
-				order[i].Via = append(slices.Clone(via), ms[j].Groups()...)
+				order[i].Via = m.Groups()
 			}
 		}
 	}
@@ -1836,20 +1941,6 @@ func anyImageInput(a, b *bool) *bool {
 		return a
 	}
 	return nil
-}
-
-// pausedError tells an agent that every model of the group it asked for
-// is paused now, by which rules and when.
-func pausedError(asked string, paused []provider.Paused) string {
-	var bits []string
-	for _, p := range paused {
-		by := fmt.Sprintf("rule %d", p.Rule)
-		if p.Group != "" {
-			by = fmt.Sprintf("rule %d of %s", p.Rule, p.Group)
-		}
-		bits = append(bits, fmt.Sprintf("%s (%s: %s)", p.Member, by, strings.Join(p.When, " · ")))
-	}
-	return fmt.Sprintf("every model of %s is paused now by its rules: %s; change the rules on Magpie's Routing page, or ask again when they end", asked, strings.Join(bits, ", "))
 }
 
 // classifierHeld is the accounts g holds its classifier's calls to: its

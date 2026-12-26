@@ -39,6 +39,8 @@ func init() {
 		}
 		return out
 	}
+	// the model that checks a Claude Code's actions in Manual mode
+	gateway.ClaudeCheckFor = claudeCheckFor
 	// a search's agent is any of the names the agent goes by
 	sessions.AgentNames = func() map[string][]string {
 		names := map[string][]string{}
@@ -60,6 +62,7 @@ func init() {
 		}
 		return ""
 	}
+	sessions.WSLPi = wslPiOffPath
 	// a comment sent to agy starts it as `magpie agy run` does: on
 	// magpie's gateway, with its settings and model
 	gateway.SendStart = func(id string) (env, args []string) {
@@ -74,6 +77,9 @@ func init() {
 		}
 		return s.Env, args
 	}
+	// a visitor's comment goes to Claude Code on the model it is set to
+	// here, and only while it asks with magpie's key
+	gateway.ClaudeWired = claudeWired
 	// a Copilot CLI signed in inside a running distro (#723)
 	provider.CopilotWSLDirs = copilotWSLDirs
 	// the Codex app's app-server is restarted when magpie becomes Codex's
@@ -970,12 +976,13 @@ func magpieProviderJSONOn(shape, catalog, gw, api string) any {
 // path, where a sendSessionAffinityHeaders the file already has, the
 // user's own or pi-cache-optimizer's (#1103), stays as it is, as does a
 // model's maxTokens the user typed there (piOutputsKept), and an api they
-// set for the provider or a model (piAPIsKept).
+// set for the provider or a model (piAPIsKept). path is the file's own,
+// never its text in memory (place.once): the two keep records by it.
 func piBlockKept(path string, value func() any) func() any {
 	return theirsKept(path, "providers."+magpieID, func() any {
 		v := value()
 		piOutputsKept(path, v)
-		piAPIsKept(path, v)
+		piAPIsKept(place{}, path, v)
 		if !edit.HasJSON(path, "providers."+magpieID+".compat.sendSessionAffinityHeaders") {
 			return v
 		}
@@ -2265,7 +2272,8 @@ func gooseIn(at place, cfg string) *Agent {
 	return &Agent{
 		Telemetry: gooseTelemetry(at, path),
 		ID:        "goose", Name: "Goose", Icon: "goose", Bin: "goose", Dir: filepath.Dir(path), Path: path, Spelled: prefixed, NoNames: true,
-		UA: []string{"goose"},
+		keyed: []string{gooseProviderPath(path)},
+		UA:    []string{"goose"},
 		Check: func() string {
 			if p, _ := gooseActive(path); p != gooseProviderID {
 				return ""

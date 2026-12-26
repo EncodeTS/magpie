@@ -7,6 +7,7 @@ package agent
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -89,13 +90,35 @@ func reasonixIn(at place) *Agent {
 		goos, getenv = "linux", func(string) string { return "" }
 	}
 	dir := at.open(reasonixHome(goos, at.home, getenv))
-	gwKey := func() string { return agentKeyAt("reasonix", at.gw()) }
 	if absolute, err := filepath.Abs(dir); err == nil {
 		dir = absolute
 	}
 	path, env := filepath.Join(dir, "config.toml"), filepath.Join(dir, ".env")
 	sum := sha256.Sum256([]byte(filepath.Clean(dir)))
 	statePath := filepath.Join(filepath.Dir(provider.Path()), fmt.Sprintf("reasonix-%x.json", sum[:8]))
+	a := inTurn(at, func(at place, files []string) *Agent {
+		return reasonixOn(at, dir, files[2], files[1], files[0])
+	}, statePath, env, path)
+	a.files = []string{path, env, statePath}
+	return serializedReasonix(a)
+}
+
+// what Check says, checkOwner's to a pick too
+var (
+	noticeReasonixMissing   = newNotice("Reasonix's magpie provider or restore record is missing.")
+	noticeReasonixModel     = newNotice("Reasonix's selected model is missing from the magpie catalog.")
+	noticeReasonixAccess    = newNotice("Reasonix Studio's provider_access excludes magpie.")
+	noticeReasonixTaken     = newNotice("Reasonix already has a provider named magpie that magpie does not own.")
+	noticeReasonixKeyTaken  = newNotice("Reasonix's {key} is used by another provider.")
+	noticeReasonixKeyTheirs = newNotice("Reasonix's {key} already exists; it was not created by magpie.")
+	noticeReasonixKeyTwice  = newNotice("Reasonix credentials repeat {key}.")
+)
+
+// reasonixOn is Reasonix on its config.toml at path, the .env beside it and
+// magpie's restore record at statePath: the files, or their text in memory
+// while a change to them is made (oneWrite).
+func reasonixOn(at place, dir, path, env, statePath string) *Agent {
+	gwKey := func() string { return agentKeyAt("reasonix", at.gw()) }
 	load := func() (reasonixConfig, *reasonixState, error) {
 		cfg, err := readReasonix(path)
 		if err != nil {
@@ -127,6 +150,15 @@ func reasonixIn(at place) *Agent {
 		}
 		return cfg, state, nil
 	}
+	// malformed is what Check says where load can't: the config, or
+	// magpie's record of what was there before
+	malformed := func() string {
+		file := path
+		if _, err := readReasonix(path); err == nil {
+			file = statePath
+		}
+		return noticeMalformed.say("agent", "Reasonix", "file", filepath.Base(file))
+	}
 	model := func() string {
 		cfg, err := readReasonix(path)
 		if err == nil && cfg.DefaultModel != nil {
@@ -137,10 +169,10 @@ func reasonixIn(at place) *Agent {
 	checkOwner := func(cfg reasonixConfig, state *reasonixState) error {
 		for _, p := range cfg.Providers {
 			if p.Name == magpieID && (state == nil || p.APIKeyEnv != reasonixKey) {
-				return fmt.Errorf("Reasonix already has a provider named magpie that magpie does not own")
+				return errors.New(noticeReasonixTaken.String())
 			}
 			if p.Name != magpieID && p.APIKeyEnv == reasonixKey {
-				return fmt.Errorf("Reasonix's %s is used by another provider", reasonixKey)
+				return errors.New(noticeReasonixKeyTaken.say("key", reasonixKey))
 			}
 		}
 		b, err := edit.Read(env)
@@ -150,10 +182,10 @@ func reasonixIn(at place) *Agent {
 		// Studio's dotenv reader resolves duplicate assignments differently from
 		// the editor. Ownership is ambiguous: do not replace or remove either.
 		if len(reasonixKeyLine.FindAllIndex(b, -1)) > 1 {
-			return fmt.Errorf("Reasonix credentials repeat %s", reasonixKey)
+			return errors.New(noticeReasonixKeyTwice.say("key", reasonixKey))
 		}
 		if _, exists := edit.GetEnvFile(env, reasonixKey); exists && state == nil {
-			return fmt.Errorf("Reasonix's %s already exists; it was not created by magpie", reasonixKey)
+			return errors.New(noticeReasonixKeyTheirs.say("key", reasonixKey))
 		}
 		return nil
 	}
@@ -222,7 +254,7 @@ func reasonixIn(at place) *Agent {
 			path string
 			made bool
 		}{{path, state.NewConfig}, {env, state.NewEnv}} {
-			if _, err := os.Stat(f.path); os.IsNotExist(err) {
+			if edit.Gone(f.path) {
 				continue
 			}
 			if b, err := edit.Read(f.path); err != nil {
@@ -245,9 +277,7 @@ func reasonixIn(at place) *Agent {
 			return err
 		}
 		if currentState == nil {
-			_, cErr := os.Stat(path)
-			_, eErr := os.Stat(env)
-			currentState = &reasonixState{Version: 1, Default: cfg.DefaultModel, NewConfig: os.IsNotExist(cErr), NewEnv: os.IsNotExist(eErr)}
+			currentState = &reasonixState{Version: 1, Default: cfg.DefaultModel, NewConfig: edit.Gone(path), NewEnv: edit.Gone(env)}
 			currentState.AddedAccess = cfg.Desktop.Access != nil && !slices.Contains(cfg.Desktop.Access, magpieID)
 		}
 		p := reasonixCatalogAt(models, selected, cfg.magpie().Effort, at.v1())
@@ -308,7 +338,7 @@ func reasonixIn(at place) *Agent {
 			if !on {
 				cfg, _, err := load()
 				if err != nil {
-					return "Reasonix configuration cannot be read"
+					return malformed()
 				}
 				if cfg.Agent.Planner != nil {
 					ref, on = strings.CutPrefix(*cfg.Agent.Planner, magpieID+"/")
@@ -319,26 +349,31 @@ func reasonixIn(at place) *Agent {
 			}
 			cfg, state, err := load()
 			if err != nil {
-				return "Reasonix configuration cannot be read"
+				return malformed()
 			}
 			p := cfg.magpie()
 			if state == nil || p.APIKeyEnv != reasonixKey {
-				return "Reasonix's magpie provider or restore record is missing"
+				return noticeReasonixMissing.String()
 			}
 			if err := checkOwner(cfg, state); err != nil {
 				return err.Error()
 			}
-			if p.Kind != "openai" || p.BaseURL != at.v1() && !reachesMagpie(p.BaseURL, at.v1()) {
-				return "Reasonix's magpie base_url or kind changed"
+			if p.Kind != "openai" {
+				return whatsOff("Reasonix", path, "kind", p.Kind, "openai")
 			}
-			if token, _ := edit.GetEnvFile(env, reasonixKey); !keyHolds(token, gwKey()) {
-				return "Reasonix's gateway credential changed"
+			if off := wiringOff("Reasonix", path, func(string) (string, bool) { return p.BaseURL, p.BaseURL != "" },
+				"base_url", at.v1()); off != "" {
+				return off
+			}
+			if off := wiringOff("Reasonix", env, func(k string) (string, bool) { return edit.GetEnvFile(env, k) },
+				reasonixKey, gwKey()); off != "" {
+				return off
 			}
 			if !slices.Contains(p.Models, ref) || cfg.Agent.Planner != nil && usesMagpie(*cfg.Agent.Planner) && !slices.Contains(p.Models, strings.TrimPrefix(*cfg.Agent.Planner, magpieID+"/")) {
-				return "Reasonix's selected model is missing from the magpie catalog"
+				return noticeReasonixModel.String()
 			}
 			if cfg.Desktop.Access != nil && !slices.Contains(cfg.Desktop.Access, magpieID) {
-				return "Reasonix Studio's provider_access excludes magpie"
+				return noticeReasonixAccess.String()
 			}
 			return ""
 		},
@@ -526,7 +561,7 @@ func reasonixIn(at place) *Agent {
 	}
 	a.Fields[0].Label = "executor"
 	a.Fields = append(a.Fields, planner)
-	return serializedReasonix(atomic(a, path, env, statePath))
+	return a
 }
 
 func serializedReasonix(a *Agent) *Agent {
@@ -559,6 +594,13 @@ func serializedReasonix(a *Agent) *Agent {
 			reasonixEdits.RLock()
 			defer reasonixEdits.RUnlock()
 			return check()
+		}
+	}
+	if whole := a.whole; whole != nil {
+		a.whole = func(do func(in *Agent) error) error {
+			reasonixEdits.Lock()
+			defer reasonixEdits.Unlock()
+			return whole(do)
 		}
 	}
 	if sync := a.Sync; sync != nil {

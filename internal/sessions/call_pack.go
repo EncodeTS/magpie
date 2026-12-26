@@ -48,6 +48,14 @@ type packRef struct {
 	mem  []byte
 }
 
+// size is that of the session's section.
+func (r *packRef) size() int64 {
+	if r.file == "" {
+		return int64(len(r.mem))
+	}
+	return r.e.N
+}
+
 var callPacks struct {
 	sync.Mutex
 	root    string // the calls dir byPath is of
@@ -70,8 +78,11 @@ func packsFor(root string) {
 	names, _ := filepath.Glob(filepath.Join(root, "*.pack"))
 	slices.Sort(names) // named by when written: a later pack's entry stands
 	for _, name := range names {
-		for _, e := range readPackIndex(name) {
-			callPacks.byPath[e.Path] = &packRef{file: name, e: e}
+		es := readPackIndex(name)
+		refs := make([]packRef, len(es)) // side by side, as the paths are
+		for i, e := range es {
+			refs[i] = packRef{file: name, e: e}
+			callPacks.byPath[e.Path] = &refs[i]
 		}
 	}
 }

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Desktop is what the executor acts on: the Mac's pointer and keyboard,
@@ -19,6 +21,9 @@ type Desktop interface {
 	Button(button string, down bool, x, y float64, clicks int, mods Mod) error
 	Scroll(dx, dy float64, mods Mod) error
 	Key(k Key, down bool, mods Mod) error
+	// Press presses k and lets it go, and the app gets the character text
+	// from it, whatever the keyboard in use has there
+	Press(k Key, mods Mod, text string) error
 	// Type types text as it is, whatever the keyboard's layout
 	Type(text string) error
 	// Layout is a character's key on the keyboard in use, and whether it
@@ -43,15 +48,15 @@ const (
 )
 
 // rate is the points a second the pointer moves at over 600 points; 0
-// moves at once.
+// moves at once. The two are ChatGPT's own app's.
 func (s Speed) rate() float64 {
 	switch s {
 	case Deliberate:
-		return 900
+		return 2600
 	case Fast:
 		return 0
 	}
-	return 2400
+	return 5200
 }
 
 // moveTime is how long the pointer takes over d points: longer for a
@@ -107,6 +112,7 @@ type Executor struct {
 	aim    uint32 // the display whose small picture the model's pointer is on
 	mods   Mod
 	keys   []Key
+	names  map[Key]string // what the model called those it holds
 	button string
 	clicks int
 	click  struct {
@@ -149,6 +155,23 @@ func (e *Executor) Held() []string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.mods.Names()
+}
+
+// Down is every key and button the model holds down now, as it named them,
+// the first held first.
+func (e *Executor) Down() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out []string
+	for _, k := range e.keys {
+		if n := e.names[k]; n != "" { // not one a shortcut is pressing
+			out = append(out, n)
+		}
+	}
+	if e.button != "" {
+		out = append(out, "the "+e.button+" mouse button")
+	}
+	return out
 }
 
 // Holding says a key or button is held down for the model.
@@ -556,12 +579,21 @@ func (e *Executor) doClick(ctx context.Context, c Command) error {
 }
 
 func (e *Executor) hold(ctx context.Context, c Command) error {
-	if c.Key != "" {
-		k, ok := KeyNamed(c.Key, e.Desk.Layout)
+	if name := cmp.Or(c.Key, c.Character); name != "" {
+		k, ok := KeyNamed(name, e.Desk.Layout)
 		if !ok {
-			return fails("unsupported_key", c.Key)
+			return fails("unsupported_key", name)
 		}
-		return e.keyDown(ctx, k.bare())
+		if err := e.keyDown(ctx, k.bare()); err != nil {
+			return err
+		}
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		if e.names == nil {
+			e.names = map[Key]string{}
+		}
+		e.names[k.bare()] = strings.ToLower(name)
+		return nil
 	}
 	button, ok := buttonNamed(c.Button)
 	if !ok {
@@ -580,11 +612,12 @@ func (e *Executor) hold(ctx context.Context, c Command) error {
 }
 
 func (e *Executor) release(c Command) error {
+	name := cmp.Or(c.Key, c.Character)
 	switch {
-	case c.Key != "":
-		k, ok := KeyNamed(c.Key, e.Desk.Layout)
+	case name != "":
+		k, ok := KeyNamed(name, e.Desk.Layout)
 		if !ok {
-			return fails("unsupported_key", c.Key)
+			return fails("unsupported_key", name)
 		}
 		return e.keyUp(k.bare())
 	case c.Button != "":
@@ -642,23 +675,27 @@ func (e *Executor) keyUp(k Key) error {
 		return nil
 	}
 	e.keys = slices.Delete(e.keys, i, i+1)
+	delete(e.names, k)
 	e.mods &^= k.Mod
 	return e.Desk.Key(k, false, e.mods)
 }
 
 // ReleaseAll lets go of every key and button the model holds, the last
-// first. It is done on every stop, pause and takeover.
-func (e *Executor) ReleaseAll() error {
+// first. It is done on every stop and pause.
+func (e *Executor) ReleaseAll() error { return e.LetGo(onBoth) }
+
+// LetGo lets go of what the model holds of h, the last first.
+func (e *Executor) LetGo(h Hands) error {
 	var first error
-	if b := e.heldButton(); b != "" {
+	if b := e.heldButton(); b != "" && h&OnMouse != 0 {
 		first = e.letGo(b)
 	}
-	for {
+	for h&OnKeys != 0 {
 		e.mu.Lock()
 		if len(e.keys) == 0 {
 			e.mods = 0
 			e.mu.Unlock()
-			return first
+			break
 		}
 		k := e.keys[len(e.keys)-1]
 		e.mu.Unlock()
@@ -666,6 +703,7 @@ func (e *Executor) ReleaseAll() error {
 			first = err
 		}
 	}
+	return first
 }
 
 func (e *Executor) tap(ctx context.Context, c Command) error {
@@ -674,9 +712,9 @@ func (e *Executor) tap(ctx context.Context, c Command) error {
 		name = c.Name
 	}
 	if c.Character != "" {
-		// with a modifier held a character is its key; alone it is text
+		// with a modifier held a character is part of a shortcut
 		if e.heldMods()&^ModShift == 0 {
-			return e.Desk.Type(c.Character)
+			return e.character(ctx, c.Character)
 		}
 		name = c.Character
 	}
@@ -689,6 +727,46 @@ func (e *Executor) tap(ctx context.Context, c Command) error {
 		}
 	}
 	return e.chord(ctx, chord{key: name})
+}
+
+// character presses the key s is on, which gives the app s: a text field
+// takes the character, and a game the key. One no key has is typed as text.
+func (e *Executor) character(ctx context.Context, s string) error {
+	// a tab and a new line are what their keys do, no text to set on an event
+	switch s {
+	case "\t":
+		return e.chord(ctx, chord{key: "tab"})
+	case "\r", "\n", "\r\n":
+		return e.chord(ctx, chord{key: "return"})
+	}
+	r, size := utf8.DecodeRuneInString(s)
+	k, ok := KeyNamed(s, e.Desk.Layout)
+	if !ok || size != len(s) {
+		return e.Desk.Type(s)
+	}
+	mods := e.heldMods()
+	if k.Shift || unicode.IsUpper(r) {
+		mods |= ModShift
+	}
+	if k = k.bare(); e.isHeld(k) {
+		return heldAlready(s)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return e.Desk.Press(k, mods, s)
+}
+
+func (e *Executor) isHeld(k Key) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Contains(e.keys, k)
+}
+
+// heldAlready is why a key the model holds isn't pressed: that would let it
+// go.
+func heldAlready(name string) error {
+	return fails("execution_failed", name+" is held already: release it before pressing it")
 }
 
 // chord presses a key with its modifiers and lets them go again, on top of
@@ -704,6 +782,9 @@ func (e *Executor) chord(ctx context.Context, c chord) error {
 	held := e.heldMods()
 	if e.denied(held|c.mods, k) { // before a modifier goes down
 		return errDenied
+	}
+	if e.isHeld(k) {
+		return heldAlready(c.key)
 	}
 	var down []Key
 	up := func() {
@@ -725,7 +806,7 @@ func (e *Executor) chord(ctx context.Context, c chord) error {
 	if err := e.keyDown(ctx, k); err != nil {
 		return err
 	}
-	werr := e.wait(ctx, 20*time.Millisecond)
+	werr := e.wait(ctx, pressed)
 	if err := e.keyUp(k); err != nil {
 		return err
 	}

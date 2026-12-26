@@ -1,35 +1,37 @@
 package agent
 
 import (
-	"bytes"
 	"errors"
 	"maps"
+	"slices"
+	"strings"
 
 	"github.com/yetone/magpie/internal/edit"
 )
 
-// oneWrite is the agent on makes for its config at path, each change it
-// makes there one write of the file (once): on is run again for each
-// change, on the file's text in memory, and what that agent does there is
+// oneWrite is the agent on makes for its config at paths, each change it
+// makes there one write of each file (once): on is run again for each
+// change, on the files' text in memory, and what that agent does there is
 // written as a whole, Disconnect's several fields too. Edit by edit,
 // connecting Claude Code left it for a moment on magpie's address with
 // none of the windows and lists that go with it, and an app that saves its
-// settings then kept half a change (#11288). ask is what a change does
-// first, before the file is read: what may take its time (claudeAsk) isn't
-// waited on in the middle of one.
+// settings then kept half a change (#11288). A file that names another
+// comes after it in paths. ask is what a change does first, before the
+// files are read: what may take its time (claudeAsk) isn't waited on in
+// the middle of one.
 //
 // Follow and all that only reads stay as on made them: a poll's look costs
 // no agent made for it, and a Follow with something to write goes through
 // the field it sets.
-func oneWrite(at place, path string, ask func(), on func(at place, file string) *Agent) *Agent {
-	a := on(at, path)
+func oneWrite(at place, ask func(), on func(at place, files []string) *Agent, paths ...string) *Agent {
+	a := on(at, paths)
 	change := func(do func(in *Agent) error) error {
 		ask()
 		return at.once(func(at place, files []string) error {
-			in := on(at, files[0])
+			in := on(at, files)
 			in.ID = a.ID // the row's: a config folder's, a distro's
 			return do(in)
-		}, path)
+		}, paths...)
 	}
 	for i := range a.Fields {
 		key := a.Fields[i].Key
@@ -37,9 +39,65 @@ func oneWrite(at place, path string, ask func(), on func(at place, file string) 
 			return change(func(in *Agent) error { return in.Field(key).Set(v) })
 		}
 	}
-	a.Unwire = func() error { return change(func(in *Agent) error { return in.Unwire() }) }
-	a.Sync = func() error { return change(func(in *Agent) error { return in.Sync() }) }
+	if a.Unwire != nil {
+		a.Unwire = func() error { return change(func(in *Agent) error { return in.Unwire() }) }
+	}
+	if a.Sync != nil {
+		a.Sync = func() error { return change(func(in *Agent) error { return in.Sync() }) }
+	}
+	if a.Join != nil {
+		a.Join = func() (joined bool, err error) {
+			err = change(func(in *Agent) error { joined, err = in.Join(); return err })
+			return joined, err
+		}
+	}
+	if a.EndFailover != nil {
+		a.EndFailover = func() error { return change(func(in *Agent) error { return in.EndFailover() }) }
+	}
+	if a.TakeLeftovers != nil {
+		a.TakeLeftovers = func() (took bool, err error) {
+			err = change(func(in *Agent) error { took, err = in.TakeLeftovers(); return err })
+			return took, err
+		}
+	}
+	if a.move != nil {
+		a.move = func(from, to string) error { return change(func(in *Agent) error { return in.move(from, to) }) }
+	}
 	a.whole = change
+	return a
+}
+
+// inTurn is oneWrite for a config of several files, which on takes in the
+// order of paths: the one another names first, as a connect writes them.
+// What takes magpie out writes them the other way round, Disconnect and a
+// field set to a value that isn't one of magpie's: never a default left on
+// a provider the file before it has just lost.
+func inTurn(at place, on func(at place, files []string) *Agent, paths ...string) *Agent {
+	a := oneWrite(at, func() {}, on, paths...)
+	back := slices.Clone(paths)
+	slices.Reverse(back)
+	out := func(do func(in *Agent) error) error {
+		return at.once(func(at place, files []string) error {
+			files = slices.Clone(files)
+			slices.Reverse(files)
+			in := on(at, files)
+			in.ID = a.ID // as oneWrite's
+			return do(in)
+		}, back...)
+	}
+	a.whole = out
+	if a.Unwire != nil {
+		a.Unwire = func() error { return out(func(in *Agent) error { return in.Unwire() }) }
+	}
+	for i := range a.Fields {
+		key, set := a.Fields[i].Key, a.Fields[i].Set
+		a.Fields[i].Set = func(v string) error {
+			if ref, _ := strings.CutPrefix(v, magpieID+"/"); v == magpieID || isMagpie(ref) {
+				return set(v)
+			}
+			return out(func(in *Agent) error { return in.Field(key).Set(v) })
+		}
+	}
 	return a
 }
 
@@ -64,24 +122,24 @@ func (p place) once(fn func(at place, files []string) error, paths ...string) er
 	for try := 1; ; try++ {
 		c := &heldStash{}
 		p.held = c
-		was := make([][]byte, len(paths))
+		var texts []string
 		still := func(i int) error {
-			now, err := edit.Read(paths[i])
-			if try < changeTries && err == nil && !(bytes.Equal(was[i], now) && (was[i] == nil) == (now == nil)) {
+			if try < changeTries && edit.WrittenSince(texts[i]) {
 				return errWrittenMeanwhile
 			}
 			return nil
 		}
 		err := edit.OnceEach(paths, func(files []string) error {
-			p.drafts = map[string]string{}
+			p.drafts, texts = map[string]string{}, files
 			for i, file := range files {
-				was[i], _ = edit.Read(file)
 				p.drafts[file] = paths[i]
 			}
 			if err := fn(p, files); err != nil {
 				return err
 			}
-			c.save()
+			if err := c.save(); err != nil {
+				return err
+			}
 			for i := range paths {
 				if err := still(i); err != nil {
 					return err
@@ -107,9 +165,17 @@ func (p place) once(fn func(at place, files []string) error, paths ...string) er
 type heldStash struct {
 	set       map[string]string // put in; "" for one taken out
 	only      map[string]string // taken out while it still says this (forgetValues)
+	must      []mustStash       // what set must be saved for the change to be made (stashSave)
 	after     []func() error    // run once the files are written (then)
 	kept, was map[string]string // what save put in, and what was there
 	over      bool              // written, or given up: nothing is held any more
+}
+
+// mustStash is a key of a change that fails unless the stash took it, and
+// how it says so.
+type mustStash struct {
+	key  string
+	fail func(error) error
 }
 
 // real is path, or the file the change going on writes where path is its
@@ -144,6 +210,20 @@ func (p place) stash(kv map[string]string) {
 	for k, v := range genStash(kv) {
 		p.held.put(k, v)
 	}
+}
+
+// stashSave is stash for what a change can't be made without: one the stash
+// can't be written with fails, with the error fail makes of the write's.
+func (p place) stashSave(key, value string, fail func(error) error) error {
+	if !p.holds() {
+		if err := stashSave(map[string]string{key: value}); err != nil {
+			return fail(err)
+		}
+		return nil
+	}
+	p.stash(map[string]string{key: value})
+	p.held.must = append(p.held.must, mustStash{key, fail})
+	return nil
 }
 
 func (p place) forget(keys ...string) {
@@ -237,8 +317,10 @@ func (h *heldStash) into(m *map[string]string) {
 	}
 }
 
-// save puts what the change puts in into the stash.
-func (h *heldStash) save() {
+// save puts what the change puts in into the stash. It fails when what the
+// change can't be made without (stashSave) couldn't be written; what else
+// couldn't is as stash has it, the change made all the same.
+func (h *heldStash) save() error {
 	h.kept, h.was = map[string]string{}, map[string]string{}
 	for k, v := range h.set {
 		if v != "" {
@@ -246,7 +328,7 @@ func (h *heldStash) save() {
 		}
 	}
 	if len(h.kept) == 0 {
-		return
+		return nil
 	}
 	stashMu.Lock()
 	defer stashMu.Unlock()
@@ -255,7 +337,13 @@ func (h *heldStash) save() {
 		h.was[k] = m[k]
 		m[k] = v
 	}
-	stashWrite(m)
+	err := stashWrite(m)
+	for _, must := range h.must {
+		if err != nil && h.kept[must.key] != "" {
+			return must.fail(err)
+		}
+	}
+	return nil
 }
 
 // undo takes back what save put in, a value written since left as it is.

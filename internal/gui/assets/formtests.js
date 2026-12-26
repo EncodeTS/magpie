@@ -42,8 +42,10 @@ window.endpointTest = async (p, slots) => {
       s.replaceChildren();
       s.append(svg(x.ok ? CHECK : "M4.5 4.5l7 7M11.5 4.5l-7 7", 10, 2));
       const result = x.ok ? ledTook(x.ms) : testSaid(x);
-      s.append(el("span", "", x.account ? t("Tested {user}: {result}", { user: shownText(p, x.account), result }) : result));
-      s.title = x.ok ? t("model {model}", { model: x.model }) : x.status ? tHint(x.error) : testSaid(x);
+      const said = x.account ? t("Tested {user}: {result}", { user: shownText(p, x.account), result }) : result;
+      s.append(el("span", "", said));
+      // a long account's name leaves the time no room in the row
+      s.title = x.ok ? (x.account ? said + "\n" : "") + t("model {model}", { model: x.model }) : x.status ? tHint(x.error) : testSaid(x);
       // a failed test's words can be copied whole, to hand to an agent
       // (imwritingbugs on X)
       s.nextElementSibling?.classList.contains("copy") && s.nextElementSibling.remove();
@@ -87,8 +89,8 @@ window.addFormTest = async (draw, ids) => {
     r.results.forEach((x, i) => { got[ids[i]] = x; });
     if (ids.length === 1) {
       const x = r.results[0], api = x.protocol ? apiLabel(x.protocol) : "", took = ledTook(x.ms), model = ids[0], error = testSaid(x);
-      status(x.queued ? model + ": " + queuedSaid(x) : x.ok ? (api ? t("{model} answered via {api} in {took}", { model, api, took }) : t("{model} answered in {took}", { model, took }))
-        : api ? t("{model} didn't answer via {api}: {error}", { model, api, error }) : t("{model} didn't answer: {error}", { model, error }), x.queued ? "" : x.ok ? "ok" : "err");
+      status(x.queued ? model + ": " + queuedSaid(x) : x.ok ? t(api ? "{model} answered via {api} in {took}" : "{model} answered in {took}", { model, api, took })
+        : t(api ? "{model} didn't answer via {api}: {error}" : "{model} didn't answer: {error}", { model, api, error }), x.queued ? "" : x.ok ? "ok" : "err");
     } else testsSaid(ids, r.results);
   } catch (e) { for (const id of ids) delete got[id]; testErr(e); }
   if (draft === d) draw();
@@ -102,7 +104,7 @@ window.addTested = (c, id) => {
   const x = got[id];
   c.append(el("span", "tdot " + (!x ? "wait" : x.queued ? "queued" : x.ok ? "ok" : "bad")));
   const via = x?.protocol ? apiLabel(x.protocol) : "";
-  c.title = !x ? t("Testing…") : x.queued ? queuedSaid(x) : x.ok ? (via ? t("Answered via {api} in {took}", { api: via, took: ledTook(x.ms) }) : t("Answered in {took}", { took: ledTook(x.ms) })) : (via ? via + " · " : "") + testSaid(x);
+  c.title = (c.title && id + "\n") + (!x ? t("Testing…") : x.queued ? queuedSaid(x) : x.ok ? t(via ? "Answered via {api} in {took}" : "Answered in {took}", { api: via, took: ledTook(x.ms) }) : (via ? via + " · " : "") + testSaid(x));
 };
 
 // addChipMenu: a fetched model chip's right-click, as the editor's: test

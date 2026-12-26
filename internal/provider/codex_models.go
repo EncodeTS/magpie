@@ -321,11 +321,15 @@ func (s *seenVersion) saw(v string) {
 // SawCodexClient notes the version a Codex client's request says it is —
 // its `version` header, else the one in its User-Agent (codex_cli_rs/0.159.0,
 // Codex Desktop/0.159.0) — when the request is Codex's (it names an
-// originator, or its User-Agent is codex_…).
+// originator, or its User-Agent is codex_…), and what the Codex app says
+// of itself (codexAppSeen).
 func SawCodexClient(h http.Header) {
 	ua := h.Get("User-Agent")
 	if h.Get("originator") == "" && !strings.HasPrefix(strings.ToLower(ua), "codex") {
 		return
+	}
+	if m := codexBuildRe.FindStringSubmatch(ua); m != nil && codexVersionRe.MatchString(m[1]) {
+		codexAppSeen.saw(m[1], m[2])
 	}
 	v := claudeSemverRE.FindString(h.Get("version"))
 	if v == "" {
@@ -341,7 +345,7 @@ func SawCodexClient(h http.Header) {
 	codexSeen.saw(v)
 }
 
-// ForgetCodexClientsForTest forgets the Codex version the gateway saw a
+// ForgetCodexClientsForTest forgets the Codex versions the gateway saw a
 // client say it was and the one it found installed, for a test that asks
 // what the pool says it is: both are kept for the process's life (the
 // installed one for ten minutes, read in whichever test's HOME asked
@@ -351,6 +355,7 @@ func ForgetCodexClientsForTest() {
 	codexSeen.Lock()
 	codexSeen.v = ""
 	codexSeen.Unlock()
+	codexAppSeen.forget()
 	codexVersionCache.Lock()
 	codexVersionCache.v, codexVersionCache.at = "", time.Time{}
 	codexVersionCache.Unlock()
@@ -762,7 +767,16 @@ func codexFetchSaved(ctx context.Context) {
 		codexSavedAsked.m[strings.ToLower(d.user)] = now
 	}
 	codexSavedAsked.Unlock()
-	for _, d := range ask {
+	for i, d := range ask {
+		if !spaceAsk(ctx, len(ask)) {
+			// out of time: those not asked are at the next fetch
+			codexSavedAsked.Lock()
+			for _, d := range ask[i:] {
+				delete(codexSavedAsked.m, strings.ToLower(d.user))
+			}
+			codexSavedAsked.Unlock()
+			return
+		}
 		user := d.user
 		sign := codexSign(func(ctx context.Context) (string, string, error) { return savedLoginToken(ctx, "codex", user) })
 		// through the account's own proxy, if it has one
@@ -850,7 +864,23 @@ func CodexNativeHidden() map[string]bool {
 	if !only && len(HiddenModels("codex")) == 0 && len(AgentsOff()) == 0 && bars == nil {
 		return nil
 	}
-	off := ModelOff("codex")
+	return codexNativeOut(ModelOff("codex"), bars)
+}
+
+// CodexNativeOff is CodexNativeHidden without what the user only left out
+// of Codex's own list: the account's slugs Codex's background work isn't
+// put on either (CodexBackgroundModels).
+func CodexNativeOff() map[string]bool {
+	off, bars := AgentsOff(), KeptFrom("codex")
+	if len(off) == 0 && bars == nil {
+		return nil
+	}
+	return codexNativeOut(func(id string) bool { return off[id] }, bars)
+}
+
+// codexNativeOut is the slugs of the ChatGPT accounts' own models that off
+// or bars leaves out.
+func codexNativeOut(off func(id string) bool, bars func(Entry) bool) map[string]bool {
 	out := map[string]bool{}
 	// read where catalogOf("codex") copies them from: it keeps every one
 	// of the accounts' own (CodexOwn) and no group is one, and its copy of
@@ -1209,6 +1239,7 @@ func codexListedIf(shown []Entry, find func(id string) (Group, []Member, bool), 
 	// named among all shown: the account's own, which the backend lists,
 	// are in Codex's picker beside these
 	labels := LabelsFor("codex", shown)
+	vendors := VendorLabels("codex", shown, labels)
 	seen := described()
 	s := settings.Load().ForAgent("codex")
 	if find == nil {
@@ -1228,7 +1259,10 @@ func codexListedIf(shown []Entry, find func(id string) (Group, []Member, bool), 
 		// with the kinds its source lists, audio among them, which
 		// codexcat says to a Codex that knows the word (codexcat.inputKinds)
 		inputs, _ := e.Modalities()
-		m := catalog.Model{ID: e.ID, Name: labels[i], Efforts: CodexEfforts(e), Images: e.Images || seen, InputModalities: inputs, Context: e.Context, AgentsV1: e.AgentsV1, AgentsV2: e.AgentsV2, Codex: e.Codex, Apart: apart[i], Note: e.Note, LevelsNamed: e.LevelsNamed}
+		m := catalog.Model{ID: e.ID, Name: vendors[i], Efforts: CodexEfforts(e), Images: e.Images || seen, InputModalities: inputs, Context: e.Context, AgentsV1: e.AgentsV1, AgentsV2: e.AgentsV2, Codex: e.Codex, Apart: apart[i], Note: e.Note, LevelsNamed: e.LevelsNamed}
+		if labels[i] != vendors[i] {
+			m.Shown = labels[i]
+		}
 		if e.Group != "" {
 			// the group's members, as the ids they are served under here:
 			// codexcat gives the group its members' instructions when they

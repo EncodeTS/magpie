@@ -765,7 +765,7 @@ func smallCandsOf(p provider.Provider, exposed []catalog.Model, keep func(catalo
 		if strings.HasPrefix(m.ID, provider.GroupPrefix) || strings.HasPrefix(m.ID, provider.AutoPrefix) || (p.Account != nil && strings.Contains(m.ID, "/")) {
 			continue
 		}
-		if sees, said := provider.ImageOverrideIn(s, p.ID, m.ID); !said || !sees {
+		if sees, said := provider.ImageOverrideIn(*s, p.ID, m.ID); !said || !sees {
 			l := strings.ToLower(m.ID)
 			if strings.ContainsAny(l, ":~") || slices.ContainsFunc([]string{"nano", "lite", "image", "audio", "tts", "embed", "free"}, func(w string) bool { return strings.Contains(l, w) }) {
 				continue
@@ -1660,12 +1660,14 @@ func (s *Server) searchRounds(ctx context.Context, q *Request, tool, fetchName s
 				// said before it
 				advised++
 				results[i], searches[i] = s.adviceRound(ctx, q, res.Parts[:at[i]], c, advised)
+				results[i] = lateMaskedResult(ctx, results[i])
 				continue
 			}
 			if c.Name == fetchName && fetchName != "" && fetchFn != nil {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
+					defer func() { results[i] = lateMaskedResult(ctx, results[i]) }()
 					results[i] = Part{Kind: ToolResult, CallID: c.ID}
 					if n > rounds {
 						results[i].Text, results[i].IsError = searchLimitNote, true
@@ -1696,6 +1698,9 @@ func (s *Server) searchRounds(ctx context.Context, q *Request, tool, fetchName s
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				// a model that searched has the values in what it says put
+				// back, and q's vendor was sent none of them
+				defer func() { results[i] = lateMaskedResult(ctx, results[i]) }()
 				results[i] = Part{Kind: ToolResult, CallID: c.ID}
 				if n > rounds {
 					results[i].Text, results[i].IsError = searchLimitNote, true

@@ -151,8 +151,13 @@ type KeyRest struct {
 	Probed bool `json:"probed,omitempty"`
 	// By: what set how long (gateway.Rest.By): "resets" or "retry-after"
 	// when the vendor named the time, "disabled" for an account its
-	// vendor disabled, out until the user acts
+	// vendor disabled, out until the user acts, "turned-away" for one xAI
+	// refuses request after request, "conversation" for one that doesn't
+	// rest but has a conversation held from it, which xAI refused
 	By string `json:"by,omitempty"`
+	// Conversations: how many are held from it, Until the first of them
+	// is sent to it again (gateway.Rest.Conversations)
+	Conversations int `json:"conversations,omitempty"`
 	// Vendor: who disabled it, for a "disabled" rest (gateway.Rest.Vendor)
 	Vendor string `json:"vendor,omitempty"`
 	// Model: the one model resting, the account still answering its
@@ -519,9 +524,10 @@ func AddKeys(id string, keys []string, proto Protocol) (added, had int, err erro
 }
 
 // keyReadsAtOnce is how many of one provider's keys have their balance,
-// plan or limits read from the vendor at once. Every key at once was a
-// thousand requests to one relay together for a provider of a thousand
-// keys (@NetRozee on X); other providers' keys are read beside them.
+// plan, limits or model list read from the vendor at once. Every key at
+// once was a thousand requests to one relay together for a provider of a
+// thousand keys (@NetRozee on X); other providers' keys are read beside
+// them.
 const keyReadsAtOnce = 8
 
 // keySlots is one read's slots, keyReadsAtOnce for each provider.

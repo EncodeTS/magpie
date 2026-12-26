@@ -66,7 +66,7 @@ func (s *Server) decideTries(g provider.Group, ms []provider.Member) ([]candidat
 	if len(ms) == 0 {
 		return nil, planned{}, nil
 	}
-	cs, pl := s.planGroup(g, ms, provider.Chat)
+	cs, pl := planGroupFor(g, ms, provider.Chat, planned{decides: true})
 	return cs, pl, ms
 }
 
@@ -108,9 +108,11 @@ func (s *Server) serveDecisionGroup(w http.ResponseWriter, r *http.Request, body
 		return
 	}
 	// a model a pause rule holds for now is out, as for a chat
-	ms, paused := provider.PausedOut(g, ms, ruleAgentOf(r), "", ruleClock())
+	ms, paused := provider.PausedOut(g, ms, ruleAgentOf(r), "", ruleClock(), amountUsed)
 	if len(ms) == 0 && len(paused) > 0 {
-		writeError(w, provider.Chat, http.StatusServiceUnavailable, pausedError(asked, paused))
+		st, msg, back := pausedRefusal(asked, paused, withKey(r.Context()), ruleClock())
+		retryAfterOn(w, back)
+		writeError(w, provider.Chat, st, msg)
 		return
 	}
 	// a request with audio asks only the members that read it (#7790)
@@ -120,7 +122,7 @@ func (s *Server) serveDecisionGroup(w http.ResponseWriter, r *http.Request, body
 	} else if audio {
 		ms = slices.DeleteFunc(slices.Clone(ms), func(m provider.Member) bool { return !(systemOneTarget{m.Provider, m.Model}).takesAudio() })
 		if len(ms) == 0 {
-			writeError(w, provider.Chat, http.StatusBadRequest, fmt.Sprintf("no decision model of the group %s can take audio: magpie's System One carries \"audio\" only to Google's decision models (gemini-decision-2, gemini-decision-1) and to another magpie. Add one to the group, or send the request without audio", g.Name))
+			writeError(w, provider.Chat, http.StatusBadRequest, fmt.Sprintf("no decision model of the group %s can take audio: magpie's System One carries \"audio\" only to Google's decision models (gemini-decision-2, gemini-decision-1), Cloudflare's Clef Omni and another magpie. Add one to the group, or send the request without audio", g.Name))
 			return
 		}
 	}
@@ -168,7 +170,7 @@ func (s *Server) serveDecisionGroup(w http.ResponseWriter, r *http.Request, body
 // out of quota was asked on every turn, the next never).
 func (s *Server) decideKeys(p provider.Provider, model string) ([]candidate, planned) {
 	p = p.Alone()
-	cs, pl := s.plan(p, model, provider.Chat)
+	cs, pl := s.planFor(p, model, provider.Chat, nil, planned{decides: true})
 	// an OpenAI key's gpt-6-luna is asked at OpenAI's Decisions API
 	// (askClassifierIn): each of its keys there
 	for i := range cs {
@@ -239,8 +241,15 @@ func (s *Server) serveDecideTries(w http.ResponseWriter, r *http.Request, body [
 		defer func() { noted(call.Provider, went) }()
 	}
 	var skipped []string
+	asker := &backAsker{}
+	defer asker.let()
 	for i, c := range cs {
 		last := i == len(cs)-1
+		if asker.take(c) != nil && !last {
+			// another request is asking whether it is back (back_ask.go)
+			skipped = append(skipped, c.label()+": "+backAskedSaid)
+			continue
+		}
 		at := time.Now()
 		went = c.model
 		var keyID, keyName string
@@ -366,13 +375,17 @@ func (s *Server) askDecisionGroup(wait time.Duration, who access.Identity, model
 		return verdict{}, false, nil
 	}
 	g = g.Live()
-	ms, _ = provider.PausedOut(g, ms, RouterAgent, "", ruleClock())
+	ms, _ = provider.PausedOut(g, ms, RouterAgent, "", ruleClock(), amountUsed)
 	cs, _, _ := s.decideTries(g, ms)
 	// held to the group's own accounts, if it is: no request carries a
 	// caller here to hold (heldByGroup); and to who's, the accounts the
 	// group asking holds its classifier to
 	cs = slices.DeleteFunc(cs, func(c candidate) bool { return groupHeld(c, []provider.Group{g}) != "" || !accountAllowed(who, c) })
+	cs, _, staysHere := notElsewhere(forElsewhere(context.Background(), who), cs, planned{})
 	cs = probeOne(cs) // of those resting, only the one back soonest (#1799)
+	if len(cs) == 0 && len(staysHere) > 0 {
+		return verdict{}, true, notForAsker{errors.New(provider.LocalFolderError(staysHere[0].p, model))}
+	}
 	if len(cs) == 0 {
 		return verdict{}, true, fmt.Errorf("no decision model of the group %s can be asked now", g.Name)
 	}
@@ -387,7 +400,11 @@ func (s *Server) askDecider(wait time.Duration, who access.Identity, p provider.
 	cs, _ := s.decideKeys(p, model)
 	// held to who's accounts: those the group asking holds it to
 	cs = slices.DeleteFunc(cs, func(c candidate) bool { return !accountAllowed(who, c) })
+	cs, _, staysHere := notElsewhere(forElsewhere(context.Background(), who), cs, planned{})
 	cs = probeOne(cs) // of those resting, only the one back soonest (#1799)
+	if len(cs) == 0 && len(staysHere) > 0 {
+		return verdict{}, notForAsker{errors.New(provider.LocalFolderError(staysHere[0].p, model))}
+	}
 	if len(cs) == 0 {
 		return verdict{}, fmt.Errorf("no key or account of %s may be asked %s now", p.Name, model)
 	}
@@ -456,11 +473,17 @@ func (s *Server) askDecideTries(wait time.Duration, who access.Identity, cs []ca
 	if who.Redact != "" {
 		base = access.WithIdentity(base, access.Identity{Redact: who.Redact})
 	}
+	base = forElsewhere(base, who)
 	ctx, cancel := context.WithTimeout(base, wait)
 	defer cancel()
-	for _, c := range cs {
+	asker := &backAsker{}
+	defer asker.let()
+	for i, c := range cs {
 		if ctx.Err() != nil {
 			break // the wait is spent: the rest are not asked, nor rested
+		}
+		if asker.take(c) != nil && i < len(cs)-1 {
+			continue // another request is asking whether it is back (back_ask.go)
 		}
 		if v, err = s.askJev(context.WithValue(ctx, decideSeat{}, c), wait, c.p, c.model, intents, prev, effort, text); err == nil {
 			servedCandidate(c, 0)

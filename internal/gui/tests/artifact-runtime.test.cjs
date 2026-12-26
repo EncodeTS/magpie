@@ -22,6 +22,7 @@ const http = require("node:http");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { overSockets } = require("./artifact-streams.cjs");
 
 const runtime = fs.readFileSync(path.resolve(__dirname, "../../artifact/runtime.js"), "utf8").replace(/\n+$/, "");
 const CSP = "sandbox allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads";
@@ -310,7 +311,7 @@ function fakeMagpie(t) {
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": CSP });
       return res.end(served(READ_ONLY, { api: "/a/ro/_api", token: "tok", caps: { artifact: { publish: false } }, viewer: { id: "u_0123456789abcdef01234567" }, version: 1, home: "/a/ro/" }));
     }
-    if (req.method === "GET" && url.pathname === "/a/list/_api/events") {
+    if (req.method === "GET" && (url.pathname === "/a/list/_api/events" || url.pathname === "/a/ro/_api/events")) {
       if (url.searchParams.get("t") !== "tok") return err(res, 403, "not_granted");
       res.writeHead(200, { "Content-Type": "text/event-stream", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store" });
       let hello = "retry: 2000\n: magpie\n\n";
@@ -390,6 +391,7 @@ function fakeMagpie(t) {
     res.end();
   });
   t.after(() => { for (const s of [...streams, ...list.streams]) s.destroy(); server.close(); });
+  overSockets(server);
   return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({
     base: `http://127.0.0.1:${server.address().port}`,
     calls,

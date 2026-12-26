@@ -14,6 +14,7 @@ const http = require("node:http");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { overSockets } = require("./artifact-streams.cjs");
 
 const dir = path.resolve(__dirname, "../../artifact");
 const runtime = fs.readFileSync(path.join(dir, "runtime.js"), "utf8").replace(/\n+$/, "");
@@ -85,6 +86,7 @@ async function fakeMagpie(t, lang, caps) {
     res.end();
   });
   t.after(() => { for (const s of streams) s.destroy(); server.close(); });
+  overSockets(server);
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   return { base: `http://127.0.0.1:${server.address().port}` };
 }
@@ -205,7 +207,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     assert.equal((await frame.evaluate(() => window.res)).code, "declined");
   });
 
-  const WORDS = { zh: ["保存“a.md”？", "保存", "取消"], "zh-TW": ["儲存「a.md」？", "儲存", "取消"], ja: ["「a.md」を保存しますか？", "保存", "キャンセル"], de: ["„a.md“ sichern?", "Sichern", "Abbrechen"] };
+  const WORDS = { zh: ["保存「a.md」？", "保存", "取消"], "zh-TW": ["儲存「a.md」？", "儲存", "取消"], ja: ["「a.md」を保存しますか？", "保存", "キャンセル"], de: ["„a.md“ sichern?", "Sichern", "Abbrechen"] };
   for (const [lang, [q, yes, no]] of Object.entries(WORDS)) {
     test(`the prompt speaks ${lang} (${engine})`, async (t) => {
       const { page, frame } = await open(t, engine, { lang });

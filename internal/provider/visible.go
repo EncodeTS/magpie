@@ -100,7 +100,7 @@ func ShownEntry(agent, id string) (Entry, bool) {
 		return Entry{}, false
 	}
 	st := heldSettings()
-	return forAgentLevels(agent, withFullWindows(st, agent, withAgentWindows(st, agent, []Entry{e})))[0], true
+	return forAgentLevels(agent, withFullWindows(*st, agent, withAgentWindows(*st, agent, []Entry{e})))[0], true
 }
 
 // ServedFor is ref as the gateway answers agent for it, whether or not the
@@ -122,7 +122,7 @@ func ServedFor(agent, ref string) (Entry, bool) {
 		return Entry{}, false
 	}
 	st := heldSettings()
-	return forAgentLevels(agent, withFullWindows(st, agent, withAgentWindows(st, agent, []Entry{e})))[0], true
+	return forAgentLevels(agent, withFullWindows(*st, agent, withAgentWindows(*st, agent, []Entry{e})))[0], true
 }
 
 // servedEntry is ServedFor before the agent's own windows and levels, for
@@ -169,7 +169,10 @@ func answeredEntry(agent, id string) (Entry, bool) {
 		return e, true
 	}
 	p, model, ok := Resolve(id)
-	if !ok || disabledNow()(p.ID, model) {
+	if !ok {
+		return Entry{}, false
+	}
+	if _, off := ModelDisabled(p, model); off {
 		return Entry{}, false
 	}
 	if _, _, off := Unticked(id); off {
@@ -187,7 +190,7 @@ func answeredEntry(agent, id string) (Entry, bool) {
 }
 
 // catalogEntry is the entry id of catalogOf(agent), found without a copy
-// of the catalog (catalogKeeping).
+// of the catalog.
 func catalogEntry(agent, id string) (Entry, bool) {
 	entries := providerEntries()
 	for _, e := range groupEntries(entries) {
@@ -195,22 +198,18 @@ func catalogEntry(agent, id string) (Entry, bool) {
 			return e, true
 		}
 	}
-	var keep func(Entry) bool
-	if strings.EqualFold(agent, "codex") {
-		keep = CodexOwn
-	}
-	var kept map[string][]string
-	for _, e := range entries {
-		if e.ID != id {
+	var l *listing
+	for i := range entries {
+		if entries[i].ID != id {
 			continue
 		}
-		if kept == nil {
-			// what the groups that list alone keep out, asked only once
-			// the model is found
-			kept = unlistedByGroups(entries)
+		if l == nil {
+			// what the lists leave out, asked only once the model is found
+			of := listingFor(agent, entries)
+			l = &of
 		}
-		if !e.Provider.Unlisted && len(kept[e.ID]) == 0 || keep != nil && keep(e) {
-			return e, true
+		if l.has(&entries[i]) {
+			return entries[i], true
 		}
 	}
 	return Entry{}, false
@@ -266,9 +265,9 @@ func catalogFor(agent string) (shown, hidden []Entry) {
 		}
 	}
 	// the windows the user set for this agent alone (settings.AgentContexts)
-	shown = withAgentWindows(heldSettings(), agent, shown)
+	shown = withAgentWindows(*heldSettings(), agent, shown)
 	// and, under Full window, the most each model takes
-	shown = withFullWindows(heldSettings(), agent, shown)
+	shown = withFullWindows(*heldSettings(), agent, shown)
 	return shown, append(hidden, KeptEntries(agent)...)
 }
 

@@ -19,6 +19,13 @@ import (
 // EngineCommand is the hidden subcommand of magpie's binary that is the engine.
 const EngineCommand = "skydive-engine"
 
+// OwnApp is the engine's own app in magpie.app's Contents, and its program
+// (./app, make app).
+const OwnApp = "Helpers/magpie Skydive.app/Contents/MacOS/magpie-skydive"
+
+// AppID is magpie.app's bundle identifier.
+const AppID = "com.yetone.magpie"
+
 // Reply is what the gateway answered a session's offer.
 type Reply struct {
 	Status  int
@@ -107,6 +114,8 @@ type Client struct {
 	// Through has magpie's own window let the pointer through, or take it
 	// again. It mustn't wait.
 	Through func(on bool)
+	// Loud shows how loud the user is heard, 0 to 1. It mustn't wait.
+	Loud func(level float64)
 
 	// Record is what happened, for a report of a problem.
 	Record record.Log
@@ -120,6 +129,7 @@ type Client struct {
 	changed chan struct{}
 	over    context.CancelFunc // ends what goes on beside a session
 	going   bool               // the user said to go on past usagePause
+	pausing bool               // a pause for that is on its way, and not shown yet
 	reading *float64           // what used was before the session was asked for
 	early   []Order            // a session's orders until its offer, for afresh
 	heard   int                // the notes of the process so far
@@ -189,6 +199,14 @@ func (c *Client) do(o Order) error {
 	case "resume", "text", "voice":
 		if c.view.State == Paused && c.view.Reason == "usage" {
 			c.going = true
+		}
+	}
+	if c.pausing { // the user hasn't seen it, so what they do doesn't call it off
+		switch o.Do {
+		case "text":
+			o.Reason = "usage"
+		case "voice":
+			defer c.order(Order{Do: "pause", Reason: "usage"})
 		}
 	}
 	if o.Do == "text" {
@@ -472,7 +490,7 @@ func (c *Client) read(p *Process) {
 // beside one connected ahead goes on: it is likely this one, and another
 // brings an offer of its own.
 func (c *Client) session() {
-	c.going = false
+	c.going, c.pausing = false, false
 	v := &c.view
 	was := *v
 	*v = View{Seq: v.Seq, State: Connecting, Used: -1, Displays: v.Displays, Grants: v.Grants}
@@ -527,6 +545,12 @@ func (c *Client) note(p *Process, n Note) {
 		c.lets(n.On)
 		return
 	}
+	if n.Note == "loud" { // nor this
+		if c.Loud != nil {
+			c.Loud(n.Level)
+		}
+		return
+	}
 	c.heard++
 	v := &c.view
 	c.noted(n)
@@ -560,6 +584,9 @@ func (c *Client) note(p *Process, n Note) {
 		}
 		if n.State == Working {
 			c.begun = true
+		}
+		if n.State == Paused || n.State == Ended {
+			c.pausing = false
 		}
 		if n.State == Ready && v.State != Ready {
 			c.rested = time.Now()
@@ -669,6 +696,7 @@ func (c *Client) take(used float64) {
 		v.Notice = n
 	}
 	if used >= usagePause && !c.going && v.State != Paused {
+		c.pausing = true
 		c.order(Order{Do: "pause", Reason: "usage"})
 	}
 	if was != used {

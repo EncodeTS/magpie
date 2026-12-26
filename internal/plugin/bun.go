@@ -26,8 +26,10 @@ import (
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/libc"
 	"github.com/yetone/magpie/internal/netproxy"
+	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/source"
 	"github.com/yetone/magpie/internal/stall"
+	"github.com/yetone/magpie/internal/update"
 )
 
 // BunVersion is the Bun magpie downloads to run plugins with the first
@@ -275,6 +277,29 @@ func HasBun() bool {
 	return haveBun(inUseLocked())
 }
 
+// bunOutgrown is whether the Buns magpie downloaded here are all older
+// than it runs now: a magpie update raised BunVersion past them, and
+// nothing has downloaded the new one yet. HasBun is false then too, but
+// unlike on a machine that never had a Bun, plugins ran here before the
+// update, so the one that replaces theirs is downloaded without asking.
+func bunOutgrown() bool {
+	if os.Getenv("MAGPIE_BUN") != "" {
+		return false
+	}
+	bunMu.Lock()
+	defer bunMu.Unlock()
+	if haveBun(inUseLocked()) {
+		return false
+	}
+	es, _ := os.ReadDir(bunRoot())
+	for _, e := range es {
+		if v := e.Name(); e.IsDir() && bunVersionRe.MatchString(v) && update.Newer(BunVersion, v) && haveBun(v) {
+			return true
+		}
+	}
+	return false
+}
+
 func downloadBun(ctx context.Context, version, exe string) error {
 	target, err := bunTarget()
 	if err != nil {
@@ -445,6 +470,7 @@ func getURLOnce(ctx context.Context, url string, limit int64, mirror bool, to io
 // where bun wouldn't find it itself (registryEnv): one set in magpie, the
 // login shell's, or npm's registry in China with the 「国内镜像」 switch on
 // (its packages are npm's own, checked against the integrity npm gave).
+// One that downloads gives up on a server that says nothing (silenceEnv).
 var bunCommand = func(ctx context.Context, bun, dir string, args ...string) *exec.Cmd {
 	cmd := command(ctx, bun, args...)
 	cmd.Dir = dir
@@ -454,6 +480,11 @@ var bunCommand = func(ctx context.Context, bun, dir string, args ...string) *exe
 	e := dlEnv()
 	if len(args) > 0 && args[0] == "run" {
 		e = env()
+	} else {
+		e = append(e, silenceEnv(e)...)
+		// one stopped takes the git clone it runs with it, and what that
+		// had of the repository
+		proc.EndWithChildren(cmd, dropClones)
 	}
 	cmd.Env = append(netproxy.EnvForBun(e), "BUN_INSTALL_CACHE_DIR="+installCacheDir())
 	cmd.Env = append(cmd.Env, caEnv(cmd.Env, dir)...)

@@ -36,6 +36,7 @@ import (
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/steady"
+	"github.com/yetone/magpie/internal/termsafe"
 )
 
 // Protocol is a wire API magpie can speak to an upstream.
@@ -55,6 +56,11 @@ var Protocols = []Protocol{Chat, Responses, Anthropic}
 type Provider struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
+	// DisplayName is the user's own name for a subscription in the lists,
+	// where its vendor's Name would be (display_name.go); empty is the
+	// vendor's. ShownAs is it while it is shown, set in All: see Shown.
+	DisplayName string `json:"displayName,omitempty"`
+	ShownAs     string `json:"-"`
 	// Was are ids the provider had before it was renamed (see Rename):
 	// a model still picked by one of them reaches it.
 	Was []string `json:"was,omitempty"`
@@ -668,9 +674,9 @@ type Provider struct {
 	// HTTP1 has magpie speak HTTP/1.1 to the provider's own hosts, never
 	// HTTP/2 (kepner_53726 on Discord: a company gateway whose HTTP/2
 	// connections broke mid-reply with "tls: bad record MAC" while
-	// HTTP/1.1 to it held). A provider the user added and Remote magpie
-	// take it (TakesHTTP1), for the hosts of their own base URLs
-	// (UncheckedHosts); see Via.
+	// HTTP/1.1 to it held). A provider the user added, a preset vendor's
+	// and Remote magpie take it (TakesHTTP1), for the hosts of their own
+	// base URLs (UncheckedHosts); see Via.
 	HTTP1 bool `json:"http1,omitempty"`
 
 	// ClientCert and ClientKey are the PEM files of a client certificate
@@ -1006,7 +1012,7 @@ type Provider struct {
 	Delisted []string `json:"delisted,omitempty"`
 	// DelistedAt is when the list left out the last pick still in Models,
 	// so that every pick is in Delisted: none is served until then and
-	// pickWait after it (waitsForPicks), and the list is served as if none
+	// picksWait after it (waitsForPicks), and the list is served as if none
 	// were picked from then on. A vendor takes a model off for good too:
 	// WorkBuddy AI's free deepseek-v4.1-flash, a Free plan account's one
 	// pick, left its list for hy3, and the account was served none
@@ -1034,6 +1040,12 @@ type Provider struct {
 	// it serves only through the routing groups it is in, and by its
 	// "provider/model" ids.
 	Unlisted bool `json:"unlisted,omitempty"`
+	// HideGrouped is the choice between that and every model listed: a model
+	// leaves an agent's list only while a routing group in that same list
+	// goes to it, and comes back when none does (T_t__biu on X: A and B in
+	// groups over several providers, C, which one provider has, still
+	// picked by itself). See grouped.go. Unlisted wins over it.
+	HideGrouped bool `json:"hideGrouped,omitempty"`
 	// HiddenDrawers are the provider's image models the user unticked in
 	// its editor (321sssrt on X: an OpenAI key lists a dozen): left out of
 	// every list one is picked from (Settings › Models › Images, another magpie's
@@ -1390,7 +1402,7 @@ func sharedAll() []Provider {
 	// each account, settings.json was parsed for every account of every
 	// model's price (agent.magpieModels, the GUI's drift every 15s and dsh's
 	// round every 30s), most of an idle magpie's CPU (xsw on Discord)
-	off := lazy.Value(func() bool { return settings.AccountDiscoveryOffIn(heldSettings()) })
+	off := lazy.Value(func() bool { return settings.AccountDiscoveryOffIn(*heldSettings()) })
 	for i, p := range held {
 		if p.Account != nil && off() && !p.publicAccount() {
 			out := held[:i:i] // the first append copies
@@ -1538,6 +1550,7 @@ func allProviders() []Provider {
 		// once, before the next write keeps it so (key_off_until.go)
 		wakeKeysDue(out, offClock())
 	}
+	keyed := len(out)
 	for _, a := range Accounts() {
 		if _, taken := find(out, a.ID); taken || picks[a.ID].Hidden {
 			continue
@@ -1559,6 +1572,7 @@ func allProviders() []Provider {
 		// (provider_off_until.go)
 		wakeProvidersDue(out, offClock())
 	}
+	showDisplayNames(out, out[keyed:])
 	return ordered(out, own.order)
 }
 
@@ -1621,7 +1635,9 @@ func ownOf(f file) (own []Provider, picks map[string]Provider) {
 // the provider keeps the same settings (#1899: a second WorkBuddy AI
 // account queued 62s with the wait set to 1s).
 func withPicks(a, pk Provider) Provider {
-	return accountSettings(a, pk)
+	a = accountSettings(a, pk)
+	a.ShownAs = pk.ShownAs // set when pk is one of All
+	return a
 }
 
 // accountSettings is a with every setting a signed-in account keeps in
@@ -1633,8 +1649,9 @@ func withPicks(a, pk Provider) Provider {
 // back but never written, and its rests out of quota and after failures
 // written but never read back.
 func accountSettings(a, pk Provider) Provider {
+	a.DisplayName = pk.DisplayName
 	a.PickedFrom, a.Delisted, a.DelistedAt, a.ByHand = pk.PickedFrom, pk.Delisted, pk.DelistedAt, pk.ByHand
-	a.Models, a.Unlisted, a.Off, a.Fallback, a.Routing, a.Affinity, a.KeepLogin, a.KeepLoginAs, a.Contexts, a.Family = pk.Models, pk.Unlisted, pk.Off, pk.Fallback, pk.Routing, pk.Affinity, pk.KeepLogin, pk.KeepLoginAs, pk.Contexts, pk.Family
+	a.Models, a.Unlisted, a.HideGrouped, a.Off, a.Fallback, a.Routing, a.Affinity, a.KeepLogin, a.KeepLoginAs, a.Contexts, a.Family = pk.Models, pk.Unlisted, pk.HideGrouped, pk.Off, pk.Fallback, pk.Routing, pk.Affinity, pk.KeepLogin, pk.KeepLoginAs, pk.Contexts, pk.Family
 	a.OffUntil = pk.OffUntil // a timed stop (provider_off_until.go)
 	a.SwitchOnly, a.RestartApp, a.AutoSwitch, a.AutoSwitchSet = pk.SwitchOnly, pk.RestartApp, pk.AutoSwitch, pk.AutoSwitchSet
 	a.PiAutoSwitch, a.PiPool = pk.PiAutoSwitch, slices.Clone(pk.PiPool)
@@ -1708,6 +1725,9 @@ func accountSettings(a, pk Provider) Provider {
 	a.ReplyHeaders = pk.ReplyHeaders
 	// and the headers of the agent's requests passed on
 	a.PassHeaders = pk.PassHeaders
+	// and whether sync keeps it on this computer: dropped here, Only on
+	// this device did nothing for a subscription and never said so (#7229)
+	a.ThisDevice = pk.ThisDevice
 	return a
 }
 
@@ -1963,8 +1983,14 @@ func save(p Provider, picked bool, stamps stampMode) error {
 		if p.ID == "kiro" {
 			key = p.Key
 		}
+		name, err := displayNameFor(p.ID, p.DisplayName)
+		if err != nil {
+			return err
+		}
+		p.DisplayName = name
 		p = accountSettings(Provider{ID: p.ID, Key: key, Hidden: hiddenAccount(p.ID), Quiet: quietAccount(p.ID), Tucked: tuckedAccount(p.ID)}, p)
 	} else {
+		p.DisplayName = ""               // its Name is the user's own
 		p.AccountProxies = keyProxies(p) // a provider of keys proxies each key apart
 		if subscriptionID(p.ID) && !stored(p.ID) {
 			// taken, it would hide that subscription once signed in
@@ -1997,7 +2023,7 @@ func save(p Provider, picked bool, stamps stampMode) error {
 			return err
 		}
 		if p.HTTP1 && !p.TakesHTTP1() {
-			return fmt.Errorf("%s: only a provider you added with your own base URL or Remote magpie can be held to HTTP/1.1", p.Name)
+			return fmt.Errorf("%s: a subscription, a plugin's provider and Vertex AI can't be held to HTTP/1.1", p.Name)
 		}
 		if v := strings.TrimSpace(p.ServerPin); v != "" {
 			if p.ServerPin = netproxy.NormalPin(v); p.ServerPin == "" {
@@ -2036,9 +2062,13 @@ func save(p Provider, picked bool, stamps stampMode) error {
 	i := slices.IndexFunc(f.Providers, func(q Provider) bool { return q.ID == p.ID })
 	var was *Provider
 	var hadCards []string // its keys' cards, before f.Providers[i] is p
+	// its keys or accounts are routed another way now: from none chosen
+	// for a subscription not stored until this save
+	rerouted := p.Routing != ""
 	if i >= 0 {
 		was = &f.Providers[i]
 		hadCards = keyCardsSaved(*was)
+		rerouted = was.Routing != p.Routing
 	}
 	if picked {
 		p.Models = unusableKept(p, was)
@@ -2076,6 +2106,12 @@ func save(p Provider, picked bool, stamps stampMode) error {
 	if err := store(f); err != nil {
 		return err
 	}
+	if rerouted {
+		// a way the user just chose counts at a conversation's next turn,
+		// as an order of the accounts they chose does, instead of leaving
+		// it on the account the old way gave it (#6718)
+		NoteReordered(p.ID)
+	}
 	if was != nil && !slices.Equal(hadCards, keyCardsSaved(p)) {
 		// its keys' plan and balance cards are read again in full next
 		// (an edited provider's balances are), not merged into the ones
@@ -2107,9 +2143,10 @@ func sameStored(a, b Provider) bool {
 // delistedWith is what p.Delisted is saved as: what was set aside before,
 // as an editor sends none and couldn't show them to unpick, less what p
 // picks again; none after Select none, or the vendor's list picked in
-// place of picks (no picks saved over some).
+// place of picks (no picks saved over some, or those set aside given up,
+// DropAway), Best in family and Free only too.
 func delistedWith(p Provider, was *Provider) []string {
-	if p.ServesNone() || len(p.Models) == 0 && was != nil && len(was.Models) > 0 {
+	if p.ServesNone() || len(p.Models) == 0 && (p.BestInFamily || p.FreeOnly || was != nil && len(was.Models) > 0) {
 		return nil
 	}
 	d := p.Delisted
@@ -2260,6 +2297,9 @@ func delistedAtWith(p Provider, was *Provider) time.Time {
 // when the picks were saved before are kept too: a model the user saw and
 // left unpicked isn't new when the list that left it out for a while has it
 // again (an Our Free Model channel not read yet when the picks were saved).
+// So is one left unpicked before when the same picks are saved again: an
+// editor's Save of a new name, made while a relay lists less, says nothing
+// of it (33333 on Discord).
 // A list short of no pick is taken as it is: what it left out and lists
 // again later is new (TestClaudePicksOfEveryModelTakeOnesListedSince). A
 // provider of keys saved before PickedFrom was kept is given it at its next
@@ -2291,9 +2331,11 @@ func listedWith(p Provider, was *Provider, picked bool) []string {
 		// no list read now says nothing of what the user saw
 		return was.PickedFrom
 	}
-	if was != nil && len(ids) > 0 && len(delistedWith(p, was)) > 0 {
+	if was != nil && len(ids) > 0 {
+		short := len(delistedWith(p, was)) > 0
 		for _, id := range was.PickedFrom {
-			if !slices.Contains(ids, id) {
+			left := same && !slices.Contains(was.Models, id) && !slices.Contains(was.Delisted, id)
+			if (short || left) && !slices.Contains(ids, id) {
 				ids = append(ids, id)
 			}
 		}
@@ -2415,7 +2457,8 @@ func AddCopy(p Provider, from string) (string, error) {
 	// "Only through routing groups" (Unlisted) is not from's: the copy is
 	// in none of the user's routing groups, so kept for them no agent's
 	// list had it (Sec_211 on X: "0-onaiproxy 副本" was missing
-	// from Codex's list with its original). Its own editor ticks it again.
+	// from Codex's list with its original). Nor is HideGrouped, so a copy
+	// starts with every model listed. Its own editor sets it again.
 	if p.HiddenDrawers == nil {
 		p.HiddenDrawers = slices.Clone(src.HiddenDrawers)
 	}
@@ -2826,7 +2869,7 @@ func hasHost(u string) bool {
 
 func normalize(p Provider) Provider {
 	p.ID = strings.ToLower(strings.TrimSpace(p.ID))
-	p.Name = strings.TrimSpace(p.Name)
+	p.Name = termsafe.Line(p.Name)
 	if p.Patience < 0 {
 		p.Patience = PatienceOff
 	}
@@ -2964,6 +3007,8 @@ func normalize(p Provider) Provider {
 			p.Decide = pr.Decide
 		}
 	}
+	// a Workers AI one saved while it had its decision models alone
+	p.cloudflareSaved()
 	// an oMLX, MLX-Serve, Ollama or llama.cpp provider saved before its preset had
 	// System One (#1641; Nanka on Discord) asks it where its chat
 	// completions are, at whatever address it was given

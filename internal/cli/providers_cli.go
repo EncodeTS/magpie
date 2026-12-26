@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"log"
 	"maps"
@@ -31,6 +30,7 @@ import (
 	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/stats"
 	"github.com/yetone/magpie/internal/termsafe"
+	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
 )
 
 var amber = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#B45309", Dark: "#F2B544"})
@@ -235,7 +235,10 @@ const providerUsage = `usage:
                                           how many times a failed request is asked again, at which status
                                           codes (429, 500-599), and which go to the agent at once; default:
                                           as in Settings (#10287)
-  magpie provider listed <id> yes|no      no: its models serve only through routing groups, not in the list
+  magpie provider listed <id> [yes|no|ungrouped]
+                                          no: its models serve only through routing groups, not in the list;
+                                          ungrouped: one leaves an agent's list only while a routing group in
+                                          that list has it (default: yes; without a value, how it is now)
   magpie provider this-device <id> yes|no
                                           yes: kept on this computer; sync neither sends it out nor lets
                                           another computer's copy replace or remove it
@@ -410,7 +413,7 @@ func providers() error {
 	var rows []row
 	w := [5]int{}
 	for _, p := range all {
-		r := row{name: bold.Render(p.Name), id: muted.Render(p.ID), host: p.Host()}
+		r := row{name: bold.Render(p.Shown()), id: muted.Render(p.ID), host: p.Host()}
 		if p.Preset == "" && p.Account == nil {
 			r.name += " " + faint.Render("custom")
 		}
@@ -566,7 +569,7 @@ func models(args []string) error {
 	off := provider.AgentsOff()
 	last := ""
 	for _, e := range entries {
-		head, name := e.Provider.ID, e.Provider.Name
+		head, name := e.Provider.ID, e.Provider.Shown()
 		if e.Group != "" {
 			head, name = provider.GroupPrefix, "Routing groups"
 		}
@@ -619,7 +622,9 @@ func notExposed(p provider.Provider) ([]string, string) {
 		}
 	}
 	why := "not picked"
-	if !p.Picking() && p.BestInFamily {
+	if away := p.PicksAway(); len(away) > 0 {
+		why = "only " + listSome(away, 6) + " picked, not in its list now"
+	} else if !p.Picking() && p.BestInFamily {
 		why = "best in family: an older one of its family"
 		// a family past the first 48 is left out whole (#9871,
 		// provider's bestMany)
@@ -931,22 +936,32 @@ func providerCmd(args []string) error {
 		return retriesCmd(rest)
 	case "listed":
 		// no: the provider's models leave the list agents see and serve
-		// only through the routing groups they are in
-		if len(rest) != 2 || (rest[1] != "yes" && rest[1] != "no") {
-			return fmt.Errorf("magpie provider listed <id> yes|no")
+		// only through the routing groups they are in; ungrouped: only those
+		// in a group the list has do (#2105)
+		if len(rest) != 1 && (len(rest) != 2 || !slices.Contains([]string{"yes", "no", "ungrouped"}, rest[1])) {
+			return fmt.Errorf("magpie provider listed <id> yes|no|ungrouped")
 		}
 		p, err := provider.Find(rest[0])
 		if err != nil {
 			return err
 		}
-		p.Unlisted = rest[1] == "no"
-		if err := provider.Save(*p); err != nil {
-			return err
+		if len(rest) == 2 {
+			p.Unlisted, p.HideGrouped = rest[1] == "no", rest[1] == "ungrouped"
+			if err := provider.Save(*p); err != nil {
+				return err
+			}
 		}
-		if p.Unlisted {
-			fmt.Println(green.Render("✓"), p.Name, muted.Render("serves only through routing groups"))
+		said := "its models are listed"
+		switch {
+		case p.Unlisted:
+			said = "serves only through routing groups"
+		case p.HideGrouped:
+			said = "its models are listed, but for those a listed routing group has"
+		}
+		if len(rest) == 1 {
+			fmt.Println(p.Name, "·", said)
 		} else {
-			fmt.Println(green.Render("✓"), p.Name, muted.Render("its models are listed"))
+			fmt.Println(green.Render("✓"), p.Name, muted.Render(said))
 		}
 		return nil
 	case "this-device":
@@ -1071,6 +1086,9 @@ func providerCmd(args []string) error {
 			}
 			groupsByModel := routingGroupsByModel(p.ID)
 			p.Models, p.NoModels, p.BestInFamily, p.FreeOnly = picks, none, best, free
+			if len(picks) == 0 {
+				p.DropAway() // all asks for the list, not for the picks it lacks now
+			}
 			p.ByHand = append(p.ByHand, namedPicks(p.ID, picks, rest[1:])...)
 			if err := provider.Save(*p); err != nil {
 				return err
@@ -1084,6 +1102,7 @@ func providerCmd(args []string) error {
 		ctx, cancel := context.WithTimeout(plugin.UserRefresh(context.Background()), 30*time.Second)
 		defer cancel()
 		before, had := p.ListedIDs()
+		ctx, keys := provider.CountKeysRead(ctx)
 		ms, dropped, taken, err := p.RefetchTaking(ctx)
 		if err != nil {
 			// a Remote magpie not connected to: what to check there
@@ -1097,6 +1116,9 @@ func providerCmd(args []string) error {
 			}
 		}
 		fmt.Println(said...)
+		if keys.Unread > 0 {
+			fmt.Println(amber.Render("!"), keysUnread(keys.Unread, keys.Keys, keys.Err))
+		}
 		if len(taken) > 0 {
 			fmt.Println(green.Render("+"), "newly listed, taken by its auto-include rules:", strings.Join(taken, ", "))
 		}
@@ -1290,7 +1312,7 @@ func showProviderAsking(p provider.Provider, ask bool) error {
 			fmt.Printf("  %s %s\n", muted.Render(pad(k, 10)), termsafe.Frame(v))
 		}
 	}
-	name := bold.Render(p.Name) + muted.Render("  "+p.ID)
+	name := bold.Render(p.Shown()) + muted.Render("  "+p.ID)
 	if p.Preset == "" && p.Account == nil {
 		name += faint.Render("  custom")
 	}
@@ -1556,7 +1578,13 @@ func applyPairs(p *provider.Provider, pairs []string) error {
 		case "id":
 			p.ID = v
 		case "name":
-			p.Name = v
+			// a subscription keeps its vendor's name beside the one it is
+			// shown under
+			if p.Account != nil {
+				p.DisplayName = v
+			} else {
+				p.Name = v
+			}
 		case "url", "chat", "openai":
 			p.Chat = v
 		case "responses":
@@ -1642,7 +1670,9 @@ func applyPairs(p *provider.Provider, pairs []string) error {
 		case "catalog":
 			p.Catalog = v
 		case "models":
-			p.Models = splitIDs(v, nil)
+			if p.Models = splitIDs(v, nil); len(p.Models) == 0 {
+				p.DropAway()
+			}
 			p.ByHand = append(p.ByHand, p.Models...) // named here, listed or not
 		case "website":
 			p.Website = v
@@ -2312,6 +2342,12 @@ func ago(t time.Time) string {
 	}
 }
 
+// keysUnread says how many of a provider's keys a fetch of its list didn't
+// read, and why: those keep the models they had (#9997).
+func keysUnread(n, of int, err error) string {
+	return fmt.Sprintf("%d of %d keys not read, which keep the models they had: %s", n, of, termsafe.Text(err.Error()))
+}
+
 // refreshLive is `magpie sync`: models.dev's catalog, then the model list
 // of every ready provider not switched off (provider.RefreshAll). A list
 // that changed says how, as `magpie provider <id> models` does, and one
@@ -2324,7 +2360,9 @@ func refreshLive(ctx context.Context) error {
 	}
 	var names []string
 	for _, l := range lists {
-		if l.Err != nil {
+		if l.Unread > 0 {
+			fmt.Fprintf(os.Stderr, "%s %s: %s\n", amber.Render("!"), l.ID, keysUnread(l.Unread, l.Keys, l.Err))
+		} else if l.Err != nil {
 			fmt.Fprintf(os.Stderr, "%s %s: its list wasn't read: %v\n", amber.Render("!"), l.ID, termsafe.Text(l.Err.Error()))
 			continue
 		}

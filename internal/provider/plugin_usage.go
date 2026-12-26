@@ -191,6 +191,20 @@ const errUsageWithheld = "magpie doesn't read this provider's usage"
 // signInGone is a plugin's usage saying the account's sign-in is gone.
 var signInGone = lazyre.New(`(?i)sign-in has (expired|lapsed)|sign in again`)
 
+// readsLessTimed are the plugins that ask their vendor for less on a read
+// magpie makes by itself (plugin.AccountUsageTimed). Only they are told
+// which reads those are: a refresh reads their accounts again though one
+// was read by itself within the minute (cachedLoginReading), and another
+// plugin's vendor would be asked twice for the same.
+var readsLessTimed = map[string]bool{"workbuddy": true, "workbuddy-ai": true}
+
+// ownTimedRead is whether a read of l made with ctx is magpie's own, of a
+// plugin in readsLessTimed: the user didn't ask for it (Asked).
+func ownTimedRead(ctx context.Context, l Login) bool {
+	id, ok := strings.CutPrefix(l.Agent, "plugin:")
+	return ok && readsLessTimed[id] && !wasAsked(ctx)
+}
+
 // pluginLoginQuota is the allowance of one of a plugin provider's
 // accounts, l.Agent being "plugin:" and its id.
 func pluginLoginQuota(ctx context.Context, l Login) SubscriptionQuota {
@@ -249,6 +263,8 @@ func pluginLoginQuota(ctx context.Context, l Login) SubscriptionQuota {
 		read = plugin.AccountUsageCmdOnly
 	case printOnly:
 		read = plugin.AccountUsagePrintOnly
+	case ownTimedRead(ctx, l):
+		read = plugin.AccountUsageTimed
 	}
 	u, err := read(ctx, pp.ID, key)
 	if err != nil {
@@ -508,8 +524,8 @@ func bareID(id string) (string, bool) {
 // pluginUsageFetches are a card's fetch for each plugin account that
 // tells its allowance, but those placed already where their built-in's
 // cards were.
-func pluginUsageFetches(via func(string) context.Context, hidden, placed map[string]bool) []func() SubscriptionQuota {
-	var out []func() SubscriptionQuota
+func pluginUsageFetches(via func(string) context.Context, hidden, placed map[string]bool) []cardFetch {
+	var out []cardFetch
 	for _, pp := range plugin.Cached() {
 		id := PluginID(pp.ID)
 		if hidden[id] || placed[pp.ID] {
@@ -525,7 +541,7 @@ func pluginUsageFetches(via func(string) context.Context, hidden, placed map[str
 }
 
 // pluginUsageFetchesOf are the cards of the plugin provider id.
-func pluginUsageFetchesOf(via func(string) context.Context, id string) []func() SubscriptionQuota {
+func pluginUsageFetchesOf(via func(string) context.Context, id string) []cardFetch {
 	for _, pp := range plugin.Cached() {
 		if pp.ID == id {
 			return perLogin(via(id), pluginUsageLogins(pp), pluginCardFace(pp))

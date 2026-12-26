@@ -128,7 +128,15 @@ func ParseCommand(raw json.RawMessage) (Command, error) {
 	}
 	switch c.Kind() {
 	case "release", "hold":
-		if c.Character != "" || c.Key != "" && c.Button != "" {
+		// a character's key can be held as one with a name can: ChatGPT's
+		// model holds 1, W or A by "character"
+		n := 0
+		for _, s := range []string{c.Key, c.Character, c.Button} {
+			if s != "" {
+				n++
+			}
+		}
+		if n > 1 {
 			return c, &CommandError{Code: "ambiguous_key_change"}
 		}
 	case "press", "key":
@@ -188,6 +196,7 @@ type Event struct {
 	Code     string // of an error
 	Message  string
 	Label    string // of computer.label.updated
+	Text     string // of what was heard
 	SafetyID string // of computer.safety.*
 	Outcome  string // of computer.safety.finished
 	Why      string // of computer.safety.finished: the check's own words
@@ -261,6 +270,10 @@ func ParseEvent(raw []byte) (Event, error) {
 		if e.Label = str(v.Label); e.Label == "" {
 			e.Label = str(v.Text)
 		}
+	case turn.HeardEvent:
+		e.Text = str(v.Text)
+	case turn.UnheardEvent:
+		e.Message = str(v.Message)
 	case "computer.safety.finished":
 		if e.Outcome = str(v.Outcome); e.Outcome == "" {
 			e.Outcome = str(v.Status)
@@ -417,6 +430,8 @@ type Offer struct {
 	SDP     string
 	// Inspect says that the screen can be shown closer.
 	Inspect bool
+	// Speech is told to a model of the user's others.
+	Speech turn.Speech
 }
 
 // Body is the signalling request's.
@@ -433,7 +448,7 @@ func (o Offer) Body() []byte {
 	}
 	computer := map[string]any{
 		"platform":           "macos",
-		"reasoning_effort":   "low",
+		"reasoning_effort":   "xhigh", // as its own app asks
 		"command_extensions": []string{"hangup"},
 		"drawing":            map[string]any{"supported": list(o.Drawing)},
 		"previews":           []string{},
@@ -449,6 +464,9 @@ func (o Offer) Body() []byte {
 		computer["inspect"] = true
 	}
 	session := map[string]any{"type": "skydive", "model": model, "computer": computer}
+	if turn.ByStills(model) && (o.Speech.Language != "" || len(o.Speech.Known) > 0) {
+		session[turn.SpeechKey] = o.Speech
+	}
 	if c := CutText(strings.TrimSpace(o.Context), MaxContext); c != "" {
 		session["context"] = c
 	}

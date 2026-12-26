@@ -15,7 +15,7 @@ import "./acctfind.js";
 (() => {
   const GROUPS = [
     ["Routing", ["Routing", "Rate limited", "Stays", "Resets", "Warm up", "Check in", "Claude Code", "Fallback", "Rests", "Errors", "Streaming"]],
-    ["Models", ["Thinking", "Context window", "Max output", "Compaction", "Compact at", "Images", "Image size", "Web search"]],
+    ["Models", ["Display name", "Thinking", "Context window", "Max output", "Compaction", "Compact at", "Images", "Image size", "Web search"]],
     ["Limits and cost", ["Service tier", "Requests at once", "Accounts at once", "Requests per minute", "Queue size", "Gateway keys", "Price rate", "Top-up rate", "Free for me", "Billing", "Rate windows", "Account balance", "Balance URL", "Balance field"]],
     ["Connection", ["Access key ID", "Headers", "Extra body", "Reply headers", "Request headers to pass", "Proxy", "Upstream", "Key header", "User-Agent", "Codex client", "Masking", "Certificate", "HTTP version", "WebSocket", "Agents"]],
   ];
@@ -45,7 +45,7 @@ import "./acctfind.js";
     const heads = used.size > 1;
     for (const [i, [name]] of GROUPS.entries()) {
       if (!used.has(i)) continue;
-      if (heads) box.append(el("div", "adv-head", t(name)));
+      if (heads) box.append(tEl("div", "adv-head", t(name)));
       for (const r of rows) if (r.group === i) box.append(...r.nodes);
     }
   };

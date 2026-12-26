@@ -171,7 +171,7 @@ func callerKeyRoutes(mux *http.ServeMux) {
 				out = append(out, keyModelJSON{ID: provider.GroupPrefix + e.Group, Name: cmp.Or(e.Name, e.Group), Group: true, Icons: e.Icons})
 				continue
 			}
-			out = append(out, keyModelJSON{ID: e.Provider.ID + "/" + e.Model, Name: cmp.Or(e.Name, e.Model), Provider: e.Provider.ID, ProviderName: cmp.Or(e.Provider.Name, e.Provider.ID), Icon: e.Provider.Icon})
+			out = append(out, keyModelJSON{ID: e.Provider.ID + "/" + e.Model, Name: cmp.Or(e.Name, e.Model), Provider: e.Provider.ID, ProviderName: cmp.Or(e.Provider.Shown(), e.Provider.ID), Icon: e.Provider.Icon})
 		}
 		// the decision groups, after the chat groups: Catalog keeps them
 		// out as no agent chats with one, but the gateway gives a key
@@ -217,17 +217,17 @@ func callerKeyRoutes(mux *http.ServeMux) {
 			groupsEnd++
 		}
 		// the models a routing group listing alone keeps out of the lists,
-		// each after its provider's: a key not given the group is listed
+		// or their provider leaves to their groups (HideGrouped), each after its provider's: a key not given the group is listed
 		// those it may use (the gateway's keyListed), so the picker offers
 		// them to pick one at a time too (luckymanjc on Discord: Codex
 		// offered GPT-6-Luna alone)
-		for _, s := range provider.GroupStandIns() {
+		for _, s := range provider.GroupStandIns("") {
 			e := s.Entry
 			id := e.Provider.ID + "/" + e.Model
 			if slices.ContainsFunc(out, func(m keyModelJSON) bool { return strings.EqualFold(m.ID, id) }) {
 				continue
 			}
-			m := keyModelJSON{ID: id, Name: cmp.Or(e.Name, e.Model), Provider: e.Provider.ID, ProviderName: cmp.Or(e.Provider.Name, e.Provider.ID), Icon: e.Provider.Icon}
+			m := keyModelJSON{ID: id, Name: cmp.Or(e.Name, e.Model), Provider: e.Provider.ID, ProviderName: cmp.Or(e.Provider.Shown(), e.Provider.ID), Icon: e.Provider.Icon}
 			at := len(out)
 			for i := len(out) - 1; i >= 0; i-- {
 				if out[i].Provider == m.Provider {
@@ -248,7 +248,7 @@ func callerKeyRoutes(mux *http.ServeMux) {
 			if slices.ContainsFunc(out, func(m keyModelJSON) bool { return strings.EqualFold(m.ID, id) }) {
 				continue
 			}
-			m := keyModelJSON{ID: id, Name: cmp.Or(e.Name, e.Model), Provider: e.Provider.ID, ProviderName: cmp.Or(e.Provider.Name, e.Provider.ID), Icon: e.Provider.Icon, Decides: true}
+			m := keyModelJSON{ID: id, Name: cmp.Or(e.Name, e.Model), Provider: e.Provider.ID, ProviderName: cmp.Or(e.Provider.Shown(), e.Provider.ID), Icon: e.Provider.Icon, Decides: true}
 			at := len(out)
 			for i := len(out) - 1; i >= 0; i-- {
 				if out[i].Provider == m.Provider {
@@ -262,6 +262,9 @@ func callerKeyRoutes(mux *http.ServeMux) {
 		// don't chat with them: /v1/images and /v1/videos hold a key to its
 		// models as chat does (keyHolds), so a key held to some models had
 		// no way to be let draw but All models (aipha2025 on X)
+		// One disabled in Settings › Models is left out, as a chat model is:
+		// every route refuses it.
+		disabled := provider.DisabledPattern()
 		for _, p := range provider.All() {
 			if !p.On() {
 				continue
@@ -276,18 +279,20 @@ func callerKeyRoutes(mux *http.ServeMux) {
 				unticked[id] = hidden && (!seen || was)
 			}
 			for _, m := range gateway.Drawers(p) {
-				media = append(media, m)
-				untick(m.ID, p.DrawerHidden(m.ID))
+				if disabled(p.ID, m.ID) == "" {
+					media = append(media, m)
+					untick(m.ID, p.DrawerHidden(m.ID))
+				}
 			}
 			for _, m := range gateway.Videomakers(p) {
-				media = append(media, m)
-				untick(m.ID, p.VideomakerHidden(m.ID))
+				if disabled(p.ID, m.ID) == "" {
+					media = append(media, m)
+					untick(m.ID, p.VideomakerHidden(m.ID))
+				}
 			}
 			// and the audio, embedding and rerank models, which a held key
-			// is held to as well (#8073; modelAllowed): a model that is off
-			// is left out
+			// is held to as well (#8073; modelAllowed)
 			if !p.DecideOnly() && !p.ServesNone() {
-				disabled := provider.DisabledPattern()
 				ms := p.AudioModels()
 				ms = append(ms, gateway.RetrievalModels(p, catalog.ServesEmbedding)...)
 				ms = append(ms, gateway.RetrievalModels(p, catalog.ServesRerank)...)
@@ -305,7 +310,6 @@ func callerKeyRoutes(mux *http.ServeMux) {
 			// Decisions row is left out, not folded: unlike the kinds
 			// above, no route serves it (provider.OpenAIDecides).
 			if !p.DecideOnly() {
-				disabled := provider.DisabledPattern()
 				for _, id := range p.OpenAIDecisionModels() {
 					if !p.APIModelHidden(id) && disabled(p.ID, id) == "" {
 						media = append(media, catalog.Model{ID: id})
@@ -317,7 +321,7 @@ func callerKeyRoutes(mux *http.ServeMux) {
 				if slices.ContainsFunc(out, func(m keyModelJSON) bool { return strings.EqualFold(m.ID, id) }) {
 					continue
 				}
-				m := keyModelJSON{ID: id, Name: cmp.Or(e.Name, e.ID), Provider: p.ID, ProviderName: cmp.Or(p.Name, p.ID), Unticked: unticked[e.ID]}
+				m := keyModelJSON{ID: id, Name: cmp.Or(e.Name, e.ID), Provider: p.ID, ProviderName: cmp.Or(p.Shown(), p.ID), Unticked: unticked[e.ID]}
 				at := len(out)
 				for i := len(out) - 1; i >= 0; i-- {
 					if out[i].Provider == m.Provider {
@@ -340,7 +344,7 @@ func callerKeyRoutes(mux *http.ServeMux) {
 			if !p.On() {
 				continue
 			}
-			name := cmp.Or(p.Name, p.ID)
+			name := cmp.Or(p.Shown(), p.ID)
 			if !listed[p.ID] {
 				empty = append(empty, keyModelJSON{ID: p.ID + "/*", Name: name, Provider: p.ID, ProviderName: name})
 			}
@@ -596,7 +600,7 @@ func remoteAccountsJSON(ctx context.Context) []keyModelJSON {
 			if err != nil || !holds {
 				return
 			}
-			name := cmp.Or(p.Name, p.ID)
+			name := cmp.Or(p.Shown(), p.ID)
 			for _, a := range as {
 				lists[i] = append(lists[i], keyModelJSON{ID: p.ID + "/" + a.Provider + "/" + a.ID, Name: cmp.Or(a.Label, a.ID), Provider: p.ID + "/" + a.Provider,
 					ProviderName: name + " · " + cmp.Or(a.ProviderName, a.Provider), Account: a.Kind != "key", Key: a.Kind == "key", Plan: a.Plan, Remote: p.ID})

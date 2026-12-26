@@ -9,15 +9,31 @@
 // account or a provider's address, which the app leaves out before it
 // sends, and which this side drops again if they come.
 //
+// A group that takes its models by pattern names none of them, so beside
+// group the app may say which its patterns matched when it was shared:
+// {..., models: ["provider/model", ...], unnamed: 3}, written as members
+// are. unnamed is how many more it matched whose names stayed with the
+// sharer, a bare number. Both are for showing alone: what a pattern matches
+// moves by itself, so an update that changes nothing else is no new version.
+//
 //   - POST /api/groups shares one: {title, description, author, public,
 //     group}. It answers {id, url, token, version}; the token is given
 //     this once, and kept here only hashed.
 //   - PUT /api/groups/<id>, with Authorization: Bearer <token>, puts a new
-//     version up in its place, at the same link.
+//     version up in its place, at the same link (the same version, when
+//     all it does is name the user's own providers "custom"). base, when
+//     the body has it, is the version the sender's group came from (0: it
+//     can't say):
+//     when that isn't the newest, another computer with the token updated
+//     it since, and the answer is 409 {error, version}, the newest one, with
+//     nothing changed. A magpie from before base sends none, and its update
+//     goes over whatever is there.
 //   - DELETE /api/groups/<id>, with the token (or the site's admin token,
 //     SHARE_ADMIN, for a group reported), takes it down for good.
-//   - GET /api/groups/<id> is one, with its users and likes; GET
-//     /api/groups?sort=top|hot|liked|new&q=&page= the listed ones, a page
+//   - GET /api/groups/<id> is one, with its users and likes; asked with a
+//     token in Authorization, it says too whether the token is the group's
+//     (yours), for a magpie given one by hand to tell before it keeps it.
+//     GET /api/groups?sort=top|hot|liked|new&q=&page= the listed ones, a page
 //     at a time: the most used this week, the most new users and likes
 //     this week, the most liked, or the newest first;
 //     GET /api/groups?ids=a,b the version of each of these, listed or not,
@@ -43,6 +59,9 @@ export const MARK = "routing-group";
 export const MAX_FORMAT = 2; // the newest SharedGroup version this side knows
 export const MAX_BODY = 64 << 10;
 export const MAX_MEMBERS = 64;
+// MAX_MODELS is how many models a group's patterns may say they matched
+export const MAX_MODELS = 200;
+const MAX_UNNAMED = 1e5;
 export const RATE = 20; // shares and updates an address makes in an hour
 export const ASK_RATE = 60; // reports and likes an address makes in an hour
 export const PER_PAGE = 24;
@@ -51,6 +70,16 @@ const MAX_TITLE = 80;
 const MAX_DESCRIPTION = 300;
 const MAX_AUTHOR = 40;
 const MAX_MEMBER = 200;
+// MAX_PATTERNS are the patterns a group may take models by, and MAX_PATTERN
+// how long one is: every magpie that lists the group matches each of them
+// against all its models
+export const MAX_PATTERNS = 64;
+const MAX_PATTERN = 200;
+// MAX_DEPTH is how deep a group's objects may be nested. magpie's own are
+// four or five deep
+const MAX_DEPTH = 24;
+// MAX_NAMED is how many models a listed group tells that it names (named)
+const MAX_NAMED = 256;
 const MAX_QUERY = 60;
 const ID = /^[a-z2-7]{12}$/;
 const DEVICE = /^[0-9a-f]{32}$/;
@@ -179,11 +208,14 @@ const heldAsk = (db, req, now) => held(db, req, now, "magpie-group-asks:", ASK_R
 export const day = (t) => new Date(t).toISOString().slice(0, 10);
 export const groupURL = (id) => `${SITE}/g/${id}`;
 
+// bearer is the token a request carries, "" for none
+const bearer = (req) => (req.headers.get("Authorization") || "").match(/^Bearer\s+(\S+)$/)?.[1] || "";
+
 async function authorized(req, env, row) {
-  const m = (req.headers.get("Authorization") || "").match(/^Bearer\s+(\S+)$/);
-  if (!m) return false;
-  if (env.SHARE_ADMIN && same(m[1], env.SHARE_ADMIN)) return true;
-  return same(await sha256(m[1]), row.token);
+  const token = bearer(req);
+  if (!token) return false;
+  if (env.SHARE_ADMIN && same(token, env.SHARE_ADMIN)) return true;
+  return same(await sha256(token), row.token);
 }
 
 // words is a title, description or author as kept: control characters
@@ -196,6 +228,20 @@ function words(v, max, name, need) {
   if ([...s].length > max) return { error: `a ${name} is at most ${max} characters` };
   if (LINK.test(s)) return { error: "no links in a shared group's words" };
   return { s };
+}
+
+// deeper is whether v holds objects or lists more than max deep. It keeps
+// its own list of what to look at, as text of a few KB can be nested deeper
+// than a function can call itself
+function deeper(v, max) {
+  const left = [[v, 0]];
+  while (left.length) {
+    const [x, at] = left.pop();
+    if (!x || typeof x !== "object") continue;
+    if (at >= max) return true;
+    for (const y of Object.values(x)) left.push([y, at + 1]);
+  }
+  return false;
 }
 
 // read reads a shared group from the request: its words, whether it is
@@ -227,19 +273,65 @@ async function read(req) {
   if (!Array.isArray(members) || members.length > MAX_MEMBERS) return bad(`a group has at most ${MAX_MEMBERS} members`);
   for (const m of members)
     if (typeof m !== "string" || !m || m.length > MAX_MEMBER || !MEMBER.test(m)) return bad("a member is a model's name, \"provider/model\"");
-  const match = Array.isArray(g.match) ? g.match.filter((p) => typeof p === "string" && p) : [];
+  const match = g.match ?? [];
+  if (!Array.isArray(match) || match.length > MAX_PATTERNS) return bad(`a group has at most ${MAX_PATTERNS} patterns`);
+  for (const p of match) if (typeof p !== "string" || !p || [...p].length > MAX_PATTERN) return bad(`a pattern is text of at most ${MAX_PATTERN} characters`);
+  const models = s.models ?? [], unnamed = s.unnamed ?? 0;
+  if (!Array.isArray(models) || models.length > MAX_MODELS) return bad(`a group's patterns name at most ${MAX_MODELS} models`);
+  for (const m of models)
+    if (typeof m !== "string" || !m || m.length > MAX_MEMBER || !MEMBER.test(m)) return bad("a model is named \"provider/model\"");
+  if (!Number.isInteger(unnamed) || unnamed < 0 || unnamed > MAX_UNNAMED) return bad("unnamed is how many models aren't named");
+  if (deeper(g, MAX_DEPTH)) return bad("a group isn't nested so deep");
   if (!members.length && !match.length) return bad("a shared group has a member, or a pattern it matches");
   const group = { ...g };
   for (const k of PRIVATE) delete group[k];
-  const body = JSON.stringify({ magpie: MARK, version: s.version, group });
+  // a group with no pattern has said all its models as members
+  const matched = match.length ? { ...(models.length && { models }), ...(unnamed && { unnamed }) } : {};
+  const body = JSON.stringify({ magpie: MARK, version: s.version, group, ...matched });
+  if (b.base != null && (!Number.isInteger(b.base) || b.base < 0)) return bad("base is the version the update is of, 0 for one it can't say");
   return {
+    base: b.base ?? null,
     title: title.s,
     description: description.s,
     author: author.s,
     public: b.public === true ? 1 : 0,
     body,
-    models: members.join(" ").toLowerCase(),
+    models: [...members, ...(matched.models || [])].join(" ").toLowerCase(),
   };
+}
+
+// custom is a model's or pattern's name with its provider one the user
+// added themselves (provider.publicMember)
+const custom = (s) => s.replace(/^((?:free:)?(?:re:\^)?)[^/]+\//, "$1custom/");
+// renamed is whether next is was with nothing changed but providers named
+// "custom" that was named as their user had
+function renamed(was, next) {
+  if (typeof was === "string") return next === was || next === custom(was);
+  if (!was || !next || typeof was !== "object" || typeof next !== "object") return was === next;
+  if (Array.isArray(was) !== Array.isArray(next)) return false;
+  const keys = Object.keys(was);
+  if (Object.keys(next).length !== keys.length) return false;
+  const seen = new Set();
+  return keys.every((k) => {
+    const to = Object.hasOwn(next, k) ? k : custom(k);
+    if (!Object.hasOwn(next, to) || seen.has(to)) return false;
+    seen.add(to);
+    return renamed(was[k], next[to]);
+  });
+}
+// bare is a shared group without what its patterns matched
+const bare = ({ models, unnamed, ...s }) => s;
+// onlyNames is whether update v of a shared group (row) does nothing but
+// take off it the names of the user's own providers that an older magpie
+// left there, or say anew which models its patterns match. Nobody who
+// imported it has anything new to look at
+function onlyNames(row, v) {
+  if (v.body === row.body || v.title !== row.title || v.description !== row.description || v.author !== row.author || v.public !== row.public) return false;
+  try {
+    return renamed(bare(JSON.parse(row.body)), bare(JSON.parse(v.body)));
+  } catch {
+    return false;
+  }
 }
 
 // counted is each group's users this week and its likes
@@ -264,10 +356,49 @@ export const SORTS = Object.keys(ORDER);
 
 function parsed(body) {
   try {
-    return JSON.parse(body);
+    return JSON.parse(body) || {};
   } catch {
-    return { group: {} };
+    return {};
   }
+}
+
+// texts are the texts of list v, none when it isn't a list
+const texts = (v) => (Array.isArray(v) ? v.filter((s) => typeof s === "string") : []);
+
+// taken are the models shared group s says its patterns matched, and how
+// many more it matched that it doesn't name. One shared before magpie said
+// so has neither
+function taken(s) {
+  return { models: texts(s.models), unnamed: Number.isInteger(s.unnamed) && s.unnamed > 0 ? s.unnamed : 0 };
+}
+
+// named are the models group g names of its patterns' providers, other than
+// as its members: in its weights, its rules and the like. magpie tells by
+// them which provider here such a pattern is taken from. A group is what
+// somebody sent: whatever it holds, it is told of what can be read, and
+// never keeps the list it is in from being given
+function named(g) {
+  const members = texts(g.members);
+  const own = new Set(
+    [...texts(g.match), ...members]
+      .filter((p) => /^(free|re):|\*/.test(p))
+      .map((p) => /^(?:free:)?(?:re:\^)?([^/*]+)\//.exec(p)?.[1])
+      .filter(Boolean),
+  );
+  if (!own.size) return [];
+  const out = new Set();
+  const left = [{ ...g, name: "" }];
+  while (left.length && out.size < MAX_NAMED) {
+    const v = left.pop();
+    if (typeof v === "string") {
+      if (v.length <= MAX_MEMBER && own.has(v.split("/", 1)[0]) && MEMBER.test(v) && !v.includes("*") && !members.includes(v)) out.add(v);
+    } else if (v && typeof v === "object") {
+      // the last is looked at first, so what is named first is told first
+      const next = Array.isArray(v) ? v : Object.entries(v).flat();
+      for (let i = next.length - 1; i >= 0; i--) left.push(next[i]);
+    }
+  }
+  return [...out];
 }
 
 // listed is a page of the listed groups in sort's order (ORDER),
@@ -287,7 +418,7 @@ export async function listed(db, { sort = "top", q = "", page = 0 } = {}, now = 
   const more = results.length > PER_PAGE;
   return {
     groups: results.slice(0, PER_PAGE).map((r) => {
-      const g = parsed(r.body).group || {};
+      const s = parsed(r.body), g = s.group || {};
       return {
         id: r.id,
         url: groupURL(r.id),
@@ -296,7 +427,12 @@ export async function listed(db, { sort = "top", q = "", page = 0 } = {}, now = 
         author: r.author,
         version: r.version,
         updated: r.updated,
-        members: Array.isArray(g.members) ? g.members : [],
+        members: texts(g.members),
+        // the patterns it takes models by: a group may have no other
+        match: texts(g.match),
+        // the models those matched when it was shared
+        ...taken(s),
+        named: named(g),
         routing: typeof g.routing === "string" ? g.routing : "",
         rules: Array.isArray(g.rules) ? g.rules.length : 0,
         uses: r.uses,
@@ -379,6 +515,7 @@ export async function api(req, env, ctx, now = Date.now()) {
   if (req.method === "GET" || req.method === "HEAD") {
     const r = await one(db, id, now);
     if (!r) return refuse(404, "no such shared group: it was taken down");
+    const token = bearer(req);
     return json(
       {
         id,
@@ -393,13 +530,14 @@ export async function api(req, env, ctx, now = Date.now()) {
         group: parsed(r.body),
         uses: r.uses,
         likes: r.likes,
+        ...(token && { yours: same(await sha256(token), r.token) }),
       },
       200,
-      "public, max-age=60",
+      token ? "no-store" : "public, max-age=60",
     );
   }
   if (req.method !== "PUT" && req.method !== "DELETE") return refuse(405, "PUT updates a shared group, DELETE takes it down");
-  const row = await db.prepare("SELECT token, version FROM groups WHERE id = ?1").bind(id).first();
+  const row = await db.prepare("SELECT token, version, title, description, author, public, body, updated FROM groups WHERE id = ?1").bind(id).first();
   if (!row) return refuse(404, "no such shared group: it was taken down");
   if (!(await authorized(req, env, row))) return refuse(403, "that isn't this group's token");
   if (req.method === "DELETE") {
@@ -413,12 +551,17 @@ export async function api(req, env, ctx, now = Date.now()) {
   if (await heldShare(db, req, now)) return refuse(429, `at most ${RATE} shares or updates an hour; try again later`);
   const v = await read(req);
   if (v.error) return refuse(v.status, v.error);
-  const n = row.version + 1;
+  const newer = (version) => json({ error: "a newer version of this group was shared since", version }, 409);
+  if (v.base !== null && v.base !== row.version) return newer(row.version);
+  const as = onlyNames(row, v), n = as ? row.version : row.version + 1;
   const done = await db
     .prepare("UPDATE groups SET version = ?1, title = ?2, description = ?3, author = ?4, public = ?5, body = ?6, models = ?7, updated = ?8 WHERE id = ?9 AND version = ?10")
-    .bind(n, v.title, v.description, v.author, v.public, v.body, v.models, now, id, row.version)
+    .bind(n, v.title, v.description, v.author, v.public, v.body, v.models, as ? row.updated : now, id, row.version)
     .run();
-  if (!done.meta?.changes) return refuse(409, "the group changed while this update went up; try again");
+  if (!done.meta?.changes) {
+    const at = v.base !== null && (await db.prepare("SELECT version FROM groups WHERE id = ?1").bind(id).first());
+    return at ? newer(at.version) : refuse(409, "the group changed while this update went up; try again");
+  }
   return json({ id, url: groupURL(id), version: n });
 }
 
@@ -503,11 +646,22 @@ export async function prune(env, now = Date.now()) {
 // The pages: a group's (/g/<id>) and the gallery (/groups), in English,
 // Chinese or Japanese, as ?lang= or the browser asks.
 
-const ROUTING = {
-  en: { "": "Smart", order: "In order", rotate: "Each in turn", usage: "Least used first", pace: "Paced", weight: "By weight", drain: "Use up, then next", "pace-drain": "Paced, then use up", manual: "Manual" },
-  zh: { "": "智能", order: "按顺序", rotate: "轮流", usage: "最少使用优先", pace: "按节奏", weight: "按权重", drain: "用完再换", "pace-drain": "按节奏后用完", manual: "手动" },
-  ja: { "": "スマート", order: "順番", rotate: "順番に交代", usage: "使用量の少ない順", pace: "ペース配分", weight: "重み付け", drain: "使い切ってから次へ", "pace-drain": "ペース配分後に使い切り", manual: "手動" },
+// ROUTING is each routing by the name the app has for it (its routing
+// plugin's GROUP_ROUTE_OPTS; groups.test.mjs holds both to it)
+export const ROUTING = {
+  en: { "": "Quota first", order: "In order", drain: "Until used up", "pace-drain": "Before expiry, one by one", rotate: "In turn", usage: "Least used first", pace: "Use before expiry", free: "Free first", fast: "Speed first", cheap: "Cheapest first", expiring: "Free quota by expiry", "free-cheap": "Free, then cheapest", fit: "Small context first", weight: "By weight", manual: "Manual" },
+  zh: { "": "额度优先", order: "按顺序", drain: "用完再换", "pace-drain": "到期前逐个用完", rotate: "轮流", usage: "用量少的优先", pace: "到期前用完", free: "免费优先", fast: "速度优先", cheap: "最便宜优先", expiring: "免费额度先到期先用", "free-cheap": "先免费，再最便宜", fit: "小上下文优先", weight: "按权重", manual: "手动" },
+  ja: { "": "枠優先", order: "順番", drain: "使い切ってから次へ", "pace-drain": "期限前に一つずつ使い切る", rotate: "交互", usage: "使用量が最少のものを優先", pace: "期限前に使い切る", free: "無料優先", fast: "速度優先", cheap: "最安優先", expiring: "無料枠を期限順に", "free-cheap": "無料枠、次に最安", fit: "小さいコンテキスト優先", weight: "重み付け", manual: "手動" },
 };
+// wayOf is a group's routing in words. One this page doesn't know is never
+// shown by its id: a gateway plugin's ("<plugin>/<name>") is said to be a
+// plugin's, any other, as a newer magpie's, only to be another one.
+const OTHER_WAY = {
+  en: { plugin: "Plugin routing", other: "Another way" },
+  zh: { plugin: "插件路由", other: "其他方式" },
+  ja: { plugin: "プラグインのルーティング", other: "その他の方式" },
+};
+const wayOf = (lang, routing) => Object.hasOwn(ROUTING[lang], routing) ? ROUTING[lang][routing] : OTHER_WAY[lang][routing.includes("/") ? "plugin" : "other"];
 const T = {
   en: {
     open: "Open in magpie", download: "Don’t have magpie? Download it", by: "by {}", models: "Models", matches: "Matches", routing: "Routing", rules: "Rules",
@@ -528,7 +682,7 @@ const T = {
     when: "当", otherwise: "总是", tokens: "≥ {} tokens", images: "带图片", effort: "推理 ≥ {}", anyEffort: "任意推理", compact: "压缩对话时",
     tokensOp: "{op} {n} tokens", effortLte: "推理 ≤ {}", effortOn: "推理开启", effortOff: "推理关闭", effortIs: "推理是 {}", effortNot: "推理不是 {}",
     notAgent: "不是 {}", subagent: "子代理发出", notSubagent: "不是子代理发出", inFolders: "在 {} 中", notInFolders: "不在 {} 中",
-    textCond: { message: "消息{op}“{text}”", system: "系统提示词{op}“{text}”", last: "最后一条用户消息{op}“{text}”" },
+    textCond: { message: "消息{op}「{text}」", system: "系统提示词{op}「{text}」", last: "最后一条用户消息{op}「{text}」" },
     textOps: { contains: "包含", excludes: "不包含", starts: "开头是", matches: "匹配" },
     uses: "{} 人在用", likes: "{} 赞", text: "复制为文字", copy: "复制", copied: "已复制", report: "举报", like: "赞",
     fine: "magpie 会先列出要添加的内容，以及其中哪些模型你已经有了，再添加。",
@@ -581,9 +735,9 @@ const SAY = {
 
 // MODES is how each routing spreads requests, as the docs' start page says
 const MODES = {
-  en: { "": "The model with room to spare whose limit resets soonest goes first.", order: "The first model takes every request until it can’t answer.", rotate: "Each request goes to the next model; tool rounds stay.", usage: "The model with the most left goes first.", pace: "The model with the most left per hour until its reset goes first.", weight: "Requests are spread by each model’s weight.", drain: "One model until it’s used up, then the next.", "pace-drain": "Pick by what’s left per hour, use it up, then pick again.", manual: "The model picked takes every request." },
-  zh: { "": "额度有余的模型中，最先重置的先用。", order: "第一个模型接下每个请求，直到它答不了。", rotate: "每个请求交给下一个模型，工具调用不换。", usage: "剩余最多的先用。", pace: "到重置前每小时剩余最多的先用。", weight: "按每个模型的权重分配请求。", drain: "一个模型用完，再换下一个。", "pace-drain": "按每小时剩余挑一个，用完再挑。", manual: "选定的模型接下每个请求。" },
-  ja: { "": "余裕のあるモデルのうち、リセットが最も近いものを先に使います。", order: "応答できなくなるまで最初のモデルが全リクエストを受けます。", rotate: "リクエストごとに次のモデルへ。ツール呼び出しは同じまま。", usage: "残りが最も多いモデルを先に使います。", pace: "リセットまでの 1 時間あたりの残りが最も多いモデルを先に使います。", weight: "各モデルの重みでリクエストを配分します。", drain: "使い切るまで 1 つのモデル、その後に次へ。", "pace-drain": "1 時間あたりの残りで選び、使い切ってから選び直します。", manual: "選んだモデルが全リクエストを受けます。" },
+  en: { "": "The model with room to spare whose limit resets soonest goes first.", order: "The first model takes every request until it can’t answer.", rotate: "Each request goes to the next model; tool rounds stay.", usage: "The model with the most left goes first.", pace: "The model with the most left per hour until its reset goes first.", weight: "Requests are spread by each model’s weight.", drain: "One model until it’s used up, then the next.", "pace-drain": "Pick by what’s left per hour, use it up, then pick again.", free: "What costs nothing goes first.", fast: "The one that answered fastest lately goes first.", cheap: "The model that costs least right now goes first.", expiring: "Free quota that expires soonest goes first; paid only once it runs out.", "free-cheap": "Free quota first, then the cheapest paid model.", fit: "Each request goes to the smallest context window that holds it.", manual: "The model picked takes every request." },
+  zh: { "": "额度有余的模型中，最先重置的先用。", order: "第一个模型接下每个请求，直到它答不了。", rotate: "每个请求交给下一个模型，工具调用不换。", usage: "剩余最多的先用。", pace: "到重置前每小时剩余最多的先用。", weight: "按每个模型的权重分配请求。", drain: "一个模型用完，再换下一个。", "pace-drain": "按每小时剩余挑一个，用完再挑。", free: "不花钱的先用。", fast: "最近回得最快的先用。", cheap: "现在最便宜的模型先用。", expiring: "快到期的免费额度先用，用完才用付费的。", "free-cheap": "先用免费额度，再用最便宜的付费模型。", fit: "每个请求交给上下文刚好装得下它的模型。", manual: "选定的模型接下每个请求。" },
+  ja: { "": "余裕のあるモデルのうち、リセットが最も近いものを先に使います。", order: "応答できなくなるまで最初のモデルが全リクエストを受けます。", rotate: "リクエストごとに次のモデルへ。ツール呼び出しは同じまま。", usage: "残りが最も多いモデルを先に使います。", pace: "リセットまでの 1 時間あたりの残りが最も多いモデルを先に使います。", weight: "各モデルの重みでリクエストを配分します。", drain: "使い切るまで 1 つのモデル、その後に次へ。", "pace-drain": "1 時間あたりの残りで選び、使い切ってから選び直します。", free: "無料で使えるものから使います。", fast: "最近いちばん速く応答したものから使います。", cheap: "今いちばん安いモデルから使います。", expiring: "期限が近い無料枠から使い、なくなってから有料を使います。", "free-cheap": "無料枠を先に、次にいちばん安い有料モデルを使います。", fit: "各リクエストを、収まる中でコンテキストがいちばん小さいモデルに送ります。", manual: "選んだモデルが全リクエストを受けます。" },
 };
 
 // langOf is the page's language: ?lang=, then the browser's first that
@@ -603,12 +757,14 @@ export const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", 
 const fill = (s, v) => s.replace("{}", () => String(v));
 
 // chain is the members in order, with arrows when the group goes down them
-// in order, or dots when it spreads over them
-function chain(members, routing, most = Infinity) {
+// in order, or dots when it spreads over them; more is how many it has
+// besides, not named
+function chain(members, routing, most = Infinity, more = 0) {
   const arrow = !routing || routing === "order" || routing === "drain";
   const shown = members.slice(0, most);
   const out = shown.map((m) => `<span class="m">${esc(m)}</span>`).join(arrow ? `<span class="arr">→</span>` : `<span class="arr">·</span>`);
-  return out + (members.length > shown.length ? `<span class="arr">+${members.length - shown.length}</span>` : "");
+  const rest = members.length - shown.length + more;
+  return out + (rest ? `<span class="arr">+${rest}</span>` : "");
 }
 
 const STAYS = {
@@ -1086,7 +1242,7 @@ export async function page(req, env, now = Date.now()) {
     const cards = got.groups
       .map((g) => {
         const counts = [fill(t.uses, g.uses), fill(t.likes, g.likes)].map(esc).join(" · ");
-        return `<a class="g" href="/g/${g.id}${keep ? "?" + keep : ""}"><b>${esc(g.title)}</b>${g.author ? `<span class="by">${esc(fill(t.by, g.author))}</span>` : ""}<div class="c">${chain(g.members, g.routing, 5)}</div><div class="n">${counts}</div></a>`;
+        return `<a class="g" href="/g/${g.id}${keep ? "?" + keep : ""}"><b>${esc(g.title)}</b>${g.author ? `<span class="by">${esc(fill(t.by, g.author))}</span>` : ""}<div class="c">${chain(g.members.length + g.models.length ? [...g.members, ...g.models] : g.match, g.routing, 5, g.unnamed)}</div><div class="n">${counts}</div></a>`;
       })
       .join("");
     const body = `<div class="stage"><div class="card wide">
@@ -1107,14 +1263,18 @@ ${got.more ? `<a class="next" href="${esc(link({ page: qy.page + 1 }))}">${esc(t
   if (!r) return gone(lang);
   const shared = parsed(r.body);
   const g = shared.group || {};
-  const members = Array.isArray(g.members) ? g.members.filter((x) => typeof x === "string") : [];
-  const match = Array.isArray(g.match) ? g.match.filter((x) => typeof x === "string") : [];
+  const match = texts(g.match);
+  // its models: those it names, then those its patterns matched
+  const { models: matched, unnamed } = taken(shared);
+  const members = [...texts(g.members), ...matched], count = members.length + unnamed;
   const routing = typeof g.routing === "string" ? g.routing : "";
-  const rules = Array.isArray(g.rules) ? g.rules.filter((x) => x && typeof x === "object") : [];
+  // a pause sends no turn anywhere: on the stage it would read as one that
+  // goes to the very model it leaves out
+  const rules = Array.isArray(g.rules) ? g.rules.filter((x) => x && typeof x === "object" && x.pause !== true) : [];
   const shortChain = members.slice(0, 6).join(" → ") + (members.length > 6 ? " …" : "");
   const description = esc(fill(t.desc, shortChain || match.join(", ")));
   const report = `mailto:${REPORT_TO}?subject=${encodeURIComponent("Report a shared routing group: " + id)}&body=${encodeURIComponent(groupURL(id) + "\n\nWhat's wrong with it:\n")}`;
-  const how = ROUTING[lang][routing] || routing;
+  const how = wayOf(lang, routing);
   const numbered = ["", "order", "drain", "pace-drain"].includes(routing);
   // the stage: the agent, magpie and the rules, each turn carried to the
   // one it matches, or the first few models as the routing spreads
@@ -1128,10 +1288,10 @@ ${got.more ? `<a class="next" href="${esc(link({ page: qy.page + 1 }))}">${esc(t
     const made = rules.map((x, i) => row(x, i + 1, t));
     const rows = made.map((x) => x.html);
     if (!made.some((x) => x.always))
-      rows.push(`<li data-k="rest" data-turn="${esc(t.rest)}" data-m="${esc(how)}"><i class="no">·</i><b>${esc(t.rest)}</b><em><span class="mc"><span class="mn">${esc(how)}</span><span class="eff">${esc(fill(t.nModels, members.length))}</span></span></em><span class="tag"></span></li>`);
+      rows.push(`<li data-k="rest" data-turn="${esc(t.rest)}" data-m="${esc(how)}"><i class="no">·</i><b>${esc(t.rest)}</b><em><span class="mc"><span class="mn">${esc(how)}</span>${count ? `<span class="eff">${esc(fill(t.nModels, count))}</span>` : ""}</span></em><span class="tag"></span></li>`);
     const cls = typeof g.classifier === "string" && g.classifier && rules.some((x) => typeof x.intent === "string" && x.intent) ? " data-cls" : "";
     const stays = g.affinity !== "off" ? " data-stays" : "";
-    const said = { ...say, rest: say.rest.replace("{mode}", how).replace("{count}", String(members.length)) };
+    const said = { ...say, rest: count ? say.rest.replace("{mode}", how).replace("{count}", String(count)) : how };
     flow = stage("", cls + stays, "", t.rules, rows, said);
   } else if (shownSim > 1) {
     const obj = (v) => v && typeof v === "object" ? v : {}, weights = obj(g.weights), tenths = obj(g.weightTenths);
@@ -1143,11 +1303,11 @@ ${got.more ? `<a class="next" href="${esc(link({ page: qy.page + 1 }))}">${esc(t
       const pick = g.pick === m ? " data-pick" : "";
       return `<li${w}${pick} data-m="${esc(split(m).name)}"><i class="no">${i + 1}</i><b>${chip(m)}</b><em></em><i class="bar"><i></i></i><span class="tag"></span></li>`;
     });
-    const said = { ...say, intro: [say.introSim, MODES[lang][routing] || ""].filter(Boolean).join(" ") };
+    const said = { ...say, intro: [say.introSim, Object.hasOwn(MODES[lang], routing) ? MODES[lang][routing] : ""].filter(Boolean).join(" ") };
     flow = stage(" sim", ` data-routing="${esc(routing)}"`, how, how, rows, said);
   }
-  const models = members.length > shownSim
-    ? `<section class="sec"><h2>${esc(t.models)}<span>${members.length}</span></h2><div class="models${members.length > 8 ? "" : " all"}" id="models">${members.map((m, i) => chip(m, "", numbered ? i + 1 : 0)).join("")}</div>${members.length > 8 ? `<button class="more" id="more" type="button">${esc(fill(t.all, members.length))}</button>` : ""}</section>`
+  const models = count > shownSim
+    ? `<section class="sec"><h2>${esc(t.models)}<span>${count}</span></h2><div class="models${members.length > 8 ? "" : " all"}" id="models">${members.map((m, i) => chip(m, "", numbered ? i + 1 : 0)).join("")}${unnamed ? `<span class="arr">+${unnamed}</span>` : ""}</div>${members.length > 8 ? `<button class="more" id="more" type="button">${esc(fill(t.all, count))}</button>` : ""}</section>`
     : "";
   const rows = [];
   if (match.length) rows.push(`<div><dt>${esc(t.matches)}</dt><dd>${match.map((p) => `<span class="m">${esc(p)}</span>`).join(" ")}</dd></div>`);

@@ -5,10 +5,10 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"sync"
 	"unsafe"
 
 	"github.com/yetone/magpie/internal/redact"
+	"github.com/yetone/magpie/internal/shelf"
 	"github.com/yetone/magpie/internal/usage"
 )
 
@@ -40,7 +40,7 @@ type capturedBody struct {
 
 const capturePage = 32 << 10
 
-var capturePages = sync.Pool{New: func() any { return new([capturePage]byte) }}
+var capturePages = shelf.Of[[capturePage]byte]{New: func() *[capturePage]byte { return new([capturePage]byte) }}
 
 func (c *capturedBody) add(p []byte) {
 	if c.n >= callBodyLimit {
@@ -67,7 +67,7 @@ func (c *capturedBody) fill(p []byte) {
 	for len(p) > 0 {
 		pg, off := c.n/capturePage, c.n%capturePage
 		if off == 0 {
-			c.pages[pg] = capturePages.Get().(*[capturePage]byte)
+			c.pages[pg] = capturePages.Get()
 		}
 		k := copy(c.pages[pg][off:], p)
 		c.n += k
@@ -187,6 +187,11 @@ func (w *captureResponseWriter) Write(p []byte) (int, error) {
 	w.live.observe(p)
 	w.body.add(p)
 	w.tools.add(p)
+	return w.pass(p)
+}
+
+// pass keeps p for whom the reply is kept, and writes it.
+func (w *captureResponseWriter) pass(p []byte) (int, error) {
 	if w.full != nil {
 		w.full.add(p)
 	}
@@ -213,6 +218,7 @@ type spool struct {
 	pattern string // empty uses the request archive
 
 	f           *os.File
+	parked      string  // f's name while it is closed (park)
 	buf         *[]byte // what is kept and not in f yet, nil before the first byte
 	limit, kept int64   // kept is written and what buf holds
 	written     int64   // what f holds of what is kept
@@ -225,7 +231,7 @@ const spoolBuf = 16 << 10
 
 // spoolBufs are spools' buffers, back here once a spool is read or
 // discarded.
-var spoolBufs = sync.Pool{New: func() any { b := make([]byte, 0, spoolBuf); return &b }}
+var spoolBufs = shelf.Of[[]byte]{New: func() *[]byte { b := make([]byte, 0, spoolBuf); return &b }}
 
 func (s *spool) add(p []byte) {
 	s.size += int64(len(p))
@@ -238,7 +244,7 @@ func (s *spool) add(p []byte) {
 	}
 	p = p[:n]
 	if s.buf == nil {
-		s.buf = spoolBufs.Get().(*[]byte)
+		s.buf = spoolBufs.Get()
 	}
 	if b := *s.buf; len(b)+len(p) <= cap(b) {
 		*s.buf = append(b, p...)
@@ -301,8 +307,26 @@ func (s *spool) free() {
 // cut is whether less than the whole body was kept.
 func (s *spool) cut() bool { return s.kept < s.size }
 
+// park closes the file until read opens it again: a body waiting its turn
+// to be archived holds no descriptor, however many wait.
+func (s *spool) park() {
+	if s.f != nil {
+		s.parked = s.f.Name()
+		s.f.Close()
+		s.f = nil
+	}
+}
+
 // read is what was kept, the file gone after.
 func (s *spool) read() ([]byte, error) {
+	if s.parked != "" {
+		f, err := os.Open(s.parked)
+		if err != nil {
+			s.discard()
+			return nil, err
+		}
+		s.f, s.parked = f, ""
+	}
 	if s.f == nil && s.buf == nil {
 		return nil, nil
 	}
@@ -350,6 +374,10 @@ func (s *spool) discard() {
 		s.f.Close()
 		os.Remove(s.f.Name())
 		s.f = nil
+	}
+	if s.parked != "" {
+		os.Remove(s.parked)
+		s.parked = ""
 	}
 	s.free()
 }

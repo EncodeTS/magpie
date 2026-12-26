@@ -166,6 +166,28 @@ func TestDraftGroupChangesASavedGroup(t *testing.T) {
 	}
 }
 
+// A model that thinks its whole reply away answers with nothing: what is
+// said is that, and what helps, not that a group was refused (hhhhhhhhhhh
+// on Discord).
+func TestDraftGroupOfAnEmptyAnswerSaysSo(t *testing.T) {
+	deepseekHome(t, "deepseek-v4-pro", "deepseek-v4-flash")
+	for _, empty := range []string{"", " \n", "<think>big for code…</think>\n"} {
+		f := &fakeDrafter{answers: []string{empty, empty, empty}}
+		_, err := DraftGroup(context.Background(), DraftAsk{Text: "big for code"}, f.ask)
+		if err == nil || !strings.Contains(err.Error(), "answered with nothing") || !strings.Contains(err.Error(), "less thinking") || strings.Contains(err.Error(), "refused") {
+			t.Errorf("%q: %v", empty, err)
+		}
+		if len(f.asked) != DraftTries {
+			t.Errorf("%q: %d asks, want %d", empty, len(f.asked), DraftTries)
+		}
+	}
+	// words with no group in them are still a refused answer
+	f := &fakeDrafter{answers: []string{"no", "", "I can't"}}
+	if _, err := DraftGroup(context.Background(), DraftAsk{Text: "big for code"}, f.ask); err == nil || !strings.Contains(err.Error(), "no JSON object") {
+		t.Errorf("words: %v", err)
+	}
+}
+
 func TestDraftGroupNeedsWordsAndModels(t *testing.T) {
 	isolate(t)
 	home := t.TempDir()
@@ -331,5 +353,26 @@ func TestDraftGroupKeepsNamedDeciderPastCap(t *testing.T) {
 	}
 	if strings.Contains(f.asked[0], cl) || !strings.Contains(f.asked[0], "aa-ranker/rank-20") {
 		t.Errorf("unnamed: want the first %d offered:\n%s", draftDecidersMost, f.asked[0])
+	}
+}
+
+// A limit of tokens told in words (IsaacInJoy on X) is a pause with an
+// amount: in the hours named, or by the day in the user's zone.
+func TestDraftGroupWithATokenLimit(t *testing.T) {
+	deepseekHome(t, "deepseek-v4-pro", "deepseek-v4-flash")
+	f := &fakeDrafter{answers: []string{`{"name": "Work", "id": "work", "summary": "s",
+		"members": ["deepseek/deepseek-v4-pro", "deepseek/deepseek-v4-flash"], "routing": "order",
+		"rules": [{"use": "deepseek/deepseek-v4-pro", "pause": true, "time": {"from": "08:30", "to": "17:30"}, "after": {"tokens": 100000000}},
+		          {"use": "deepseek/deepseek-v4-flash", "pause": true, "after": {"tokens": 5000000}}]}`}}
+	d, err := DraftGroup(context.Background(), DraftAsk{Text: "8:30到17:30限额1亿token", Lang: "zh", Zone: "Asia/Shanghai"}, f.ask)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	for _, r := range d.Group.Rules {
+		lines = append(lines, r.Line())
+	}
+	if want := []string{"pause=deepseek/deepseek-v4-pro after=100m time=08:30-17:30 tz=Asia/Shanghai", "pause=deepseek/deepseek-v4-flash after=5m tz=Asia/Shanghai"}; d.Tries != 1 || !slices.Equal(lines, want) {
+		t.Errorf("%d tries, rules %q, want %q", d.Tries, lines, want)
 	}
 }

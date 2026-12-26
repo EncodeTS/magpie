@@ -4,7 +4,7 @@ package skydive
 
 /*
 #cgo CFLAGS: -fobjc-arc -Wno-deprecated-declarations
-#cgo LDFLAGS: -framework Accelerate -framework Cocoa -framework ApplicationServices -framework Carbon -framework AVFoundation -framework AudioToolbox -framework CoreMedia -framework CoreVideo -framework QuartzCore -framework ScreenCaptureKit -framework VideoToolbox
+#cgo LDFLAGS: -framework Accelerate -framework Cocoa -framework ApplicationServices -framework Carbon -framework AVFoundation -framework AudioToolbox -framework CoreMedia -framework CoreVideo -framework NaturalLanguage -framework QuartzCore -framework ScreenCaptureKit -framework VideoToolbox
 #include <stdlib.h>
 #include "native_darwin.h"
 */
@@ -18,7 +18,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf16"
 	"unsafe"
 )
 
@@ -27,6 +26,9 @@ type hooks struct {
 	video  func(annexB []byte, key bool, at time.Time)
 	watch  func() bool // the video is wanted
 	audio  func(opus []byte, at time.Time)
+	loud   func(rms float64) // of what the microphone heard
+	played func(rms float64) // of what is read aloud
+	spoken func(n int)       // reading n is over
 	user   func(u UserInput)
 	failed func(what int, why string)
 	clear  func()
@@ -67,6 +69,27 @@ func sdGoFrame(px unsafe.Pointer, stride, w, h C.int) {
 func sdGoAudio(data unsafe.Pointer, n C.int, at C.double) {
 	if h := native.Load(); h != nil && h.audio != nil {
 		h.audio(C.GoBytes(data, n), unixTime(float64(at)))
+	}
+}
+
+//export sdGoLoud
+func sdGoLoud(rms C.double) {
+	if h := native.Load(); h != nil && h.loud != nil {
+		h.loud(float64(rms))
+	}
+}
+
+//export sdGoPlayed
+func sdGoPlayed(rms C.double) {
+	if h := native.Load(); h != nil {
+		h.played(float64(rms))
+	}
+}
+
+//export sdGoSpoken
+func sdGoSpoken(n C.int) {
+	if h := native.Load(); h != nil {
+		h.spoken(int(n))
 	}
 }
 
@@ -207,47 +230,35 @@ func (m *mac) Key(k Key, down bool, mods Mod) error {
 	if k.Mod != 0 {
 		mod = 1
 	}
-	C.sdKey(C.uint16_t(k.Code), d, flagsOf(mods), mod)
+	C.sdKey(C.uint16_t(k.Code), d, flagsOf(mods), mod, nil, 0)
 	return nil
 }
 
-// Type types text a few characters an event; a new line and a tab are
-// their keys, which is what an app looks for.
+// plainKeyboard keeps an input method from composing with what is typed.
+func plainKeyboard(on bool) bool { return C.sdPlainKeyboard(flag(on)) != 0 }
+
+func (m *mac) Press(k Key, mods Mod, text string) error {
+	typeText(text, plainKeyboard, func(s keystroke) {
+		p, n := s.units()
+		u := (*C.uint16_t)(unsafe.Pointer(p))
+		C.sdKey(C.uint16_t(k.Code), 1, flagsOf(mods), 0, u, C.int(n))
+		time.Sleep(pressed)
+		C.sdKey(C.uint16_t(k.Code), 0, flagsOf(mods), 0, u, C.int(n))
+	}, time.Sleep)
+	return nil
+}
+
 func (m *mac) Type(text string) error {
-	C.sdPlainKeyboard(1)
-	defer C.sdPlainKeyboard(0)
-	var run []uint16
-	flush := func() {
-		for len(run) > 0 {
-			n := min(len(run), 16)
-			if n < len(run) && utf16.IsSurrogate(rune(run[n-1])) && run[n-1] < 0xDC00 {
-				n-- // a pair stays together
-			}
-			C.sdType((*C.uint16_t)(unsafe.Pointer(&run[0])), C.int(n))
-			run = run[n:]
-			time.Sleep(4 * time.Millisecond)
+	typeText(text, plainKeyboard, func(k keystroke) {
+		if k.key != "" {
+			code := C.uint16_t(namedKeys[k.key])
+			C.sdKey(code, 1, 0, 0, nil, 0)
+			C.sdKey(code, 0, 0, 0, nil, 0)
+		} else {
+			p, n := k.units()
+			C.sdType((*C.uint16_t)(unsafe.Pointer(p)), C.int(n))
 		}
-		run = nil
-	}
-	for _, r := range text {
-		code := uint16(0)
-		switch r {
-		case '\r':
-			continue
-		case '\n':
-			code = namedKeys["return"]
-		case '\t':
-			code = namedKeys["tab"]
-		default:
-			run = utf16.AppendRune(run, r)
-			continue
-		}
-		flush()
-		C.sdKey(C.uint16_t(code), 1, 0, 0)
-		C.sdKey(C.uint16_t(code), 0, 0, 0)
-		time.Sleep(4 * time.Millisecond)
-	}
-	flush()
+	}, time.Sleep)
 	return nil
 }
 
@@ -303,6 +314,10 @@ func (m *mac) Displays() []Display {
 	}
 	return out
 }
+
+// Allowed says macOS allows p to this program itself, or to the one it
+// answers to. It asks nobody.
+func Allowed(p Permission) bool { return C.sdPermission(C.int(p), 0) == C.int(Granted) }
 
 func (m *mac) Permission(p Permission, ask bool) Grant {
 	a := C.int(0)
@@ -379,6 +394,13 @@ func (m *mac) Still(ctx context.Context, quiet, most time.Duration) ([]byte, tim
 
 func (m *mac) StartMic() error { return cErr(C.sdMicStart()) }
 func (m *mac) StopMic()        { C.sdMicStop() }
+
+func (m *mac) Speak(n int, text string) error {
+	s := C.CString(text)
+	defer C.free(unsafe.Pointer(s))
+	return cErr(C.sdSpeak(C.int(n), s))
+}
+func (m *mac) Hush()           { C.sdHush() }
 func (m *mac) StartTap() error { return cErr(C.sdTapStart()) }
 func (m *mac) StopTap()        { C.sdTapStop() }
 func (m *mac) LetGo()          { C.sdLetGo() }

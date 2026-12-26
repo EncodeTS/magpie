@@ -46,20 +46,32 @@ const none = { period: "30d", cost: 0, alone: 0, calls: 0, groups: [], days: day
 const level = (p) => ({ period: p, cost: 59.67, alone: 58.1, calls: 412, groups: [{ id: "mix", name: "Mix", cost: 59.67, alone: 58.1, member: "claude/claude-opus-5-5", calls: 412 }], days: days(p === "7d" ? 7 : 30, 59.67, 58.1) });
 const unknown = { ...none, unpriced: 3 };
 const nothing = {
-  en: { k: "Saved by routing", month: "Past 30 days", none: "Nothing saved in this period" },
-  zh: { k: "智能路由已省", month: "近 30 天", none: "这段时间没有省下" },
-  "zh-TW": { k: "智慧路由已省", month: "近 30 天", none: "這段時間沒有省下" },
-  ja: { k: "ルーティングで節約", month: "過去 30 日", none: "この期間の節約はありません" },
-  de: { k: "Durch Routing gespart", month: "Letzte 30 Tage", none: "In diesem Zeitraum nichts gespart" },
-  ko: { k: "라우팅 절감액", month: "최근 30일", none: "이 기간에는 절감액이 없어요" },
+  en: { k: "Smart routing", s: "Saved $", aria: "Saved by routing", month: "Past 30 days", none: "Nothing saved in this period" },
+  zh: { k: "智能路由", s: "已省 $", aria: "智能路由已省", month: "近 30 天", none: "这段时间没有省下" },
+  "zh-TW": { k: "智慧路由", s: "已省 $", aria: "智慧路由已省", month: "近 30 天", none: "這段時間沒有省下" },
+  ja: { k: "スマートルーティング", s: "節約額 $", aria: "ルーティングで節約", month: "過去 30 日", none: "この期間の節約はありません" },
+  de: { k: "Smartes Routing", s: "Gespart: $", aria: "Durch Routing gespart", month: "Letzte 30 Tage", none: "In diesem Zeitraum nichts gespart" },
+  ko: { k: "스마트 라우팅", s: "절감액 $", aria: "라우팅 절감액", month: "최근 30일", none: "이 기간에는 절감액이 없어요" },
+};
+
+// a day that cost $1.48 more than on the priciest member, for its cached
+// input or its input at all, a day that saved $2, and the tooltip's
+// sentence of 200 calls
+const lost = {
+  en: { cache: "spent $13.58, $1.48 more because of cached input", input: "spent $13.58, $1.48 more because of input", saved: "saved $2.00, spent $1.00", why: "200 calls cost $1.83 more than they would have on the group's priciest member, because of their cached input." },
+  zh: { cache: "花 $13.58，因为缓存输入多花 $1.48", input: "花 $13.58，因为输入多花 $1.48", saved: "省 $2.00，花 $1.00", why: "200 次调用比用组内最贵的成员多花了 $1.83，因为缓存输入更贵。" },
+  "zh-TW": { cache: "花 $13.58，因為快取輸入多花 $1.48", input: "花 $13.58，因為輸入多花 $1.48", saved: "省 $2.00，花 $1.00", why: "200 次呼叫比用組內最貴的成員多花了 $1.83，因為快取輸入更貴。" },
+  ja: { cache: "$13.58 使用、キャッシュ入力の分 $1.48 多め", input: "$13.58 使用、入力の分 $1.48 多め", saved: "$2.00", why: "200 件の呼び出しは、キャッシュ入力の料金のため、グループ内で最も高いメンバーより $1.83 多くかかりました。" },
+  de: { cache: "$13.58 ausgegeben, $1.48 mehr wegen Eingabe aus dem Cache", input: "$13.58 ausgegeben, $1.48 mehr wegen der Eingabe", saved: "$2.00", why: "200 Aufrufe kosteten wegen ihrer Eingabe aus dem Cache $1.83 mehr als mit dem teuersten Mitglied der Gruppe." },
+  ko: { cache: "비용 $13.58, 캐시 입력 때문에 $1.48 더 들었어요", input: "비용 $13.58, 입력 때문에 $1.48 더 들었어요", saved: "$2.00", why: "호출 200건은 캐시 입력 비용 때문에 그룹에서 가장 비싼 멤버보다 $1.83 더 들었어요." },
 };
 
 const words = {
-  en: { k: "Saved by routing", sub: "80% less · Past 30 days", week: "Past 7 days" },
-  zh: { k: "智能路由已省", sub: "少花 80% · 近 30 天", week: "近 7 天" },
-  "zh-TW": { k: "智慧路由已省", sub: "少花 80% · 近 30 天", week: "近 7 天" },
-  ja: { k: "ルーティングで節約", sub: "80% 削減 · 過去 30 日", week: "過去 7 日" },
-  de: { k: "Durch Routing gespart", sub: "80 % weniger · Letzte 30 Tage", week: "Letzte 7 Tage" },
+  en: { k: "Smart routing", s: "Saved $", sub: "80% less · Past 30 days", week: "Past 7 days" },
+  zh: { k: "智能路由", s: "已省 $", sub: "少花 80% · 近 30 天", week: "近 7 天" },
+  "zh-TW": { k: "智慧路由", s: "已省 $", sub: "少花 80% · 近 30 天", week: "近 7 天" },
+  ja: { k: "スマートルーティング", s: "節約額 $", sub: "80% 削減 · 過去 30 日", week: "過去 7 日" },
+  de: { k: "Smartes Routing", s: "Gespart: $", sub: "80 % weniger · Letzte 30 Tage", week: "Letzte 7 Tage" },
 };
 
 function serve(lang, web, answer, seen) {
@@ -79,7 +91,7 @@ function serve(lang, web, answer, seen) {
     if (url.pathname === "/api/groups") return json({ models, pools: [], deciders: [], found: true, groups, templates: [] });
     if (url.pathname === "/api/groups/saved") {
       seen.periods.push(url.searchParams.get("period"));
-      return json(answer(url.searchParams.get("period")));
+      return json(await answer(url.searchParams.get("period")));
     }
     if (url.pathname === "/api/copy") {
       seen.copied.push(r.request().postDataJSON().text);
@@ -137,7 +149,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const side = page.locator("#side .side-foot .sv-side");
       await side.waitFor({ timeout: boot });
       assert.equal(await side.locator(".sv-k").textContent(), w.k);
-      assert.equal(await side.locator(".sv-v").textContent(), "$51.30");
+      assert.equal(await side.locator(".sv-v").textContent(), w.s + "51.30");
       assert.equal(await side.locator(".sv-sub").textContent(), w.sub);
       assert.equal(await side.locator(".sv-spark polyline").count(), 1, "the days drawn under it");
       const tip = await side.getAttribute("title");
@@ -149,7 +161,12 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
       const hero = page.locator("#view-groups .sv-hero");
       await hero.waitFor({ timeout: boot });
-      assert.equal(await hero.locator(".sv-big").textContent(), "$51.30");
+      assert.equal(await hero.locator(".sv-big").textContent(), w.s + "51.30");
+      // the word is said as the amount is: small and grey over a large bare
+      // amount, it read as money spent (_yuchanns_ on X, 12-24)
+      const type = await hero.locator(".sv-big").evaluate((n) => [n, n.querySelector(".sv-n")].map((e) => { const c = getComputedStyle(e); return [c.fontSize, c.fontWeight, c.color].join(" "); }));
+      assert.equal(type[0], type[1], "the word in the amount's type and colour");
+      assert.equal(await hero.locator(".sv-k").textContent(), w.k);
       const sub = await hero.locator(".sv-sub").textContent();
       assert(sub.includes("$12.50") && sub.includes("$63.80"), sub);
       noPlaceholder(sub + (await hero.textContent()));
@@ -163,8 +180,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
       // another period: asked for, and said in both places
       await hero.locator(".sv-pers .opt", { hasText: w.week }).click();
-      await page.waitForFunction(() => document.querySelector("#view-groups .sv-big")?.textContent === "$6.30");
-      await page.waitForFunction(() => document.querySelector("#side .sv-side .sv-v")?.textContent === "$6.30");
+      await page.waitForFunction(() => document.querySelector("#view-groups .sv-big .sv-n")?.textContent === "$6.30");
+      await page.waitForFunction(() => document.querySelector("#side .sv-side .sv-v .sv-n")?.textContent === "$6.30");
       assert(seen.periods.includes("7d"), JSON.stringify(seen.periods));
       assert.equal(await page.evaluate(() => localStorage.getItem("magpie.savedPeriod")), "7d", "kept for the next start");
       assert.deepEqual(errors, []);
@@ -230,10 +247,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     assert.equal(await even.getAttribute("aria-pressed"), "true");
     // kept over another period
     await hero.locator(".sv-pers .opt", { hasText: "Past 7 days" }).click();
-    await page.waitForFunction(() => document.querySelector("#view-groups .sv-big")?.textContent === "$6.30");
+    await page.waitForFunction(() => document.querySelector("#view-groups .sv-big .sv-n")?.textContent === "$6.30");
     assert.equal(await hero.locator(".sv-read").textContent(), "Even · Past 7 days");
     await hero.locator(".sv-pers .opt", { hasText: "Past 30 days" }).click();
-    await page.waitForFunction(() => document.querySelector("#view-groups .sv-big")?.textContent === "$51.30");
+    await page.waitForFunction(() => document.querySelector("#view-groups .sv-big .sv-n")?.textContent === "$51.30");
     // again, by its key: every group's, and the key's place kept
     await even.focus();
     await page.keyboard.press("Enter");
@@ -244,18 +261,92 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     assert.deepEqual(errors, []);
   });
 
+  // iTialx on X, 12-24: their Nov 3 cost more than the priciest member alone,
+  // and its line left the chart over the top
+  for (const [what, list] of [
+    ["a day of a month", days(30, 60, 300).map((d, i) => (i === 12 ? { ...d, cost: 50 } : d))],
+    ["the only day", [{ day: dayOf(0), cost: 50, alone: 40 }]],
+    ["a day with nothing to weigh it by", [{ day: dayOf(1), cost: 50, alone: 0 }, { day: dayOf(0), cost: 0, alone: 0 }]],
+  ]) {
+    test(`${engine}: ${what} dearer than the priciest member alone stays inside the chart`, async (t) => {
+      const sum = (k) => list.reduce((n, d) => n + d[k], 0);
+      const cost = sum("cost"), alone = Math.max(sum("alone"), cost + 1);
+      const answer = (p) => ({ period: p || "30d", cost, alone, calls: 40, days: list,
+        groups: [{ id: "mix", name: "Mix", cost, alone, member: "b/dear", calls: 40, daily: list.map((d) => [d.cost, d.alone]) }] });
+      const { page, errors } = await open(t, engine, { name: "-over-" + list.length, answer });
+      const hero = page.locator("#view-groups .sv-hero");
+      await hero.locator(".sv-chart svg").waitFor({ timeout: boot });
+      // every point's height, the box's own 0 to 88 with room for the stroke
+      const drawn = () => hero.locator(".sv-chart").evaluate((c) => {
+        const box = c.querySelector("svg").viewBox.baseVal;
+        const ys = (q) => (c.querySelector(q)?.getAttribute("points") || "").split(/[ ,]+/).filter((_, i) => i % 2).map(Number);
+        return { h: box.height, cost: ys(".sv-cost"), alone: ys(".sv-alone"), gap: ys(".sv-gap") };
+      });
+      const inside = async (whose) => {
+        const c = await drawn();
+        assert.equal(c.cost.length, Math.max(2, list.length), `${whose}: the cost's line drawn`);
+        for (const k of ["cost", "alone", "gap"]) for (const y of c[k]) assert(y >= 1 && y <= c.h - 1, `${whose}: ${k} at ${y}, outside 0 to ${c.h}`);
+        assert(Math.min(...c.cost) < Math.min(...c.alone), `${whose}: the dearer day still over the dashed line`);
+      };
+      await inside("every group");
+      await hero.locator('.sv-group[data-id="mix"]').click();
+      await page.waitForFunction(() => document.querySelector("#view-groups .sv-read")?.textContent.startsWith("Mix"));
+      await inside("a picked group");
+      assert.deepEqual(errors, []);
+    });
+  }
+
+  // such a day said "saved $0.00" beside a cost over the dashed line, and
+  // a period of them "Nothing saved", with no word of why
+  for (const [lang, w] of Object.entries(lost)) {
+    test(`${engine} ${lang}: a day dearer than the priciest member alone says why, and so does the figure's tooltip`, async (t) => {
+      const list = [{ day: dayOf(2), cost: 13.58, alone: 12.1 }, { day: dayOf(1), cost: 13.58, alone: 12.1, input: true }, { day: dayOf(0), cost: 1, alone: 3 }];
+      let alone = 40;
+      const answer = (p) => ({ period: p || "30d", cost: 28.16, alone, calls: 40, days: list, moreCalls: 200, more: 1.83,
+        groups: [{ id: "mix", name: "Mix", cost: 28.16, alone, member: "b/dear", calls: 40, daily: list.map((d) => [d.cost, d.alone]) }] });
+      const { page, errors } = await open(t, engine, { lang, name: "-lost", answer });
+      const hero = page.locator("#view-groups .sv-hero"), read = hero.locator(".sv-read");
+      await hero.locator(".sv-chart svg").waitFor({ timeout: boot });
+      assert((await hero.locator(".sv-big").getAttribute("title")).endsWith(w.why), await hero.locator(".sv-big").getAttribute("title"));
+      const over = async (i) => {
+        const b = await hero.locator(".sv-chart").boundingBox();
+        await page.mouse.move(b.x + (b.width - 2) * (i / 2) + 1, b.y + b.height / 2);
+        return read.textContent();
+      };
+      for (const whose of ["every group", "a picked group"]) {
+        const said = [await over(0), await over(1), await over(2)];
+        for (const [i, v] of [w.cache, w.input, w.saved].entries()) assert(said[i].includes(v), `${whose}: ${said[i]}, not ${v}`);
+        said.forEach(noPlaceholder);
+        if (whose === "every group") {
+          await hero.locator('.sv-group[data-id="mix"]').click();
+          await page.waitForFunction(() => document.querySelector("#view-groups .sv-read")?.textContent.startsWith("Mix"));
+        }
+      }
+      // a period that nets no saving has no row to unfold: its line says it
+      alone = 28;
+      await page.evaluate(() => {
+        const now = Date.now;
+        Date.now = () => now() + 61e3;
+        window.dispatchEvent(new Event("focus"));
+      });
+      await hero.locator(".sv-none").waitFor();
+      assert((await hero.locator(".sv-none").getAttribute("title")).endsWith(w.why), await hero.locator(".sv-none").getAttribute("title"));
+      assert.deepEqual(errors, []);
+    });
+  }
+
   test(`${engine}: with motion on, the figures roll up, the chart sweeps in and the rows follow`, async (t) => {
     const { page, errors } = await open(t, engine, { motion: "no-preference" });
     // every figure the sidebar's card and the page's say on the way, kept
     await page.evaluate(() => {
       window.said = { side: [], big: [] };
       new MutationObserver(() => {
-        const s = document.querySelector("#side .sv-side .sv-v")?.textContent, b = document.querySelector("#view-groups .sv-big")?.textContent;
+        const s = document.querySelector("#side .sv-side .sv-v .sv-n")?.textContent, b = document.querySelector("#view-groups .sv-big .sv-n")?.textContent;
         if (s && s !== window.said.side.at(-1)) window.said.side.push(s);
         if (b && b !== window.said.big.at(-1)) window.said.big.push(b);
       }).observe(document.body, { subtree: true, childList: true, characterData: true });
     });
-    await page.waitForFunction(() => document.querySelector("#view-groups .sv-big")?.textContent === "$51.30" && document.querySelector("#side .sv-side .sv-v")?.textContent === "$51.30", null, { timeout: boot });
+    await page.waitForFunction(() => document.querySelector("#view-groups .sv-big .sv-n")?.textContent === "$51.30" && document.querySelector("#side .sv-side .sv-v .sv-n")?.textContent === "$51.30", null, { timeout: boot });
     const said = await page.evaluate(() => window.said);
     const n = (v) => Number(v.slice(1).replace(/,/g, ""));
     for (const k of ["side", "big"]) {
@@ -281,7 +372,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     // a new period: the big figure rolls from the old one, down this time
     await page.evaluate(() => { window.said.big = []; });
     await page.locator('#view-groups .sv-pers .opt[data-period="7d"]').click();
-    await page.waitForFunction(() => document.querySelector("#view-groups .sv-big")?.textContent === "$6.30");
+    await page.waitForFunction(() => document.querySelector("#view-groups .sv-big .sv-n")?.textContent === "$6.30");
     const down = (await page.evaluate(() => window.said.big)).map(n);
     assert(down.length >= 3 && down.every((x, i) => !i || x <= down[i - 1]), `rolled down: ${down.join(" ")}`);
     assert.deepEqual(errors, []);
@@ -340,19 +431,19 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const side = page.locator("#side .side-foot .sv-side");
       await side.waitFor({ timeout: boot });
       assert.equal(await side.locator(".sv-k").textContent(), w.k);
-      assert.equal(await side.locator(".sv-v").textContent(), "$0.00", "never below zero");
+      assert.equal(await side.locator(".sv-v").textContent(), w.s + "0.00", "never below zero");
       assert.equal(await side.locator(".sv-sub").textContent(), w.month, "no percent of nothing");
       assert.equal(await side.locator(".sv-spark").count(), 0, "no line of nothing");
       // Japanese and Korean name the one it is held against first
       const title = await side.getAttribute("title");
       for (const v of ["$59.67", "$58.10"]) assert.ok(title.includes(v), `what was spent, against what: ${title}`);
-      assert.equal(await side.locator(".sv-go").getAttribute("aria-label"), `${w.k} $0.00 · ${w.month}`);
+      assert.equal(await side.locator(".sv-go").getAttribute("aria-label"), `${w.aria} $0.00 · ${w.month}`);
       const cut = await side.evaluate((e) => [...e.querySelectorAll(".sv-k, .sv-v, .sv-sub")].filter((n) => n.scrollWidth > n.clientWidth + 1).map((n) => n.textContent));
       assert.deepEqual(cut, [], "nothing in it cut off");
       // it folds to its row and opens again, as any other
       await side.locator(".sv-go").click();
       await page.waitForFunction(() => document.querySelector("#side .sv-side").classList.contains("folded") && !document.querySelector("#side .sv-side .sv-k"));
-      assert.equal(await side.locator(".sv-v").textContent(), "$0.00");
+      assert.equal(await side.locator(".sv-v").textContent(), w.s + "0.00");
       assert.equal(await side.locator(".sv-pct").count(), 0);
       await side.locator(".sv-go").click();
       await side.locator(".sv-k").waitFor();
@@ -370,7 +461,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const { page, errors, seen } = await open(t, engine, { lang, width: 380, web: true, at: "/?mode=panel", answer: (p) => level(p || "30d"), name: "-level-panel" });
       const strip = page.locator("#view-agents > .sv-stripbox > .sv-strip");
       await strip.waitFor({ timeout: boot });
-      assert.equal(await strip.textContent(), w.k + "$0.00");
+      assert.equal(await strip.textContent(), w.k + w.s + "0.00");
       assert.equal((await strip.getAttribute("title")).split("\n")[0], w.month);
       const cut = await strip.evaluate((e) => [e, e.querySelector(".sv-k")].filter((n) => n.scrollWidth > n.clientWidth).length);
       assert.equal(cut, 0, "nothing in it cut off");
@@ -380,6 +471,24 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.deepEqual(errors, []);
     });
   }
+
+  // the word never stands without its figure while a period is read
+  test(`${engine}: a period not read yet says no "Saved" of nothing`, async (t) => {
+    let go;
+    const held = new Promise((r) => { go = r; });
+    const { page, errors, seen } = await open(t, engine, { answer: async (p) => { if (p === "7d") await held; return saved[p || "30d"]; }, name: "-unread" });
+    const hero = page.locator("#view-groups .sv-hero");
+    await hero.locator(".sv-big").waitFor({ timeout: boot });
+    await hero.locator('.sv-pers .opt[data-period="7d"]').click();
+    for (let i = 0; i < 50 && !seen.periods.includes("7d"); i++) await page.waitForTimeout(100);
+    assert.equal(await hero.locator(".sv-none").textContent(), "");
+    assert.equal(await page.locator(".sv-big:visible, .sv-v:visible, .sv-side:visible").count(), 0, "no sum, nor its word");
+    go();
+    await hero.locator(".sv-big").waitFor();
+    assert.equal(await hero.locator(".sv-big").textContent(), "Saved $6.30");
+    assert.equal(await page.locator("#side .sv-side .sv-v").textContent(), "Saved $6.30");
+    assert.deepEqual(errors, []);
+  });
 
   for (const [what, answer] of [["no call", none], ["no call of a known price", unknown]]) {
     test(`${engine}: ${what}, nothing said`, async (t) => {

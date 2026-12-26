@@ -3,7 +3,7 @@ package gateway
 import (
 	"bytes"
 	"encoding/json"
-	"strconv"
+	"slices"
 	"strings"
 
 	"github.com/tidwall/gjson"
@@ -81,36 +81,120 @@ func notesPlaceholders(p provider.Provider, from provider.Protocol, body []byte)
 // as it is; the edit is made in place in the bytes, the rest as the
 // client wrote it.
 func withPlaceholderNote(from provider.Protocol, body []byte) []byte {
+	return placeholderNoteIn(from, body).in(body)
+}
+
+// placeholderNoteIn is the change withPlaceholderNote makes to body, none
+// when it is returned as it is.
+func placeholderNoteIn(from provider.Protocol, body []byte) bodySplice {
 	// read where it lies: gjson.ParseBytes and string(body) each copied
 	// the whole conversation, on every request of a masked one
-	if !gjson.ValidBytes(body) || firstByte(body) != '{' || !redact.HasPlaceholder(bytesStr(body)) {
-		return body
+	if firstByte(body) != '{' || placeholderIn(body) < 0 {
+		return bodySplice{}
+	}
+	if len(body) < validMemoMin {
+		if !gjson.ValidBytes(body) {
+			return bodySplice{}
+		}
+	} else if valid, _ := longBody(body); !valid {
+		return bodySplice{}
 	}
 	switch from {
 	case provider.Anthropic:
-		return withNoteAnthropic(body)
+		return noteInAnthropic(body)
 	case provider.Chat:
-		return withNoteChat(body)
+		return noteInChat(body)
 	case provider.Responses:
-		return withNoteResponses(body)
+		return noteInResponses(body)
 	case provider.Gemini:
-		return withNoteGemini(body)
+		return noteInGemini(body)
 	}
-	return body
+	return bodySplice{}
 }
 
-// holds says whether r's text has a placeholder.
-func holdsPlaceholder(r gjson.Result) bool { return r.Exists() && redact.HasPlaceholder(r.Raw) }
+// placeholderWalk finds the placeholders of a text, written as masking
+// writes them, one after the other. An agent's own code is full of single
+// braces, which a search for two of them stopped at each of.
+type placeholderWalk struct {
+	b  []byte
+	at int // read up to here
+	n  needle
+}
 
-// earliest is the index of the first element of the array r with a
-// placeholder, -1 for none.
-func earliest(r gjson.Result) int {
-	for i, e := range r.Array() {
-		if holdsPlaceholder(e) {
-			return i
+func placeholdersOf(b []byte) placeholderWalk {
+	n := needleIn(b, "{{")
+	n.pair, n.l = true, 1-n.k
+	return placeholderWalk{b: b, n: n}
+}
+
+// next is where the next placeholder is and how long; -1 when there is none.
+func (w *placeholderWalk) next() (i, size int) {
+	for {
+		i := w.n.index(w.b[w.at:])
+		if i < 0 {
+			w.at = len(w.b)
+			return -1, 0
 		}
+		i += w.at
+		if size := redact.PlaceholderLen(bytesStr(w.b[i:])); size > 0 {
+			w.at = i + size
+			return i, size
+		}
+		w.at = i + 1
 	}
-	return -1
+}
+
+// placeholderIn is where b first has a placeholder, in JSON or not; -1 for
+// none.
+func placeholderIn(b []byte) int {
+	w := placeholdersOf(b)
+	i, _ := w.next()
+	return i
+}
+
+// holdsPlaceholder says whether r's text has a placeholder.
+func holdsPlaceholder(r gjson.Result) bool { return placeholderIn(eventBytes(r.Raw)) >= 0 }
+
+// earliest is the first element of the list r of body with a placeholder.
+// ok is false when r has none; el is nil when r has one and is no list. A
+// placeholder lies in one string, and so in one element: the first one's
+// place says which, and no element is read for it.
+func earliest(body []byte, r gjson.Result) (el []byte, ok bool) {
+	fromEarliest(body, r, func(e []byte) bool {
+		el, ok = e, true
+		return false
+	})
+	return el, ok
+}
+
+// fromEarliest calls f with the element earliest is and those after it,
+// until f returns false.
+func fromEarliest(body []byte, r gjson.Result, f func(el []byte) bool) {
+	if !at(body, r) {
+		return
+	}
+	list := body[r.Index : r.Index+len(r.Raw)]
+	p := placeholderIn(list)
+	if p < 0 {
+		return
+	}
+	if list[0] != '[' {
+		f(nil)
+		return
+	}
+	first := startOf(list) + uintptr(p)
+	eachElement(list, func(el []byte) bool {
+		return startOf(el)+uintptr(len(el)) <= first || f(el)
+	})
+}
+
+// memberIn is el's value of key, placed in body, which el is a part of.
+func memberIn(body, el []byte, key string) gjson.Result {
+	r := gjson.Get(bytesStr(el), key)
+	if from, ok := offsetIn(body, el); ok && r.Index > 0 {
+		r.Index += from
+	}
+	return r
 }
 
 // anyHolds says whether an element of the array r that ok picks holds a
@@ -124,118 +208,126 @@ func anyHolds(r gjson.Result, ok func(gjson.Result) bool) bool {
 	return false
 }
 
-func withNoteAnthropic(body []byte) []byte {
+func noteInAnthropic(body []byte) bodySplice {
 	s := topView(body, "system")
 	if !holdsPlaceholder(s) && !holdsPlaceholder(topView(body, "tools")) {
-		i := earliest(topView(body, "messages"))
-		if i < 0 {
-			return body
+		el, ok := earliest(body, topView(body, "messages"))
+		if !ok {
+			return bodySplice{}
 		}
 		// a tool's output, tool_result or a server tool's own
 		// (web_search_tool_result, mcp_tool_result…), is told after it
-		c := gjson.GetBytes(body, "messages."+strconv.Itoa(i)+".content")
+		c := memberIn(body, el, "content")
 		if c.IsArray() && anyHolds(c, func(b gjson.Result) bool { return strings.HasSuffix(b.Get("type").String(), "tool_result") }) {
-			return appended(body, c, textPart("text"))
+			return appending(body, c, textPart("text"))
 		}
 	}
 	switch {
 	case !s.Exists():
-		return withTopField(body, "system", noteQuoted(placeholderNote))
+		return topField(body, "system", noteQuoted(placeholderNote))
 	case s.Type == gjson.Null:
-		return spliced(body, s, noteQuoted(placeholderNote))
+		return splice(body, s, noteQuoted(placeholderNote))
 	case s.Type == gjson.String:
-		return spliced(body, s, noteQuoted(withLine(s.String(), placeholderNote)))
+		return splice(body, s, noteQuoted(withLine(s.String(), placeholderNote)))
 	case s.IsArray():
-		return appended(body, s, textPart("text"))
+		return appending(body, s, textPart("text"))
 	}
-	return body
+	return bodySplice{}
 }
 
-func withNoteChat(body []byte) []byte {
+func noteInChat(body []byte) bodySplice {
 	msgs := topView(body, "messages")
 	if !msgs.IsArray() {
-		return body
+		return bodySplice{}
 	}
 	tools := holdsPlaceholder(topView(body, "tools"))
-	i := earliest(msgs)
-	if i < 0 && !tools {
-		return body
-	}
-	if i >= 0 && !tools {
+	if !tools {
+		el, ok := earliest(body, msgs)
+		if !ok {
+			return bodySplice{}
+		}
 		// a tool's output is told after what it has
-		if role := msgs.Array()[i].Get("role").String(); role == "tool" || role == "function" {
-			return withNoteOnChatMessage(body, i)
+		if role := roleOf(el); role == "tool" || role == "function" {
+			return noteOnChatMessage(body, el)
 		}
 	}
 	// the instructions: the first system message, or one of their own
-	for j, m := range msgs.Array() {
-		if isSystemRole(m) {
-			return withNoteOnChatMessage(body, j)
+	var system []byte
+	eachElement(body[msgs.Index:msgs.Index+len(msgs.Raw)], func(el []byte) bool {
+		if systemRole(roleOf(el)) {
+			system = el
 		}
+		return system == nil
+	})
+	if system != nil {
+		return noteOnChatMessage(body, system)
 	}
-	return prepended(body, msgs, noteJSON(map[string]any{"role": "system", "content": placeholderNote}))
+	return prepending(body, msgs, noteJSON(map[string]any{"role": "system", "content": placeholderNote}))
 }
 
-// withNoteOnChatMessage is body with the note after the content of Chat
-// message i.
-func withNoteOnChatMessage(body []byte, i int) []byte {
-	c := gjson.GetBytes(body, "messages."+strconv.Itoa(i)+".content")
+// noteOnChatMessage puts the note after the content of body's Chat message
+// el.
+func noteOnChatMessage(body, el []byte) bodySplice {
+	c := memberIn(body, el, "content")
 	switch {
 	case c.Type == gjson.String:
-		return spliced(body, c, noteQuoted(withLine(c.String(), placeholderNote)))
+		return splice(body, c, noteQuoted(withLine(c.String(), placeholderNote)))
 	case c.IsArray():
-		return appended(body, c, textPart("text"))
+		return appending(body, c, textPart("text"))
 	case c.Type == gjson.Null:
-		return spliced(body, c, noteQuoted(placeholderNote))
+		return splice(body, c, noteQuoted(placeholderNote))
 	}
-	return body
+	return bodySplice{}
 }
 
-func isSystemRole(m gjson.Result) bool {
-	role := m.Get("role").String()
-	return role == "system" || role == "developer"
-}
+// roleOf is the role of the message el.
+func roleOf(el []byte) string { return gjson.Get(bytesStr(el), "role").String() }
 
-func withNoteResponses(body []byte) []byte {
+func isSystemRole(m gjson.Result) bool { return systemRole(m.Get("role").String()) }
+
+func systemRole(role string) bool { return role == "system" || role == "developer" }
+
+func noteInResponses(body []byte) bodySplice {
 	in := topView(body, "input")
 	dev := noteJSON(map[string]any{"type": "message", "role": "developer", "content": []any{map[string]any{"type": "input_text", "text": placeholderNote}}})
 	if in.Type == gjson.String {
 		user := noteJSON(map[string]any{"role": "user", "content": in.String()})
-		return spliced(body, in, []byte("["+string(dev)+","+string(user)+"]"))
+		return splice(body, in, []byte("["+string(dev)+","+string(user)+"]"))
 	}
 	if !in.IsArray() {
-		return body
+		return bodySplice{}
 	}
 	if holdsPlaceholder(topView(body, "instructions")) || holdsPlaceholder(topView(body, "tools")) {
-		return prepended(body, in, dev)
-	}
-	items := in.Array()
-	i := earliest(in)
-	if i < 0 {
-		return body
+		return prepending(body, in, dev)
 	}
 	// a person's message is told right before it: what follows it is the
 	// model's to answer. An assistant's message or a call stays beside
-	// what it belongs with (a reasoning item before it), told after
-	if isSystemRole(items[i]) || items[i].Get("role").String() == "user" {
-		first := gjson.GetBytes(body, "input."+strconv.Itoa(i))
-		if !at(body, first) {
-			return body
+	// what it belongs with (a reasoning item before it), told after it and
+	// the outputs beside it: a call's run of outputs stays whole
+	var last []byte
+	before := false
+	fromEarliest(body, in, func(el []byte) bool {
+		if last != nil && !strings.HasSuffix(gjson.Get(bytesStr(el), "type").String(), "_call_output") {
+			return false
 		}
-		return insertAt(body, first.Index, string(dev)+",")
+		if last == nil {
+			role := roleOf(el)
+			before = systemRole(role) || role == "user"
+		}
+		last = el
+		return !before
+	})
+	i, ok := offsetIn(body, last)
+	switch {
+	case !ok:
+		return bodySplice{}
+	case before:
+		return bodySplice{at: i, now: string(dev) + ","}
 	}
-	// after the outputs beside it: a call's run of outputs stays whole
-	for i+1 < len(items) && strings.HasSuffix(items[i+1].Get("type").String(), "_call_output") {
-		i++
-	}
-	last := gjson.GetBytes(body, "input."+strconv.Itoa(i))
-	if !at(body, last) {
-		return body
-	}
-	return insertAt(body, last.Index+len(last.Raw), ","+string(dev))
+	return bodySplice{at: i + len(last), now: "," + string(dev)}
 }
 
-func withNoteGemini(body []byte) []byte {
+func noteInGemini(body []byte) bodySplice {
 	key, si := "systemInstruction", gjson.Result{}
 	for _, k := range []string{"systemInstruction", "system_instruction"} {
 		if r := topView(body, k); r.Exists() && (!si.Exists() || si.Type == gjson.Null) {
@@ -243,9 +335,9 @@ func withNoteGemini(body []byte) []byte {
 		}
 	}
 	if !holdsPlaceholder(si) && !holdsPlaceholder(topView(body, "tools")) {
-		i := earliest(topView(body, "contents"))
-		if i < 0 {
-			return body
+		el, ok := earliest(body, topView(body, "contents"))
+		if !ok {
+			return bodySplice{}
 		}
 		// a tool's output (functionResponse) is told after what it has,
 		// unless the client sent it as role "model" (Antigravity CLI,
@@ -253,25 +345,24 @@ func withNoteGemini(body []byte) []byte {
 		// trailing model prefill that Gemini upstreams reject with 400
 		// ("Requests ending with a model turn are not supported"). Fall
 		// through to systemInstruction instead.
-		role := gjson.GetBytes(body, "contents."+strconv.Itoa(i)+".role").String()
-		parts := gjson.GetBytes(body, "contents."+strconv.Itoa(i)+".parts")
-		if !strings.EqualFold(role, "model") && parts.IsArray() && anyHolds(parts, func(p gjson.Result) bool {
+		parts := memberIn(body, el, "parts")
+		if !strings.EqualFold(roleOf(el), "model") && parts.IsArray() && anyHolds(parts, func(p gjson.Result) bool {
 			return p.Get("functionResponse").Exists() || p.Get("function_response").Exists()
 		}) {
-			return appended(body, parts, noteJSON(map[string]any{"text": noteBlock}))
+			return appending(body, parts, noteJSON(map[string]any{"text": noteBlock}))
 		}
 	}
 	own := noteJSON(map[string]any{"parts": []any{map[string]any{"text": placeholderNote}}})
 	switch {
 	case !si.Exists():
-		return withTopField(body, key, own)
+		return topField(body, key, own)
 	case si.Type == gjson.Null:
-		return spliced(body, si, own)
+		return splice(body, si, own)
 	}
 	if parts := si.Get("parts"); parts.IsArray() {
-		return appended(body, parts, noteJSON(map[string]any{"text": noteBlock}))
+		return appending(body, parts, noteJSON(map[string]any{"text": noteBlock}))
 	}
-	return body
+	return bodySplice{}
 }
 
 // textPart is placeholderNote as a content part of the given type.
@@ -298,52 +389,57 @@ func at(body []byte, r gjson.Result) bool {
 
 // spliced is body with r's value replaced by v.
 func spliced(body []byte, r gjson.Result, v []byte) []byte {
-	if !at(body, r) {
-		return body
-	}
-	out := make([]byte, 0, len(body)+len(v))
-	out = append(out, body[:r.Index]...)
-	out = append(out, v...)
-	return append(out, body[r.Index+len(r.Raw):]...)
+	return splice(body, r, v).in(body)
 }
 
-// appended is body with item added at the end of the array r.
-func appended(body []byte, r gjson.Result, item []byte) []byte {
+func splice(body []byte, r gjson.Result, v []byte) bodySplice {
 	if !at(body, r) {
-		return body
+		return bodySplice{}
+	}
+	return bodySplice{at: r.Index, old: len(r.Raw), now: bytesStr(v)}
+}
+
+// appending adds item at the end of body's array r.
+func appending(body []byte, r gjson.Result, item []byte) bodySplice {
+	if !at(body, r) {
+		return bodySplice{}
 	}
 	end := r.Index + len(r.Raw) - 1 // its ]
 	sep := ","
-	if len(r.Array()) == 0 {
+	if firstByte(body[r.Index+1:]) == ']' {
 		sep = ""
 	}
-	return insertAt(body, end, sep+string(item))
+	return bodySplice{at: end, now: sep + string(item)}
 }
 
-// prepended is body with item put first in the array r.
-func prepended(body []byte, r gjson.Result, item []byte) []byte {
+// prepending puts item first in body's array r.
+func prepending(body []byte, r gjson.Result, item []byte) bodySplice {
 	if !at(body, r) {
-		return body
+		return bodySplice{}
 	}
 	sep := ","
-	if len(r.Array()) == 0 {
+	if firstByte(body[r.Index+1:]) == ']' {
 		sep = ""
 	}
-	return insertAt(body, r.Index+1, string(item)+sep)
+	return bodySplice{at: r.Index + 1, now: string(item) + sep}
 }
 
 // withTopField is the object body with a field it doesn't have added
 // first.
 func withTopField(body []byte, key string, v []byte) []byte {
+	return topField(body, key, v).in(body)
+}
+
+func topField(body []byte, key string, v []byte) bodySplice {
 	i := bytes.IndexByte(body, '{')
 	if i < 0 {
-		return body
+		return bodySplice{}
 	}
 	sep := ","
 	if firstByte(body[i+1:]) == '}' {
 		sep = ""
 	}
-	return insertAt(body, i+1, string(noteQuoted(key))+":"+string(v)+sep)
+	return bodySplice{at: i + 1, now: string(noteQuoted(key)) + ":" + string(v) + sep}
 }
 
 // firstByte is b's first byte that isn't JSON's white space, 0 for none.
@@ -359,8 +455,56 @@ func firstByte(b []byte) byte {
 }
 
 func insertAt(body []byte, i int, s string) []byte {
-	out := make([]byte, 0, len(body)+len(s))
-	out = append(out, body[:i]...)
-	out = append(out, s...)
-	return append(out, body[i:]...)
+	return bodySplice{at: i, now: s}.in(body)
+}
+
+// bodySplice is one change to a body: its old bytes at at become now. One
+// with no now changes nothing.
+type bodySplice struct {
+	at, old int
+	now     string
+}
+
+// in is body with the change made, in bytes of its own, or body itself.
+func (s bodySplice) in(body []byte) []byte {
+	if s.now == "" {
+		return body
+	}
+	out := make([]byte, 0, len(body)-s.old+len(s.now))
+	out = append(out, body[:s.at]...)
+	out = append(out, s.now...)
+	return append(out, body[s.at+s.old:]...)
+}
+
+// known is what is known of out, body with the change made to it, of what is
+// known of body when that is held; nil when the change isn't inside one
+// field of body, and out is to be read for itself.
+func (s bodySplice) known(body, out []byte) *heldLong {
+	was, held := heldLongOf(body)
+	if !held || !was.valid || len(out) < validMemoMin {
+		return nil
+	}
+	at, end := s.at-skipJSONSpace(body, 0), len(s.now)-s.old
+	i := slices.IndexFunc(was.members, func(m memberSpan) bool {
+		// all of the value, or a part of it that leaves its first and last
+		// byte: the field ends where it did
+		return m.v0 == at && m.v1 == at+s.old || m.v0 < at && at+s.old < m.v1
+	})
+	if i < 0 {
+		return nil
+	}
+	m := was.members[i]
+	e := longAfter(body, out, shiftMembers(was.members, m.v0, m.v1-m.v0, m.v1-m.v0+end),
+		bodyEdit{at: s.at, old: s.old, now: len(s.now)})
+	if was.indexed && !e.indexed && out[was.list] == '[' {
+		// changed in the conversation: that is read for itself, but for the
+		// first part of it, known since the request before
+		if _, talk, ok := checkTalk(out, was.list); ok {
+			e.talkRead = talk
+			if e.seen != nil {
+				e.seen.past, e.seen.list = talk.past, talk.list
+			}
+		}
+	}
+	return e
 }

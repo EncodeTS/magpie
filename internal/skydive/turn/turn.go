@@ -19,6 +19,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/yetone/magpie/internal/lazyre"
 )
 
 const (
@@ -33,6 +35,18 @@ const (
 	RequestEvent  = "computer.still.request"
 	StillEvent    = "computer.still"
 	FinishedEvent = "computer.turn.finished"
+
+	// HeardEvent gives the client the words of something the user said
+	// aloud, which a session worked in turns has written down, and
+	// UnheardEvent why it couldn't be. Spoken is the source of an
+	// input.text.append whose text was said, not typed.
+	HeardEvent   = "input.audio.transcribed"
+	UnheardEvent = "input.audio.failed"
+	Spoken       = "spoken"
+
+	// SpeechKey is the member of an offer's session that says what the user
+	// speaks, as a Speech, for the model that writes it down.
+	SpeechKey = "speech"
 
 	// StopText is what the client sends when the user presses Stop, and
 	// GoOnText when they press Resume and say nothing else. A model that
@@ -56,10 +70,33 @@ const (
 	MaxStill = 8 << 20
 )
 
+// Speech is what a client knows of the languages its user speaks, as tags
+// (zh, en-US).
+type Speech struct {
+	Language string   `json:"language,omitempty"` // the one they chose
+	Known    []string `json:"known,omitempty"`    // else the ones they use their Mac in
+}
+
 // ByStills says model is one that works in turns, seeing still pictures:
 // any but ChatGPT's own desktop models (sd-…), "" being the usual one of
 // those.
 func ByStills(model string) bool { return model != "" && !strings.HasPrefix(model, "sd-") }
+
+var (
+	// Bold is a pair of marks: the ** of 2**8 and of **kwargs is what is
+	// written.
+	bold  = lazyre.New(`(^|[^0-9A-Za-z*])\*\*([^\s*](?:[^*\n]*[^\s*])?)\*\*`)
+	ticks = lazyre.New("`+([^`\n]+)`+")
+	heads = lazyre.New(`(?m:^[ \t]*#{1,6}[ \t]+)`)
+)
+
+// Plain is a model's words as a window shows them that knows no Markdown:
+// many a model marks what matters in its answer.
+func Plain(s string) string {
+	s = bold.ReplaceAllString(s, "$1$2")
+	s = ticks.ReplaceAllString(s, "$1")
+	return strings.TrimSpace(heads.ReplaceAllString(s, ""))
+}
 
 // Request asks for one picture. The client takes it once the screen has
 // been the same for Quiet since the request, or after Most whatever moves:
@@ -105,6 +142,7 @@ type Still struct {
 	Width, Height int
 	Type          string
 	At            time.Time // when the screen was like this
+	Held          []string  // the keys and buttons the model holds down
 	Data          []byte
 
 	Code, Message string
@@ -120,6 +158,7 @@ type stillJSON struct {
 	Height int        `json:"height,omitempty"`
 	Media  string     `json:"media_type,omitempty"`
 	At     float64    `json:"capture_ntp_ms,omitempty"`
+	Held   []string   `json:"held,omitempty"`
 	Data   []byte     `json:"data,omitempty"`
 	Error  *errorJSON `json:"error,omitempty"`
 }
@@ -141,7 +180,7 @@ func (s Still) Events() [][]byte {
 			return [][]byte{b}
 		}
 		if i == 0 {
-			v.Width, v.Height, v.Media, v.At = s.Width, s.Height, s.Type, NTP(s.At)
+			v.Width, v.Height, v.Media, v.At, v.Held = s.Width, s.Height, s.Type, NTP(s.At), s.Held
 		}
 		v.Data = s.Data[i*partBytes : min(len(s.Data), (i+1)*partBytes)]
 		b, _ := json.Marshal(v)
@@ -177,7 +216,7 @@ func (j *Joiner) Add(b []byte) (*Still, error) {
 			*j = Joiner{}
 			return nil, fmt.Errorf("a picture of %d parts, %d by %d", v.Parts, v.Width, v.Height)
 		}
-		*j = Joiner{s: Still{ID: v.ID, Width: v.Width, Height: v.Height, Type: orElse(v.Media, StillType), At: FromNTP(v.At)}, parts: v.Parts}
+		*j = Joiner{s: Still{ID: v.ID, Width: v.Width, Height: v.Height, Type: orElse(v.Media, StillType), At: FromNTP(v.At), Held: v.Held}, parts: v.Parts}
 	} else if v.ID != j.s.ID || v.Seq != j.next {
 		return nil, fmt.Errorf("part %d of picture %q, after %d of %q", v.Seq, v.ID, j.next-1, j.s.ID)
 	}
@@ -211,6 +250,27 @@ func ParseFinished(b []byte) string {
 	}
 	_ = json.Unmarshal(b, &v)
 	return v.Text
+}
+
+// Hears says an answer takes the user's voice: its first sound is one the far
+// end receives.
+func Hears(sdp string) bool {
+	in, way := false, ""
+	takes := func() bool { return in && way != "inactive" && way != "sendonly" }
+	for line := range strings.Lines(sdp) {
+		switch line = strings.TrimSpace(line); {
+		case strings.HasPrefix(line, "m="):
+			if in {
+				return takes()
+			}
+			if in = strings.HasPrefix(line, "m=audio "); in && strings.HasPrefix(line, "m=audio 0 ") {
+				return false // refused
+			}
+		case in && (line == "a=recvonly" || line == "a=sendrecv" || line == "a=inactive" || line == "a=sendonly"):
+			way = line[2:]
+		}
+	}
+	return takes()
 }
 
 // NTP is t in the milliseconds since 1900 that the protocol's capture times

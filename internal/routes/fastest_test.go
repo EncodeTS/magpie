@@ -1,6 +1,7 @@
 package routes
 
 import (
+	"maps"
 	"slices"
 	"testing"
 )
@@ -45,6 +46,20 @@ func TestFastestOrdersBySpeedLately(t *testing.T) {
 			seats: []Seat{{Key: "a", TTFT: 2500, TPS: 1000}, {Key: "b", TTFT: 1000},
 				{Key: "c", TTFT: 3000, TPS: 100}, {Key: "d", TTFT: 3000, TPS: 50}},
 			want: []int{0, 1, 2, 3},
+		},
+		{
+			// cheez_ai on X: a answers sooner, but this request, with
+			// images in it, takes 10s more to go up to it
+			name:  "a slow upload goes behind for a large request",
+			seats: []Seat{{Key: "a", TTFT: 800, TPS: 100, Upload: 10000}, {Key: "b", TTFT: 2000, TPS: 50}, {Key: "c", TTFT: 9000, TPS: 50}},
+			want:  []int{1, 0, 2},
+		},
+		{
+			// the same seats, a request no bigger than those they were
+			// timed by: as without an upload
+			name:  "and stays ahead for a small one",
+			seats: []Seat{{Key: "a", TTFT: 800, TPS: 100}, {Key: "b", TTFT: 2000, TPS: 50}, {Key: "c", TTFT: 9000, TPS: 50}},
+			want:  []int{0, 1, 2},
 		},
 		{
 			name:  "none measured: their order",
@@ -158,5 +173,38 @@ func TestProbeKeptGivesTheTurnBack(t *testing.T) {
 	ProbeKept("kept", true)
 	if got := Fastest.Order("kept", seats); got[0] != 1 {
 		t.Fatalf("a probe given back went to %v, want b again", got)
+	}
+}
+
+// A seat whose answers to such a request are never timed (a picture, a clip
+// of speech, an embedding) is given no turn to be measured: the one in
+// ProbeEvery went out for nothing, every time. One beside it that can be
+// timed still gets its turn.
+func TestFastestLeavesTheUntimedNoTurn(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		seats []Seat
+		first map[int]int
+	}{
+		{"none can be timed", []Seat{{Key: "a", Untimed: true}, {Key: "b", Untimed: true}, {Key: "c", Untimed: true}}, map[int]int{0: 4 * ProbeEvery}},
+		{"one beside a measured one", []Seat{{Key: "a", TTFT: 500}, {Key: "b", Untimed: true}}, map[int]int{0: 4 * ProbeEvery}},
+		{"one can be", []Seat{{Key: "a", TTFT: 500}, {Key: "b", Untimed: true}, {Key: "c"}}, map[int]int{0: 4*ProbeEvery - 4, 2: 4}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			firsts := map[int]int{}
+			for range 4 * ProbeEvery {
+				got := Fastest.Order("untimed:"+c.name, c.seats)
+				if len(got) != len(c.seats) {
+					t.Fatalf("got %v", got)
+				}
+				firsts[got[0]]++
+			}
+			if !maps.Equal(firsts, c.first) {
+				t.Errorf("went first %v, want %v", firsts, c.first)
+			}
+			if counted, probed := Probing(c.seats[:2], []int{1, 0}); counted || probed {
+				t.Errorf("counted %v, probed %v: the first two hold none to measure", counted, probed)
+			}
+		})
 	}
 }

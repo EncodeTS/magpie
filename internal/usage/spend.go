@@ -127,7 +127,7 @@ func isFresh(at time.Time) bool { return time.Since(at) < spendFresh && !at.Afte
 // it is unknown spend, never a day with none. Calls an app reported or that
 // were turned away are no more this key's spend than they are in KeySpent.
 func KeySpentShared(keyID string, start time.Time) (float64, bool) {
-	srcs, _ := sharedSources(start)
+	srcs, _ := syncedSources(start)
 	// the days as they are now: a memo of the same days, unchanged, read
 	// less than spendFresh ago is the sum still (/api/providers and the
 	// Usage page's cards ask it on every poll)
@@ -207,12 +207,13 @@ func lateCoster() func(Record) (float64, bool) {
 	}
 }
 
-// spentWriting tells what keeps sums of r's key and provider that Append is
+// spentWriting tells what keeps sums of r's key, provider and model that Append is
 // about to write r: one read from the log from now until spentNew may have
 // it already, and counting it there again would have it twice.
 func spentWriting(r Record) {
 	if providerSpendCounts(r) {
 		providerSpendMemo.writing(r.Provider)
+		modelSpendMemo.writing(modelKey(r.Provider, r.Model))
 	}
 	if spendCounts(r) {
 		spendMemo.writing(r.ProviderKeyID)
@@ -224,7 +225,7 @@ func spentNew(r Record) {
 	// the last of Append's steps, once its line is written: a reader
 	// waiting for the next row is woken (Appended)
 	defer appended()
-	// and in its provider's, for its budgets
+	// and in its provider's and its model's, for budgets and pauses
 	providerSpentNew(r)
 	if !spendCounts(r) {
 		return

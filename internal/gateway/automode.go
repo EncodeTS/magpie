@@ -47,6 +47,8 @@ import (
 // /model can take a session from a reviewed model to one that isn't, so
 // either turns the review off; Claude Code's environment, the shell's
 // included, can't be read from here to tell whether it would fall back.
+// From 2027-02-16 Claude Code 2.1.345 and later heed no "0" and have no
+// classifier of their own (internal/agent's claude_localcheck.go).
 //
 // Locally, the classifier is a request of its own on the session's model:
 // the transcript in <transcript> blocks, a system prompt asking for
@@ -269,7 +271,12 @@ func autoModeClassifierAsk(body []byte) bool {
 // a title's. Only with no gateway key: a request on a key shared with
 // others is held as before, whatever its body says.
 func capsPass(r *http.Request, agent string, from provider.Protocol, body []byte) bool {
-	return agent == "claude" && from == provider.Anthropic && access.Caller(r.Context()).KeyID == "" && autoModeClassifierAsk(body)
+	if agent != "claude" || access.Caller(r.Context()).KeyID != "" {
+		return false
+	}
+	// and magpie's own check of an action in Manual mode (claudeCheck)
+	_, check := r.Context().Value(onlyAtKey{}).(onlyAt)
+	return check || from == provider.Anthropic && autoModeClassifierAsk(body)
 }
 
 // capsPassing is ms with each member's provider set to pass the caps.

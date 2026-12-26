@@ -63,6 +63,30 @@ async function selectConnectKey(id) {
     if (view === "gateway") renderConnect();
   } catch (e) { status(t(e.message), "err"); }
 }
+// gatewayHeld: while the mouse or a finger is down on the page, what would
+// draw it again (draw) waits until it is let go. A press and a lift on two
+// different buttons are no click: a list drawn between them, by the window
+// coming back, the providers' poll or what a key has spent, took the click
+// with it, and now and then a key's models menu didn't open (isaac on
+// Discord). A finger's click comes a while after its lift; a press never
+// let go (dragged out of the window) holds nothing for long.
+let gatewayPress = 0;
+const gatewayLater = new Set();
+const gatewayHeld = (draw) => performance.now() - gatewayPress < 5e3 && !!gatewayPress && !!gatewayLater.add(draw);
+document.addEventListener("pointerdown", (e) => {
+  if (e.button === 0 && !e.ctrlKey && e.target.closest?.("#view-gateway")) gatewayPress = performance.now();
+}, true);
+for (const up of ["pointerup", "pointercancel"]) document.addEventListener(up, (e) => {
+  const press = gatewayPress;
+  if (press) setTimeout(() => {
+    if (gatewayPress !== press) return;
+    gatewayPress = 0;
+    const later = [...gatewayLater];
+    gatewayLater.clear();
+    if (view === "gateway" && providers) for (const draw of later) draw();
+  }, e.pointerType === "mouse" ? 0 : 350);
+}, true);
+
 async function loadGatewayKeys() {
   const read = ++gatewayKeysRead;
   try {
@@ -112,6 +136,7 @@ async function refreshGatewayKeys() {
     hidden === gatewayUsageHidden
   ) return;
   if (gatewayKeyDraft !== null || gatewayLimit !== null || $("#gatewayKeys .rename-in")) return;
+  if (gatewayHeld(refreshGatewayKeys)) return;
   gatewayKeys = keys;
   gatewayAccountNames = names;
   gatewayAccountGroups = groups;
@@ -296,6 +321,7 @@ function renderGatewayKeys() {
   const v = $("#view-gateway"), at = v.scrollTop;
   const f = document.activeElement, field = [...box.querySelectorAll(".adding input")].indexOf(f);
   const caret = field < 0 ? [] : [f.selectionStart, f.selectionEnd];
+  const over = box.querySelector(".acc:hover")?.dataset.key;
   box.replaceChildren();
   $("#addGatewayKey").onclick = addGatewayKey;
   $("#accountGroups").onclick = () => gatewayAccountGroupsEditor();
@@ -321,9 +347,10 @@ function renderGatewayKeys() {
     tick.onclick = () => gatewayKeyAction(k.off ? "on-key" : "off-key", { key: k.id });
     // the copy sits by the key it copies (the owner: stranded among the
     // badges it read as nobody's); Rotate and Remove wait in the row's menu
-    row.append(tick, gatewayRename(k), el("span", "plan mono", k.masked), copyCallerKeyBtn(k), el("span", "grow"), ...gatewayGroupBadge(k), ...(k.browser ? [gatewayBrowserTag()] : k.readOnly ? [gatewayReadOnlyTag()] : k.admin && gatewayKeyCanAdmin(k) ? [gatewayAdminTag(k)] : []), ...(k.memory && gatewayKeyCanAdmin(k) ? [gatewayMemoryTag()] : []), ...(k.library && gatewayKeyCanAdmin(k) ? [gatewayLibraryTag(k)] : []), gatewayModelsBadge(k), ...gatewayKeptOutBadge(k), ...gatewayMCPBadge(k), gatewayQuotasBadge(k), ...(k.browser || k.readOnly ? [] : [gatewayConcurrencyBadge(k), ...gatewaySessionsBadge(k), ...gatewaySkydiveBadge(k), gatewayTierBadge(k), gatewayRoutingBadge(k), gatewayRedactBadge(k)]), gatewayLimitBadge(k), gatewayKeyMore(k));
+    row.append(tick, gatewayRename(k), el("span", "plan mono", k.masked), copyCallerKeyBtn(k), el("span", "grow"), ...gatewayGroupBadge(k), ...(k.browser ? [gatewayBrowserTag()] : k.readOnly ? [gatewayReadOnlyTag()] : k.admin && gatewayKeyCanAdmin(k) ? [gatewayAdminTag(k)] : []), ...(k.memory && gatewayKeyCanAdmin(k) ? [gatewayMemoryTag()] : []), ...(k.library && gatewayKeyCanAdmin(k) ? [gatewayLibraryTag(k)] : []), ...(k.usage && gatewayKeyCanAdmin(k) ? [gatewayUsageTag()] : []), gatewayModelsBadge(k), ...gatewayKeptOutBadge(k), ...gatewayMCPBadge(k), gatewayQuotasBadge(k), ...(k.browser || k.readOnly ? [] : [gatewayConcurrencyBadge(k), ...gatewaySessionsBadge(k), ...gatewaySkydiveBadge(k), ...gatewayLevelsBadge(k), gatewayTierBadge(k), gatewayRoutingBadge(k), gatewayRedactBadge(k)]), gatewayLimitBadge(k), gatewayKeyMore(k));
     const under = gatewayLimit?.id === k.id ? [gatewayLimitEditor(k)] : [...keyUsed(k).map((u) => gatewayLimitLine(k, u)), ...(gatewayUsageHidden ? [] : gatewaySpendLine(k))];
     if (under.length) row.classList.add("with-limit"), row.append(...under);
+    row.onpointerenter = () => gatewayKeyFit(row);
     list.append(row);
   }
   box.append(list);
@@ -331,6 +358,12 @@ function renderGatewayKeys() {
   const page = gatewayKeyPage();
   if (page) box.append(page);
   if (v.scrollTop !== at) v.scrollTop = at;
+  // drawn again under a pointer that stays still, a row keeps its badges
+  const under = rows.find((r) => r.dataset.key === over);
+  if (under) gatewayKeyFit(under);
+  // nor when the list gets another width there (the window put to the side
+  // by a shortcut, the sidebar folded)
+  new ResizeObserver(() => requestAnimationFrame(() => { const r = list.querySelector(".acc[data-key]:hover"); if (r) gatewayKeyFit(r); })).observe(list);
   const back = field < 0 ? null : list.querySelectorAll(".adding input")[field];
   back?.focus({ preventScroll: true });
   back?.setSelectionRange(...caret);
@@ -426,6 +459,50 @@ const REMOVE_GLYPH = "M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5M7 7v4M
 const KEEP_OUT_GLYPH = "M8 1.8a6.2 6.2 0 1 0 0 12.4A6.2 6.2 0 0 0 8 1.8zM3.6 3.6l8.8 8.8";
 const MCP_GLYPH = "M6 2.5v3M10 2.5v3M4.5 5.5h7V8a3.5 3.5 0 0 1-7 0zM8 11.5v2";
 const POWER_GLYPH = "M8 2.5v5M4.8 4.6a4.75 4.75 0 1 0 6.4 0";
+// gatewayKeyFit: a setting that isn't set shows its badge on the row under
+// the pointer, and only whole: each, in the row's order, that fits in the
+// gap before the badges, or past the end of a limit's or the usage's text.
+// It gives back the others, which the row's menu has.
+function gatewayKeyFit(row) {
+  const bs = [...row.querySelectorAll(":scope > .amodels:not(.set)")];
+  for (const b of bs) b.classList.remove("fits");
+  const box = (e) => e.getBoundingClientRect(), z = box(row).width / row.offsetWidth || 1, gap = 9 * z;
+  const words = (e) => { const r = document.createRange(); r.selectNodeContents(e); return r; };
+  // the room each takes whole, and has already: its menu is open, or the
+  // keyboard is on it
+  const all = bs.map((b) => ({ b, whole: box(words(b)).width + 15 * z + gap, has: box(b).width && box(b).width + gap }));
+  const text = row.lastElementChild;
+  let room;
+  if (text.matches(".key-limit, .key-spend")) {
+    const rs = [...words(text).getClientRects()], end = Math.max(...rs.map((r) => r.bottom)) - 4 * z;
+    room = box(row.querySelector(".gw-key-more")).left - gap - Math.max(...rs.filter((r) => r.bottom > end).map((r) => r.right));
+  } else {
+    // no gap where the set badges take a second line, over the limit's editor
+    const line = box(row.querySelector(".tick")).bottom, wraps = [...row.querySelectorAll(":scope > .amodels.set")].some((b) => box(b).top > line);
+    room = wraps ? 0 : box(row.querySelector(":scope > .grow")).width;
+    if (room) for (const o of all) room += o.has;
+  }
+  // a menu the keyboard opened has them all: none is shown on the row
+  const off = !row.matches(":hover");
+  return all.filter((o) => {
+    const fits = o.whole <= room;
+    if (fits) room -= o.whole, o.b.classList.add("fits");
+    return !o.has && (off || !fits);
+  }).map((o) => o.b);
+}
+// gatewayKeyLeft: those as the row's menu has them, in their own words and
+// with their own pickers, which open from the badge, shown while they do
+function gatewayKeyLeft(row) {
+  const icons = { "key-models": LIST_GLYPH, limit: LIMIT_GLYPH, "key-quotas": QUOTAS_GLYPH, "key-conc": AT_ONCE_GLYPH, "key-tier": BOLT, "key-routing": ROUTES_GLYPH, "key-redact": SHIELD };
+  return gatewayKeyFit(row).map((b, i) => ({ name: b.textContent, literal: true, tip: b.title, icon: icons[b.classList[1]], sep: !i, run: async (e) => {
+    b.classList.add("asked");
+    try { await b.onclick(e); } finally { b.classList.remove("asked"); }
+  } }));
+}
+const LIMIT_GLYPH = "M2.6 11.5a6 6 0 1 1 10.8 0M8 9.5l2.75-3";
+const QUOTAS_GLYPH = "M2.5 5.5h11M2.5 10.5h11M9.5 3.5v4M5.5 8.5v4";
+const AT_ONCE_GLYPH = "M2.5 4.5h9M9.5 2.5l2 2-2 2M2.5 11.5h9M9.5 9.5l2 2-2 2";
+const ROUTES_GLYPH = "M2.5 8h3.5l3.5-4h4M6 8l3.5 4h4M11.75 2.25 13.5 4l-1.75 1.75M11.75 10.25 13.5 12l-1.75 1.75";
 function gatewayKeyMore(k) {
   const more = el("button", "copy gw-key-more");
   more.type = "button";
@@ -468,10 +545,11 @@ function gatewayKeyMore(k) {
       // Advanced; only a key the user made can hold the first two
       // (access's adminOf, memoryOf). The sharing key is the one this
       // computer's own agents are given, whose chat pickers offer every
-      // model listed, so it lists chat models alone; its Advanced shows
-      // Magpie Memory off, with why, as that is where it is looked for
+      // model listed, so it lists chat models alone; its Advanced has
+      // Effort, and Magpie Memory off, with why, as that is where it is looked for
       // (Kautism on Discord found it on one key only, and no reason)
       ...(gatewayKeyCanList(k) || k.lan ? [{ name: "Advanced", icon: ADVANCED_GLYPH, run: () => gatewayAdvanced(k, more) }] : []),
+      ...gatewayKeyLeft(more.closest(".acc")),
       { name: "Remove", icon: REMOVE_GLYPH, sep: true, run: () => askGatewayKey(k, false) },
     ]);
   };
@@ -491,9 +569,11 @@ function gatewayKeyCanAdmin(k) {
 function gatewayAdvanced(k, anchor) {
   openRowMenu(anchor, [
     ...(!gatewayKeyCanList(k) ? [] : [{ name: "Models listed", icon: LIST_GLYPH, run: () => gatewayKindsPick(k, anchor) }]),
+    ...(k.browser || k.readOnly ? [] : [{ name: "Effort", icon: LEVELS_GLYPH, run: () => gatewayLevelsAsk(k) }]),
     ...(k.browser || k.readOnly || !(gatewaySkydiveOn || k.skydiveMinutes) ? [] : [{ name: "Skydive", icon: SKYDIVE_GLYPH, run: () => gatewaySkydivePick(k, anchor) }]),
     ...(gatewayKeyCanAdmin(k) ? [{ name: "Management API", icon: ADVANCED_GLYPH, run: () => gatewayAdminPick(k, anchor) }] : []),
     ...(gatewayKeyCanAdmin(k) ? [{ name: "Library API", icon: LIBRARY_GLYPH, run: () => gatewayLibraryPick(k, anchor) }] : []),
+    ...(gatewayKeyCanAdmin(k) ? [{ name: "This computer's usage", icon: USAGE_GLYPH, run: () => gatewayUsagePick(k, anchor) }] : []),
     { name: "Magpie Memory", icon: MEMORY_GLYPH, run: () => gatewayMemoryPick(k, anchor), off: !gatewayKeyCanAdmin(k), why: gatewayMemoryWhyNot(k) },
   ]);
 }
@@ -525,6 +605,77 @@ function gatewayKindsPick(k, anchor) {
     const out = await gatewayKeyAction("kinds-key", { key: k.id, kinds: v === "all" });
     if (out) status(t(v ? "{name} lists image and video models too" : "{name} lists chat models", { name: k.name }), "ok");
   }, "Models listed", "sess-menu");
+}
+// the efforts a key's requests may use (Yi_timeL on X), the lowest and the
+// highest, either open: seldom set, so under Advanced, and its badge
+// shows once it is. The menus have the levels between the two ends, and one
+// set elsewhere (magpie gateway-key levels) that isn't among KEY_LEVELS.
+const LEVELS_GLYPH = "M3.5 13V9.5M8 13V6.5M12.5 13V3";
+const KEY_LEVELS = ["low", "medium", "high", "xhigh", "max"];
+const LEVELS_RANK = ["minimal", ...KEY_LEVELS, "ultra"];
+const levelName = (v) => effortName({ value: v });
+function gatewayLevelsSaid(k) {
+  const from = k.effortMin, to = k.effortMax;
+  if (!from && !to) return "";
+  if (!from) return t("Effort: up to {to}", { to: levelName(to) });
+  if (!to) return t("Effort: {from} or higher", { from: levelName(from) });
+  if (from === to) return t("Effort: {to}", { to: levelName(to) });
+  return t("Effort: {from} to {to}", { from: levelName(from), to: levelName(to) });
+}
+function gatewayLevelsBadge(k) {
+  const said = gatewayLevelsSaid(k);
+  if (!said) return [];
+  const b = el("button", "amodels key-sessions key-levels set", said);
+  b.type = "button";
+  b.setAttribute("aria-haspopup", "dialog");
+  b.onclick = (e) => { e.stopPropagation(); gatewayLevelsAsk(k); };
+  return [b];
+}
+function gatewayLevelsAsk(k) {
+  const range = [k.effortMin || "", k.effortMax || ""];
+  const ed = el("div", "editor levels-ask");
+  const head = el("div", "ehead");
+  head.append(el("b", "", t("Effort")));
+  const line = el("div", "key-range");
+  ["Lowest", "Highest"].forEach((word, i) => {
+    const b = el("button", "sess-pick");
+    b.type = "button";
+    b.setAttribute("aria-label", t(word));
+    menuOpener(b);
+    const draw = () => {
+      b.classList.toggle("set", !!range[i]);
+      b.replaceChildren(el("span", "", range[i] ? levelName(range[i]) : t("Any")), svg(CHEV, 11, 1.6));
+    };
+    b.onclick = (e) => {
+      e.stopPropagation();
+      if (b.classList.contains("open")) return closeProtoMenu();
+      const rank = (v) => LEVELS_RANK.indexOf(v), other = range[1 - i];
+      const levels = LEVELS_RANK.filter((v) => (KEY_LEVELS.includes(v) || v === range[i]) && (!other || (i ? rank(v) >= rank(other) : rank(v) <= rank(other))));
+      openProtoMenu(b, [{ v: "", name: "Any" }, ...levels.map((v) => ({ v, name: levelName(v), literalName: true }))], range[i], (v) => { range[i] = v; draw(); }, word, "sess-menu");
+    };
+    draw();
+    line.append(el("span", "", t(word)), b);
+  });
+  const bar = el("div", "bar");
+  const cancel = el("button", "text", t("Cancel"));
+  cancel.onclick = (e) => { e.stopPropagation(); closeConfirmAsk(); };
+  const go = el("button", "text primary", t("Save"));
+  go.onclick = async (e) => {
+    e.stopPropagation();
+    if (go.disabled) return;
+    go.disabled = true;
+    const out = await gatewayKeyAction("efforts-key", { key: k.id, effortMin: range[0], effortMax: range[1] });
+    go.disabled = false;
+    if (!out) return;
+    closeConfirmAsk();
+    status(t("Effort saved"), "ok");
+  };
+  bar.append(el("span", "grow"), cancel, go);
+  ed.append(head, line, bar);
+  confirmAsk = ed;
+  openModal(ed);
+  $("#modal").classList.add("lib");
+  line.querySelector("button").focus({ preventScroll: true });
 }
 const MEMORY_GLYPH = "M3 3.5h10v9H3zM5.5 6h5M5.5 8h5M5.5 10h3";
 // gatewayMemoryPick sets whether the key's agents on other computers may
@@ -577,6 +728,27 @@ function gatewayLibraryPick(k, anchor) {
     const out = await gatewayKeyAction("library-key", { key: k.id, library: v });
     if (out) status(t(v === "any" ? "{name} can write the Library's instructions and skills from any computer" : v ? "{name} can write the Library's instructions and skills from this computer" : "{name} can't write the Library", { name: k.name }), "ok");
   }, "Library API", "sess-menu");
+}
+const USAGE_GLYPH = "M3 13.5V8.5M8 13.5v-11M13 13.5v-8";
+// gatewayUsagePick sets whether the key may see every request of this
+// computer, whoever made it, as a Remote magpie on another computer shows
+// them on its Usage page (#6211)
+function gatewayUsagePick(k, anchor) {
+  const opts = [
+    { v: "", name: "Off" },
+    { v: "on", name: "On", note: "Every request here: agent, model, tokens and cost, never its text" },
+  ];
+  openProtoMenu(anchor, opts, k.usage ? "on" : "", async (v) => {
+    if (v === (k.usage ? "on" : "")) return;
+    const out = await gatewayKeyAction("usage-key", { key: k.id, usage: v === "on" });
+    if (out) status(t(v ? "{name} can see this computer's usage" : "{name} can't see this computer's usage", { name: k.name }), "ok");
+  }, "This computer's usage"); // its line wraps, where a sess-menu's is cut
+}
+// a key that sees everybody's requests says so in its row, always
+function gatewayUsageTag() {
+  const tag = el("span", "amodels key-readonly key-usage set", t("Sees this computer's usage"));
+  tag.title = t("Every request here: agent, model, tokens and cost, never its text");
+  return tag;
 }
 // a key that can write the Library says so in its row, always: what it
 // writes goes into every agent's instructions and skills here
@@ -1067,7 +1239,8 @@ function gatewayModelsBadge(k) {
     e.preventDefault();
     e.stopPropagation();
     if (b.classList.contains("open")) return closeProtoMenu();
-    const loading = keyModelsLoading = { id: k.id, open };
+    // clicked again while its list is on the way: the first answer opens it
+    const loading = keyModelsLoading?.id === k.id ? keyModelsLoading : (keyModelsLoading = { id: k.id, open });
     let models = [], accounts = [], groups = [], bare = [];
     try { ({ models, accounts, groups, providers: bare } = await api("caller-keys/models")); } catch (err) {
       if (keyModelsLoading === loading) keyModelsLoading = null;
@@ -2173,11 +2346,13 @@ const restShown = (r) => !!r && (r.notice && !(Date.parse(r.until) > 0) || new D
 // on X: one of two agy accounts banned, and no row said which). A ChatGPT
 // API account OpenAI won't let share its plan (by "ineligible") says that
 // the same way, with Add as ChatGPT: the way that account works (zyh6036
-// on X).
+// on X). One that doesn't rest but refused a conversation, which the gateway
+// keeps from it for now (by "conversation", IAn2018cs on X), says till when.
 function restLineOf(r, model, title, name, lifted) {
-  const e = Date.parse(r.until) > 0, why = (r.status ? r.status + " " : "") + t(keyFail(r)), time = restBack(r.notice && !e ? r.at : r.until), nope = r.by === "ineligible" && !r.notice, off = r.by === "disabled" && !r.notice || nope;
-  const s = el("span", "key-rest" + (off ? " off" : ""), nope ? t("Not eligible for subscription sharing") : off ? t("Disabled by {vendor}", { vendor: r.vendor || t("the vendor") }) : r.notice ? (model ? model + " " : "") + t(e ? "{why} · resets at {time}" : "{why} since {time}", { why, time }) : (model ? t("{model} resting · {why} · back at {time}", { model, why, time }) : t("Resting · {why} · back at {time}", { why, time })) + (r.probed ? " · " + t("checked in the background, back as soon as it answers") : ""));
+  const e = Date.parse(r.until) > 0, why = (r.status ? r.status + " " : "") + t(keyFail(r)), time = restBack(r.notice && !e ? r.at : r.until), nope = r.by === "ineligible" && !r.notice, off = r.by === "disabled" && !r.notice || nope, conv = r.by === "conversation", many = r.conversations > 1;
+  const s = el("span", "key-rest" + (off ? " off" : ""), conv ? t(many ? "{vendor} refused {n} conversations, retry after {time}" : "{vendor} refused a conversation, retry after {time}", { vendor: r.vendor, n: r.conversations, time }) : nope ? t("Not eligible for subscription sharing") : off ? t("Disabled by {vendor}", { vendor: r.vendor || t("the vendor") }) : r.notice ? (model ? model + " " : "") + t(e ? "{why} · resets at {time}" : "{why} since {time}", { why, time }) : (model ? t("{model} resting · {why} · back at {time}", { model, why, time }) : t("Resting · {why} · back at {time}", { why, time })) + (r.probed ? " · " + t("checked in the background, back as soon as it answers") : ""));
   if (off) title = nope ? t("The gateway leaves this account out until you check it again or remove it.") : t("The gateway leaves this account out until you check it again or remove it. Appeal with {vendor} first.", { vendor: r.vendor || t("the vendor") });
+  if (conv) title = t(many ? "Until then those conversations go to other accounts and providers. Every other conversation still uses this one." : "Until then that conversation goes to other accounts and providers. Every other conversation still uses this one.");
   const go = el("button", "text key-unrest", t(off ? "Check again" : "Try now"));
   go.onclick = async (e) => {
     e.stopPropagation();
@@ -2197,7 +2372,7 @@ function restLineOf(r, model, title, name, lifted) {
   add("why", r.notice ? t(e ? "The gateway asks it again; this shows until the limit resets" : "The gateway asks it again; this shows until a request on it is answered") : title);
   // a key reaches the card: a notice has no Try now to stop on
   if (r.notice) s.tabIndex = 0;
-  else line.append(go), add("why", t(off ? "The next request asks it again. Refused again, it stays out." : "Ends the rest: the next request asks it again. Refused again, it rests again."));
+  else line.append(go), add("why", t(off ? "The next request asks it again. Refused again, it stays out." : conv ? many ? "Used again from those conversations' next requests" : "Used again from that conversation's next request" : "Ends the rest: the next request asks it again. Refused again, it rests again."));
   if (nope) {
     const as = el("button", "text key-as-chatgpt", t("Add as ChatGPT"));
     as.onclick = (e) => { e.stopPropagation(); pluginSignIn("codex", e); };
@@ -2209,6 +2384,14 @@ function restLineOf(r, model, title, name, lifted) {
 const accountRestLines = (p, user) => {
   const u = String(user).toLowerCase(), rs = p.accountRests?.[u] || [];
   return rs.filter(restShown).map((r) => restLineOf(r, r.model, r.model ? t("Until then {model} goes to another account; its other models are used as before", { model: r.model }) : t("The gateway passes this account over until then, and tries the next one"), r.model ? r.model + " · " + shownText(p, user) : shownText(p, user), () => p.accountRests[u] = rs.filter((x) => x !== r)));
+};
+
+// accountRestsRead: p's rests again, once user's usage has been read and
+// the row says one: a 429 that reading ended goes from the row with it
+const accountRestsRead = async (p, user) => {
+  if (!p?.accountRests?.[String(user).toLowerCase()]) return;
+  const next = (await api("providers").catch(() => null))?.providers?.find((x) => x.id === p.id), shown = next && provById(p.id);
+  if (shown) shown.accountRests = next.accountRests;
 };
 
 // a key's rest, worded as the Routing page words a failure

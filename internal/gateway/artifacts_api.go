@@ -106,17 +106,20 @@ func artifactAPIOpen(w http.ResponseWriter, r *http.Request, token string, caps 
 
 // artifactCall is one store call, as runtime.js sends it.
 type artifactCall struct {
-	Token      string            `json:"t"`
-	Op         string            `json:"op"`
-	Path       string            `json:"path"`
-	Data       map[string]any    `json:"data"`
-	Collection string            `json:"collection"`
-	Where      []artifact.Filter `json:"where"`
-	OrderBy    string            `json:"orderBy"`
-	Desc       bool              `json:"desc"`
-	Limit      int               `json:"limit"`
-	Holder     string            `json:"holder"`
-	TTLMs      int64             `json:"ttlMs"`
+	Token      string               `json:"t"`
+	Op         string               `json:"op"`
+	Path       string               `json:"path"`
+	Data       map[string]any       `json:"data"`
+	Collection string               `json:"collection"`
+	Where      []artifact.Filter    `json:"where"`
+	OrderBy    string               `json:"orderBy"`
+	Desc       bool                 `json:"desc"`
+	Limit      int                  `json:"limit"`
+	StartAfter string               `json:"startAfter"`
+	Ops        []artifact.Op        `json:"ops"`
+	Reads      []artifact.ReadCheck `json:"reads"`
+	Holder     string               `json:"holder"`
+	TTLMs      int64                `json:"ttlMs"`
 }
 
 func (s *Server) artifactDB(w http.ResponseWriter, r *http.Request) {
@@ -160,8 +163,13 @@ func (s *Server) artifactDB(w http.ResponseWriter, r *http.Request) {
 		}
 	case "query":
 		var docs []*artifact.Doc
-		if docs, err = db.Run(artifact.Query{Collection: c.Collection, Where: c.Where, OrderBy: c.OrderBy, Desc: c.Desc, Limit: c.Limit}); err == nil {
+		if docs, err = db.Run(artifact.Query{Collection: c.Collection, Where: c.Where, OrderBy: c.OrderBy, Desc: c.Desc, Limit: c.Limit, StartAfter: c.StartAfter}); err == nil {
 			out = map[string]any{"docs": docs}
+		}
+	case "count":
+		var count int
+		if count, err = db.Count(artifact.Query{Collection: c.Collection, Where: c.Where}); err == nil {
+			out = map[string]any{"count": count}
 		}
 	case "set":
 		err = db.Set(c.Path, c.Data)
@@ -169,6 +177,10 @@ func (s *Server) artifactDB(w http.ResponseWriter, r *http.Request) {
 		err = db.Update(c.Path, c.Data)
 	case "delete":
 		err = db.Delete(c.Path)
+	case "batch":
+		err = db.Batch(c.Ops)
+	case "commit_tx":
+		err = db.CommitTx(c.Reads, c.Ops)
 	case "acquire":
 		var l *artifact.Lease
 		// in milliseconds, held under an hour first so a huge one can't
@@ -182,7 +194,11 @@ func (s *Server) artifactDB(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var de *artifact.DBError
 		if errors.As(err, &de) {
-			artifactAPIError(w, http.StatusBadRequest, de.Code, de.Message)
+			status := http.StatusBadRequest
+			if de.Code == "conflict" || de.Code == "aborted" {
+				status = http.StatusConflict
+			}
+			artifactAPIError(w, status, de.Code, de.Message)
 			return
 		}
 		if errors.Is(err, artifact.ErrNotFound) {
@@ -202,7 +218,8 @@ func (s *Server) artifactDB(w http.ResponseWriter, r *http.Request) {
 // magpie's) within artifactPollEvery. It ends when the page goes, the
 // artifact does, or the gateway stops serving (streamsEnding).
 func (s *Server) artifactEvents(w http.ResponseWriter, r *http.Request) {
-	a, n, ok := artifactAPIOpen(w, r, r.URL.Query().Get("t"), "db", "artifact", "self")
+	token := r.URL.Query().Get("t")
+	a, n, ok := artifactAPIOpen(w, r, token, "db", "artifact", "self")
 	if !ok {
 		return
 	}
@@ -214,81 +231,75 @@ func (s *Server) artifactEvents(w http.ResponseWriter, r *http.Request) {
 	_, versions := a.Version(n).Capabilities.PagePublishes()
 	changes, stop := artifact.Watch(id)
 	defer stop()
-	rc := http.NewResponseController(w)
-	defer rc.SetWriteDeadline(time.Time{})
-	h := w.Header()
-	h.Set("Content-Type", "text/event-stream")
-	h.Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
-	send := func(line string) bool {
-		_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		if _, err := io.WriteString(w, line); err != nil {
-			return false
-		}
-		return rc.Flush() == nil
-	}
-	hello := "retry: 2000\n: magpie\n\n"
-	if versions && a.Latest().N > newest {
-		// published while the page loaded
-		newest = a.Latest().N
-		hello += fmt.Sprintf("data: {\"version\":%d}\n\n", newest)
-	}
-	if !send(hello) {
+	seen := artifact.DataVersion(id)
+	p, ok := openPageStream(w, r, false)
+	if !ok {
 		return
+	}
+	defer p.close()
+	if versions && a.Latest().N > newest {
+		// published while the page loaded, or while its stream was down
+		newest = a.Latest().N
+		if !p.send(map[string]any{"version": newest}) {
+			return
+		}
 	}
 	poll := time.NewTicker(artifactPollEvery)
 	defer poll.Stop()
 	beat := time.NewTicker(artifactBeat)
 	defer beat.Stop()
-	seen := artifact.DataVersion(id)
 	for {
-		var line string
+		var tell []any
 		select {
-		case <-r.Context().Done():
+		case <-p.ctx.Done():
 			return
 		case <-s.streamsEnding():
 			return
 		case c := <-changes:
+			if !artifact.PageTokenOK(id, token) {
+				return // moved (artifact.MovePage)
+			}
 			switch {
 			case c.Version > 0:
 				if !versions || c.Version <= newest {
 					continue
 				}
 				newest = c.Version
-				line = fmt.Sprintf("data: {\"version\":%d}\n\n", c.Version)
+				tell = append(tell, map[string]any{"version": newest})
 			case c.Comments, c.Link:
 				// the shell's (artifactShellEvents), not the page's
 				continue
 			case c.Paths == nil:
 				// one that fell behind: every path, and the newest version
-				line = "data: {}\n\n"
+				tell = append(tell, map[string]any{})
 				if a, err := artifact.Get(id); versions && err == nil && a.Latest().N > newest {
 					newest = a.Latest().N
-					line += fmt.Sprintf("data: {\"version\":%d}\n\n", newest)
+					tell = append(tell, map[string]any{"version": newest})
 				}
 			default:
-				b, _ := json.Marshal(map[string]any{"paths": c.Paths})
-				line = "data: " + string(b) + "\n\n"
+				tell = append(tell, map[string]any{"paths": c.Paths})
 			}
 		case <-poll.C:
 			a, err := artifact.Get(id)
-			if errors.Is(err, artifact.ErrNotFound) {
+			if errors.Is(err, artifact.ErrNotFound) || !artifact.PageTokenOK(id, token) {
 				return
 			}
 			// PRAGMA data_version moves for another connection's writes:
 			// another process's, as this one's have been told already
 			if v := artifact.DataVersion(id); v != seen {
 				seen = v
-				line = "data: {}\n\n"
+				tell = append(tell, map[string]any{})
 			}
 			if versions && err == nil && a.Latest().N > newest {
 				newest = a.Latest().N
-				line += fmt.Sprintf("data: {\"version\":%d}\n\n", newest)
+				tell = append(tell, map[string]any{"version": newest})
 			}
 		case <-beat.C:
-			line = ": beat\n\n"
+			if !p.beat() {
+				return
+			}
 		}
-		if line != "" && !send(line) {
+		if !p.send(tell...) {
 			return
 		}
 	}

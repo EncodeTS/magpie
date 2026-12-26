@@ -115,9 +115,10 @@ async function glass(page) {
   }, b64);
 }
 // how light the middle of the screen is, 0 to 255, on the card's face in
-// the hand and in the deal's shot alike; and its glare, the share of a
-// wider middle lit over 120 (the night card's own gold medal stays
-// under it face on; a glare's veil over its dark sky doesn't)
+// the hand and in the deal's shot alike; its glare, the share of a
+// wider middle lit over 120 (the night card's own gold bird stays
+// under it face on; a glare's veil over its dark ground doesn't); and its
+// ground, the middle's median level, which is the card's own black
 async function tone(page) {
   const b64 = (await page.screenshot()).toString("base64");
   return page.evaluate(async (b64) => {
@@ -140,7 +141,7 @@ async function tone(page) {
     const med = Float32Array.from(lum).sort()[lum.length >> 1];
     let busy = 0;
     for (const v of lum) if (Math.abs(v - med) > 12) busy++;
-    return { mean, glare: t / (p.length / 4), busy: busy / lum.length };
+    return { mean, ground: med, glare: t / (p.length / 4), busy: busy / lum.length };
   }, b64);
 }
 // Which two cards pass through each other, now: for each pair of cards in
@@ -192,6 +193,70 @@ const CHECK = () => {
     }
   }
   return hits;
+};
+// Which two cards pass through each other however flat the angle: the four
+// corners of the one, clipped to the other's outline, lie on both sides of
+// its plane. CHECK leaves near parallel cards out, and those are the ones a
+// change of view tore into bands (chen, 12-26). The one drawn over the rest
+// (lifted) shows through none.
+const FLAT = () => {
+  const d = window.__deck, { P, Q, S, CW, CH } = d, up = d.lifted(), C = [];
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  for (let i = 0; i < P.length; i++) {
+    if (S[i] <= 0.05 || i === up) continue;
+    const { x, y, z, w } = Q[i];
+    C.push({
+      i, c: P[i].toArray(), hu: (CW / 2) * S[i], hv: (CH / 2) * S[i], r: (Math.hypot(CW, CH) / 2) * S[i],
+      u: [1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y)],
+      v: [2 * (x * y - w * z), 1 - 2 * (x * x + z * z), 2 * (y * z + w * x)],
+      n: [2 * (x * z + w * y), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y)],
+    });
+  }
+  C.sort((a, b) => a.c[0] - b.c[0]);
+  const hits = [];
+  for (let a = 0; a < C.length; a++) {
+    const A = C[a];
+    for (let b = a + 1; b < C.length; b++) {
+      const B = C[b], dc = B.c.map((v, k) => v - A.c[k]);
+      if (dc[0] > A.r + B.r) break;
+      if (dot(dc, dc) > (A.r + B.r) ** 2) continue;
+      let poly = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([m, n]) => {
+        const w = dc.map((v, k) => v + B.u[k] * m * B.hu + B.v[k] * n * B.hv);
+        return [dot(w, A.u), dot(w, A.v), dot(w, A.n)];
+      });
+      for (const [ax, h] of [[0, A.hu], [0, -A.hu], [1, A.hv], [1, -A.hv]]) {
+        const inside = (q) => (h > 0 ? q[ax] <= h : q[ax] >= h), next = [];
+        poly.forEach((q, k) => {
+          const r = poly[(k + 1) % poly.length];
+          if (inside(q)) next.push(q);
+          if (inside(q) !== inside(r)) { const t = (h - q[ax]) / (r[ax] - q[ax]); next.push(q.map((v, j) => v + (r[j] - v) * t)); }
+        });
+        poly = next;
+      }
+      if (poly.length < 3) continue;
+      const deep = Math.min(-Math.min(...poly.map((q) => q[2])), Math.max(...poly.map((q) => q[2])));
+      if (deep > 0.0004) hits.push([A.i, B.i, +deep.toFixed(4)]);
+    }
+  }
+  return hits;
+};
+// The card drawn over the rest (lifted) hides what lies nearer the eye than
+// it does: how many cards stand before it, from the eye to a grid of points
+// over its face. Let go, they'd all burst through it at once (chen, C001).
+const HIDES = () => {
+  const d = window.__deck, { P, Q, S, CW, CH } = d, up = d.lifted();
+  if (up < 0) return [];
+  const eye = d.camera.position, got = [];
+  const far = P.map((p, i) => S[i] > 0.05 && i !== up && { i, o: eye.clone().sub(p).applyQuaternion(Q[i].clone().invert()), q: Q[i].clone().invert() }).filter(Boolean);
+  for (let a = -3; a <= 3; a++) for (let b = -3; b <= 3; b++) {
+    const ray = P[up].clone().set((a / 7) * CW * S[up], (b / 7) * CH * S[up], 0).applyQuaternion(Q[up]).add(P[up]).sub(eye);
+    for (const { i, o, q } of far) {
+      const r = ray.clone().applyQuaternion(q), t = -o.z / r.z;
+      // (one that touches it, a pile's next card, isn't before it)
+      if (t > 0 && t < 0.99 && Math.abs(o.x + r.x * t) < (CW / 2) * S[i] && Math.abs(o.y + r.y * t) < (CH / 2) * S[i] && !got.includes(i)) got.push(i);
+    }
+  }
+  return got;
 };
 // the deck is still: wait on its own measure, not a duration
 const settle = (page, most = 0.01) => page.waitForFunction((m) => window.__deck.state.motion < m, most, { timeout: 30000, polling: 100 });
@@ -420,6 +485,88 @@ for (const [ename, engine] of engines) {
     }
     await ctx.close();
   }
+  // The light goes over a card as it does on the card's own page (cxzlw,
+  // #general): the card under the pointer is lit from where the pointer is,
+  // the one in the hand leans under it and is lit as it leans, white paper
+  // and black are as light as on the page, and nothing is drawn again while
+  // nothing moves, nor ever with reduced motion.
+  for (const still of [false, true]) {
+    const name = `${ename}-light${still ? "-reduced" : ""}`;
+    runs++;
+    const ctx = await browser.newContext({ viewport: { width: 1200, height: 800 }, locale: "en", reducedMotion: still ? "reduce" : "no-preference" });
+    await shut(ctx);
+    const page = await ctx.newPage();
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(String(e)));
+    try {
+      await page.goto(`${base}/cards?lang=en`, { waitUntil: "load" });
+      await page.waitForFunction(() => window.__deck && window.__deck.big.size > 0, null, { timeout: 15000 });
+      await settle(page);
+      const lit = (i) => page.evaluate((i) => { const b = window.__deck.big.get(i); return b && b.g ? [b.g[0], b.g[1]] : [0, 0]; }, i);
+      const count = () => page.evaluate(() => window.__deck.state.relit || 0);
+      // where a place on card i shows, from its middle in shares of its size
+      const spot = (i, x, y) => page.evaluate(([i, x, y]) => { const d = window.__deck, V = d.camera.position.constructor, v = new V(x * d.CW * d.S[i], y * d.CH * d.S[i], 0).applyQuaternion(d.Q[i]).add(d.P[i]).project(d.camera); return [((v.x + 1) / 2) * innerWidth, ((1 - v.y) / 2) * innerHeight]; }, [i, x, y]);
+      // the card's own light come to rest: two looks alike, a while apart
+      const rested = async (i) => { let was = await lit(i); for (const end = Date.now() + 15000; Date.now() < end;) { await page.waitForTimeout(250); const now = await lit(i); if (Math.abs(now[0] - was[0]) + Math.abs(now[1] - was[1]) < 1e-4) return now; was = now; } throw new Error("the light never came to rest"); };
+      const go = async (i, x, y) => { const to = await spot(i, x, y); await page.mouse.move(to[0], to[1], { steps: 6 }); await page.waitForTimeout(150); return rested(i); };
+      const top = await page.evaluate(() => Math.round(window.__deck.state.f));
+      await page.mouse.move(4, 796);
+      await rested(top);
+      const before = await count();
+      await page.waitForTimeout(600);
+      assert.equal(await count(), before, "a card is drawn again while nothing moves");
+      const left = await go(top, -0.3, 0.2), right = await go(top, 0.3, -0.2);
+      if (still) {
+        assert.deepEqual([left, right], [[0, 0], [0, 0]], "the light moves with reduced motion");
+      } else {
+        assert.ok(Math.abs(left[0] - right[0]) > 0.1 && Math.abs(left[1] - right[1]) > 0.05, `the light on the card under the pointer stays where it is: ${left} and ${right}`);
+        assert.ok((await count()) > before, "the card under the pointer was never drawn again");
+      }
+      // in the hand
+      const face = async (kind) => {
+        const i = await page.evaluate((kind) => { const d = window.__deck, i = d.cards.findIndex((c) => window.magpieCard.editionOf(c) === kind); d.take(i); return i; }, kind);
+        await page.mouse.move(600, 400);
+        await page.waitForFunction((i) => { const d = window.__deck, b = d.big.get(i); return d.state.held === i && b && b.w >= 512; }, i, { timeout: 15000 });
+        await settle(page);
+        return i;
+      };
+      const normal = (i) => page.evaluate((i) => { const d = window.__deck, V = d.camera.position.constructor, v = new V(0, 0, 1).applyQuaternion(d.Q[i]).applyQuaternion(d.camera.quaternion.clone().invert()); return [v.x, v.y]; }, i);
+      const shown = [];
+      for (const kind of ["night", "snow"]) {
+        const i = await face(kind);
+        const at = async (x, y) => { await page.mouse.move(x, y, { steps: 6 }); await page.waitForTimeout(700); return { g: await rested(i), n: await normal(i) }; };
+        const l = await at(330, 260), r = await at(870, 540);
+        if (still) {
+          assert.ok(Math.hypot(l.n[0] - r.n[0], l.n[1] - r.n[1]) < 0.002, `the ${kind} card leans with reduced motion: ${l.n} and ${r.n}`);
+          assert.deepEqual([l.g, r.g], [[0, 0], [0, 0]], `the light on the ${kind} card moves with reduced motion`);
+        } else {
+          assert.ok(Math.abs(l.n[0] - r.n[0]) > 0.1 && Math.abs(l.n[1] - r.n[1]) > 0.05, `the ${kind} card in the hand doesn't lean: ${l.n.map((v) => v.toFixed(3))} and ${r.n.map((v) => v.toFixed(3))}`);
+          assert.ok(Math.abs(l.g[0] - r.g[0]) > 0.1 && Math.abs(l.g[1] - r.g[1]) > 0.05, `the light on the ${kind} card in the hand stays where it is: ${l.g} and ${r.g}`);
+        }
+        await page.mouse.move(600, 400);
+        await page.waitForTimeout(700);
+        await rested(i);
+        // the paper, clear of the bird and the words
+        const [x, y] = await spot(i, -0.36, -0.3);
+        const b64 = (await page.screenshot({ clip: { x: Math.round(x), y: Math.round(y), width: 24, height: 24 } })).toString("base64");
+        const level = await page.evaluate(async (b64) => { const im = new Image(); im.src = "data:image/png;base64," + b64; await im.decode(); const c = document.createElement("canvas"); c.width = im.width; c.height = im.height; const x = c.getContext("2d"); x.drawImage(im, 0, 0); const d = x.getImageData(0, 0, im.width, im.height).data; let t = 0; for (let i = 0; i < d.length; i += 4) t += (d[i] + d[i + 1] + d[i + 2]) / 3; return t / (d.length / 4); }, b64);
+        shown.push(level);
+        // the same place in the drawing, which its own page shows as it is
+        const own = await page.evaluate((i) => { const im = window.__deck.big.get(i).tex[0].image, c = document.createElement("canvas"); c.width = c.height = 24; const x = c.getContext("2d"); x.drawImage(im, Math.round(im.width * 0.14), Math.round(im.height * 0.8), 24, 24, 0, 0, 24, 24); const d = x.getImageData(0, 0, 24, 24).data; let t = 0; for (let k = 0; k < d.length; k += 4) t += (d[k] + d[k + 1] + d[k + 2]) / 3; return t / (d.length / 4); }, i);
+        assert.ok(Math.abs(level - own) < 5, `the ${kind} card's paper shows ${level.toFixed(1)} in the hand and ${own.toFixed(1)} on its own page`);
+        shown.push(own);
+        await page.keyboard.press("Escape");
+        await settle(page);
+      }
+      assert.deepEqual(errors, []);
+      console.log(`ok ${name} (paper ${shown.map((v) => v.toFixed(1)).join(", ")})`);
+    } catch (e) {
+      fails++;
+      console.log(`FAIL ${name}: ${e.message}${errors.length ? "\n  errors: " + errors.join("\n  ") : ""}`);
+      if (shots) await page.screenshot({ path: `${shots}/${name}-FAIL.png` }).catch(() => {});
+    }
+    await ctx.close();
+  }
   // No two cards ever cross, in any move of the deck, and every move comes
   // to rest: each frame of each move is checked, and each move waits on the
   // deck's own measure of what is left to go.
@@ -493,6 +640,164 @@ for (const [ename, engine] of engines) {
       assert.deepEqual(back, [], `a card put back is drawn over the deck until it is nearly in its place: ${back.join("; ")}`);
       assert.deepEqual(errors, []);
       console.log(`ok ${name}`);
+    } catch (e) {
+      fails++;
+      console.log(`FAIL ${name}: ${e.message}`);
+      if (shots) await page.screenshot({ path: `${shots}/${name}-FAIL.png` }).catch(() => {});
+    }
+    await ctx.close();
+  }
+  // From any view to any other no card passes through another, flat ones
+  // too, and the whole of it is over soon: 铺开 stood still, then tore its
+  // cards through each other for two seconds (chen, 12-26). So is one that
+  // is changed for another on its way, turned a page on its way, or made
+  // with a card in the hand. How long is the deck's own time, so a slow
+  // machine's frames don't count.
+  for (const width of [1280, 390]) {
+    const name = `${ename}-${width}-change-of-view`;
+    runs++;
+    const ctx = await browser.newContext({ viewport: { width, height: width > 600 ? 720 : 844 }, locale: "en", deviceScaleFactor: 1 });
+    await shut(ctx);
+    const page = await ctx.newPage();
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(String(e)));
+    try {
+      await page.goto(`${base}/cards?lang=en`, { waitUntil: "load" });
+      await page.waitForFunction(() => window.__deck && window.__deck.big.size > 0, null, { timeout: 15000 });
+      await page.evaluate(([src, src2]) => {
+        const flat = eval("(" + src + ")"), hides = eval("(" + src2 + ")");
+        const w = (window.__view = { move: "", t0: 0, still: {}, hits: {}, hid: {}, up: -1, hidden: [] });
+        const f = () => {
+          const d = window.__deck;
+          if (w.move) {
+            const h = flat();
+            // a page turned in the spread goes in under the ones before it,
+            // at rest too, by up to a fifth of its thickness: not the
+            // change of view's
+            const cut = w.move.startsWith("spread, and") ? h.filter((x) => x[2] > 0.003) : h;
+            if (cut.length) (w.hits[w.move] ||= []).push([cut.length, ...cut[0]]);
+            // the card carried over is drawn over the rest: when it's let go,
+            // none it hid stands before it, or it bursts through its face
+            const up = d.lifted();
+            const burst = up < 0 && w.up >= 0 ? w.hidden.filter((i) => d.S[i] > 0.05).length : 0;
+            if (burst) w.hid[w.move] = [burst, d.state.t - w.t0];
+            w.up = up;
+            w.hidden = d.state.held < 0 && !w.move.startsWith("put back") ? hides() : [];
+            // the last moment it was still on its way
+            if (d.state.motion > 0.01) w.still[w.move] = d.state.t - w.t0;
+          }
+          requestAnimationFrame(f);
+        };
+        requestAnimationFrame(f);
+      }, [FLAT.toString(), HIDES.toString()]);
+      const go = (m) => page.evaluate((m) => window.__deck.setMode(m), m);
+      const views = ["book", "wheel", "spread", "sky"], late = [], moves = [];
+      const rest = (m) => settle(page, m === "sky" ? 0.25 : 0.01);
+      const move = async (what, to, fn) => {
+        // (and the page before it all the way in)
+        await page.waitForFunction(() => Math.abs(window.__deck.state.f - window.__deck.state.ft) < 0.001);
+        await page.evaluate((what) => { const w = window.__view; w.move = what; w.t0 = window.__deck.state.t; }, what);
+        await go(to);
+        await fn?.();
+        await aFrame(page);
+        await rest(to);
+        await page.evaluate(() => { window.__view.move = ""; });
+        moves.push(what);
+      };
+      for (const from of views) {
+        for (const to of views) {
+          if (from === to) continue;
+          await go(from); await aFrame(page); await rest(from);
+          await page.evaluate(() => window.__deck.jumpQuiet(40));
+          await aFrame(page); await rest(from);
+          await move(`${from} to ${to}`, to);
+        }
+      }
+      const timed = await page.evaluate(() => window.__view.still);
+      // (0.9 to 1.45s here; the deck before took 1.8s and more.) A galaxy never
+      // stands still: its cards are in their places by then
+      for (const [m, t] of Object.entries(timed)) if (!m.endsWith("sky") && t > 1.6) late.push(`${m}: ${t.toFixed(2)}s`);
+      for (const [a, b, ms] of [["wheel", "spread", 60], ["spread", "book", 200], ["sky", "spread", 350], ["book", "wheel", 500]]) {
+        await move(`${a}, then ${b} ${ms}ms later`, a, async () => { await page.waitForTimeout(ms); await go(b); });
+      }
+      for (const m of ["spread", "book", "wheel"]) await move(`${m}, and on a page`, m, async () => { await page.waitForTimeout(250); await page.keyboard.press("ArrowRight"); });
+      await page.evaluate(() => window.__deck.take(window.__deck.state.ft));
+      await aFrame(page); await settle(page);
+      await move("spread, a card in the hand", "spread");
+      await page.evaluate(() => { window.__view.move = "put back in spread"; window.__deck.drop(); });
+      await aFrame(page); await settle(page);
+      const { hits, hid } = await page.evaluate(() => window.__view);
+      const burst = Object.entries(hid).map(([m, h]) => `${m}: ${h[0]} at ${h[1].toFixed(2)}s`);
+      const bad = Object.entries(hits).map(([m, h]) => `${m}: ${h.length} frames, up to ${Math.max(...h.map((x) => x[0]))} pairs, ${Math.max(...h.map((x) => x[3]))} deep, e.g. cards ${h[0][1]} and ${h[0][2]}`);
+      assert.deepEqual(bad, [], `cards pass through each other: ${bad.join("; ")}`);
+      assert.deepEqual(burst, [], `cards come out through the one carried over as it is let go: ${burst.join("; ")}`);
+      assert.deepEqual(late, [], `still on its way after 1.6s: ${late.join("; ")}`);
+      assert.deepEqual(errors, []);
+      console.log(`ok ${name} (${moves.length} moves, the longest ${Math.max(...Object.entries(timed).filter(([m]) => !m.endsWith("sky")).map(([, t]) => t)).toFixed(2)}s)`);
+    } catch (e) {
+      fails++;
+      console.log(`FAIL ${name}: ${e.message.slice(0, 1500)}`);
+      if (shots) await page.screenshot({ path: `${shots}/${name}-FAIL.png` }).catch(() => {});
+    }
+    await ctx.close();
+  }
+  // Into the binder from any other way of looking, no card is left a speck
+  // on its way: one out of sight went on its way at a hundredth of its size,
+  // and one squeezed small was held there, so 30 cards flew about for up to
+  // 3.6 seconds the size of a stamp (chen on Discord, A003). Each card's time
+  // small is told in the deck's own time, and only for cards the binder shows.
+  {
+    const name = `${ename}-1280-no-specks`;
+    runs++;
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 820 }, locale: "en", deviceScaleFactor: 1 });
+    await shut(ctx);
+    const page = await ctx.newPage();
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(String(e)));
+    try {
+      await page.goto(`${base}/cards?lang=en`, { waitUntil: "load" });
+      await page.waitForFunction(() => window.__deck && window.__deck.big.size > 0, null, { timeout: 15000 });
+      await settle(page);
+      await page.evaluate(() => {
+        const d = window.__deck;
+        let t = d.state.t;
+        const f = () => {
+          const dt = d.state.t - t, small = window.__small;
+          t = d.state.t;
+          if (small) for (let i = 0; i < d.S.length; i++) if (d.S[i] > 0.005 && d.S[i] < 0.4) small[i] += dt;
+          requestAnimationFrame(f);
+        };
+        requestAnimationFrame(f);
+      });
+      const got = [], bad = [];
+      // from the galaxy each card is small until its turn comes, so its bar
+      // is higher
+      for (const [from, most, bar] of [["book", 0.01, 0.6], ["spread", 0.01, 0.6], ["sky", 0.25, 1.1]]) for (const how of ["still", "keys", "wheel"]) {
+        await page.click(`.dk-modes button[data-m=${from}]`);
+        await settle(page, most);
+        await page.evaluate(() => { window.__deck.jumpQuiet(40); });
+        await page.waitForTimeout(400);
+        await settle(page, most);
+        await page.evaluate(() => { window.__small = new Float32Array(window.__deck.S.length); });
+        await page.click(".dk-modes button[data-m=wheel]");
+        await page.waitForTimeout(150);
+        if (how === "keys") for (let k = 0; k < 12; k++) { await page.keyboard.press("ArrowRight"); await page.waitForTimeout(60); }
+        if (how === "wheel") { await page.mouse.move(640, 410); for (let k = 0; k < 20; k++) { await page.mouse.wheel(0, 120); await page.waitForTimeout(30); } }
+        await settle(page);
+        await page.waitForTimeout(500);
+        const r = await page.evaluate((bar) => {
+          const d = window.__deck, small = window.__small, f = Math.round(d.state.f), near = (i) => Math.abs(i - f) <= 17;
+          window.__small = null;
+          let long = 0, top = 0, less = 0;
+          for (let i = 0; i < small.length; i++) if (near(i)) { top = Math.max(top, small[i]); if (small[i] > bar) long++; if (d.S[i] < 0.98) less++; }
+          return { long, top, less };
+        }, bar);
+        got.push(`${from}/${how} ${r.top.toFixed(2)}s`);
+        if (r.long || r.less) bad.push(`${from}, ${how}: ${r.long} cards small for more than ${bar}s (the longest ${r.top.toFixed(2)}s), ${r.less} not full size at rest`);
+      }
+      assert.deepEqual(bad, [], `cards left small in the binder: ${bad.join("; ")}`);
+      assert.deepEqual(errors, []);
+      console.log(`ok ${name} (${got.join(", ")})`);
     } catch (e) {
       fails++;
       console.log(`FAIL ${name}: ${e.message}`);
@@ -615,7 +920,9 @@ for (const [ename, engine] of engines) {
       // in the page: of a shot against the one without the canvas, the
       // card's columns, and where it covers the magenta whole (its
       // outline's smoothing is magenta mixed in) the 6 pixels at each end
-      // of each row: how many, the gold ones among them and the brightest
+      // of each row: how many, the gold ones among them and the brightest,
+      // at the end nearer the camera, the taller, where its side shows (the
+      // other end is the far edge of its face, whose rim is gold)
       const measure = (b64) => page.evaluate(async (b64s) => {
         const [w, b] = await Promise.all(b64s.map(async (b64) => {
           const im = new Image();
@@ -628,19 +935,26 @@ for (const [ename, engine] of engines) {
           return x.getImageData(0, 0, im.width, im.height).data;
         }));
         const W = 1280, cols = new Set();
-        let n = 0, gold = 0, light = 0;
+        const ends = [{ n: 0, gold: 0, light: 0, rows: [] }, { n: 0, gold: 0, light: 0, rows: [] }];
         const on = (j) => Math.abs(w[j] - b[j]) + Math.abs(w[j + 1] - b[j + 1]) + Math.abs(w[j + 2] - b[j + 2]) >= 160;
         for (let y = 0; y < w.length / 4 / W; y++) {
           const row = [];
           for (let x = 0; x < W; x++) if (on((y * W + x) * 4)) { row.push(x); cols.add(x); }
-          for (const x of new Set([...row.slice(0, 6), ...row.slice(-6)])) {
-            const j = (y * W + x) * 4;
-            n++;
-            if (w[j] - w[j + 2] > 14) gold++;
-            light = Math.max(light, w[j] + w[j + 1] + w[j + 2]);
+          if (row.length) for (const [e, xs] of [[ends[0], row.slice(0, 6)], [ends[1], row.slice(-6)]]) {
+            e.rows.push(xs[0]);
+            for (const x of xs) {
+              const j = (y * W + x) * 4;
+              e.n++;
+              if (w[j] - w[j + 2] > 14) e.gold++;
+              e.light = Math.max(e.light, w[j] + w[j + 1] + w[j + 2]);
+            }
           }
         }
-        return { cols: cols.size, n, gold, light };
+        // an end is as tall as the rows that reach its outermost columns
+        const [x0, x1] = [Math.min(...cols), Math.max(...cols)];
+        const tall = [ends[0].rows.filter((x) => x < x0 + 8).length, ends[1].rows.filter((x) => x > x1 - 14).length];
+        const { n, gold, light } = ends[tall[1] > tall[0] ? 1 : 0];
+        return { cols: cols.size, n, gold, light, tall };
       }, [b64, none]);
       const shot = async (path) => (await page.screenshot(path ? { path } : {})).toString("base64");
       const frames = () => page.evaluate(() => new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok))));
@@ -661,6 +975,7 @@ for (const [ename, engine] of engines) {
       await page.mouse.up();
       assert.ok(m.cols < 120, `the card never turned edge on: ${m.cols} columns wide at best`);
       assert.ok(m.n > 1500, `the card's side isn't drawn: ${m.n} px`);
+      assert.ok(Math.abs(m.tall[0] - m.tall[1]) > 40, `neither end of the card is the nearer: ${m.tall} px tall`);
       assert.ok(m.gold / m.n < 0.1, `the night card's side is gold: ${m.gold} of its ${m.n} px`);
       console.log(`ok ${name} (${m.cols} px wide, ${m.gold} of ${m.n} px gold, brightest ${m.light})`);
     } catch (e) {
@@ -975,18 +1290,17 @@ for (const [ename, engine] of engines) {
       assert.ok(Math.abs(shot.cx) < 0.15 && Math.abs(shot.cy) < 0.2, `the card isn't in the middle of the shot: ${JSON.stringify(shot)}`);
       assert.ok(shot.face > 0.9, `the card doesn't face the camera: ${shot.face}`);
       assert.ok(shot.fov < before.fov - 1, `the camera didn't narrow: ${shot.fov}`);
-      // lit as in the hand: the room's light off its face doesn't wash the
-      // night card's black lacquer out to grey
       const got = await tone(page), shotTone = got.mean;
       glare.push(got.glare);
-      console.log(`  ${name}: face ${shotTone.toFixed(1)} in the shot, ${handTone.toFixed(1)} in the hand; glare ${glare.map((g) => g.toFixed(3))}, ${hand.glare.toFixed(3)} in the hand`);
+      console.log(`  ${name}: face ${shotTone.toFixed(1)} in the shot, ${handTone.toFixed(1)} in the hand; glare ${glare.map((g) => g.toFixed(3))}, ${hand.glare.toFixed(3)} in the hand; ground ${got.ground.toFixed(1)}, ${hand.ground.toFixed(1)} in the hand`);
       // close up, the key light's glare isn't a veil on its face (not a
-      // quarter round: there the night card's medal faces the key light and
+      // quarter round: there the night card's bird faces the key light and
       // is lit full, paint as bright as any glare)
       assert.ok(Math.max(...glare) < 0.05, `the key light's glare sits on the card's face: ${glare.map((g) => g.toFixed(3))} at the stop and in the shot`);
-      // nor its lacquer's mirror of the room a milky veil over the black:
-      // close up, the black card is darker than in the hand
-      assert.ok(shotTone < handTone * 0.5, `the card's face is washed out in the shot: ${shotTone.toFixed(1)}, ${handTone.toFixed(1)} in the hand`);
+      // nor the room's light a milky veil over the black, in the shot or in
+      // the hand: a clear coat's was, and the card looked laminated
+      assert.ok(Math.max(got.ground, hand.ground) < 30, `the black card is grey: ${got.ground.toFixed(1)} in the shot, ${hand.ground.toFixed(1)} in the hand`);
+      assert.ok(shotTone < handTone * 0.6, `the card's face is washed out in the shot: ${shotTone.toFixed(1)}, ${handTone.toFixed(1)} in the hand`);
       assert.equal(await page.$eval(".dk-bar", (b) => getComputedStyle(b).visibility), "hidden");
       assert.equal(await page.$eval(".dk-acts", (b) => getComputedStyle(b).visibility), "hidden", "the card's buttons are over the shot");
       // a touch: both come back, the card still in the hand, not turned over

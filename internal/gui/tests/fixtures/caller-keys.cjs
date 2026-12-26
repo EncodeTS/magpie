@@ -1,6 +1,6 @@
 const fs = require("node:fs/promises");
 const path = require("node:path");
-const assets = path.resolve(__dirname, "../../assets");
+const assets = path.resolve(process.env.MAGPIE_ASSETS || path.resolve(__dirname, "../../assets"));
 
 const sum = (rows) => ({
   calls: rows.length, errors: rows.filter((r) => r.status >= 400).length,
@@ -219,6 +219,7 @@ function fixture(lang, theme, events, options = {}) {
       if (action === "admin-key") k.admin = body.admin || undefined;
       if (action === "memory-key") k.memory = body.memory || undefined;
       if (action === "library-key") k.library = body.library || undefined;
+      if (action === "usage-key") k.usage = body.usage || undefined;
       if (action === "limit-key") {
         // what a key has used is the fixture's; a new limit starts unused
         const usedOf = (l) => {
@@ -281,6 +282,7 @@ function fixture(lang, theme, events, options = {}) {
         if (!Number.isInteger(body.skydiveMinutes) || body.skydiveMinutes < 0 || body.skydiveMinutes > 1440) return route.fulfill({ status: 400, json: { error: "Skydive a day: a whole number of minutes from 0 to 1440" } });
         k.skydiveMinutes = body.skydiveMinutes || undefined;
       }
+      if (action === "efforts-key") k.effortMin = body.effortMin || undefined, k.effortMax = body.effortMax || undefined;
       if (action === "tier-key") k.serviceTier = body.serviceTier || undefined;
       if (action === "routing-key") k.routing = body.routing || undefined;
       if (action === "redact-key") k.redact = body.redact === "on" || body.redact === "off" ? body.redact : undefined;
@@ -319,9 +321,9 @@ function fixture(lang, theme, events, options = {}) {
 // the rest of its group as access.shareGroup does; what each has used
 // stays its own
 const KEY_GROUP_SHARED = new Set(["limit-key", "models-key", "aliases-key", "accounts-key", "mcp-key", "quotas-key", "kinds-key",
-  "concurrency-key", "sessions-key", "skydive-key", "tier-key", "routing-key", "redact-key"]);
+  "concurrency-key", "sessions-key", "skydive-key", "efforts-key", "tier-key", "routing-key", "redact-key"]);
 const KEY_GROUP_FIELDS = ["limit", "moreLimits", "models", "aliases", "accounts", "mcp", "quotas", "kinds",
-  "maxConcurrency", "noQueue", "maxSessions", "skydiveMinutes", "serviceTier", "redact", "routing"];
+  "maxConcurrency", "noQueue", "maxSessions", "skydiveMinutes", "effortMin", "effortMax", "serviceTier", "redact", "routing"];
 function shareGroup(keys, from) {
   for (const o of keys) {
     if (o === from || o.group !== from.group) continue;

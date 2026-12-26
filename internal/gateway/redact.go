@@ -77,8 +77,31 @@ func redactedHits(ctx context.Context, w http.ResponseWriter, body []byte) (http
 	// placeholders a turn of only new, unmasked words doesn't carry, and
 	// the model writes them back in its answer
 	rw, done := m.Writer(w)
+	toldGiven(rw, h)
 	done = toldBack(rw, done, &h)
 	return rw, masked, done, h, nil
+}
+
+// toldGiven tells rw, where it asks, the placeholders masking put in the
+// request, those drawn in its pictures last: only one of these is put back
+// where the model misread or miscopied it, never one of somebody else's
+// request (redact.Writer's Given). The model may be going on from pictures
+// the vendor holds, that this request has none of: what it misreads of
+// those stays as it wrote it.
+func toldGiven(rw http.ResponseWriter, h maskHits) {
+	g, ok := rw.(interface{ Given([]string) })
+	if !ok {
+		return
+	}
+	ps := make([]string, 0, len(h.hits))
+	for _, drawn := range []bool{false, true} {
+		for _, x := range h.hits {
+			if x.Image == drawn && x.Placeholder != "" {
+				ps = append(ps, x.Placeholder)
+			}
+		}
+	}
+	g.Given(ps)
 }
 
 // maskJSONHits is body, a JSON one, masked by m, maskingFor's for ctx, and
@@ -157,6 +180,7 @@ func redactedPromptHits(ctx context.Context, w http.ResponseWriter, prompt strin
 	}
 	// put back even with nothing masked, as redactedHits does
 	rw, done := m.Writer(w)
+	toldGiven(rw, h)
 	done = toldBack(rw, done, &h)
 	return rw, masked, done, h, nil
 }
@@ -271,6 +295,16 @@ func restoring(w http.ResponseWriter) (http.ResponseWriter, func()) {
 	return w, func() {}
 }
 
+// keepURLs leaves the URLs in the answer w restores without the values
+// masked before (redact.Writer.KeepURLs): for an answer of images or
+// videos, whose URLs are the vendor's own and are opened by whoever reads
+// it, magpie's generate_image too.
+func keepURLs(w http.ResponseWriter) {
+	if k, ok := w.(interface{ KeepURLs() }); ok {
+		k.KeepURLs()
+	}
+}
+
 // maskedAsKey holds, on a request masked here or by the magpie that
 // passed it on, what it was masked by (ownMaskedAs).
 type maskedAsKey struct{}
@@ -307,7 +341,7 @@ func maskedAsOf(ctx context.Context) string {
 // there was something to mask, so it masks again.
 func maskedBefore(r *http.Request) (string, bool) {
 	c := callerOf(r)
-	if c.maskedAs == "" || MaskRoute(strings.TrimSpace(settings.Shared().RedactRouteTo)) {
+	if c.maskedAs == "" || MaskRoute(strings.TrimSpace(settings.Ref().RedactRouteTo)) {
 		return "", false
 	}
 	fp := ownMaskedAs(r.Context())
@@ -389,7 +423,7 @@ func redactionWantedFor(ctx context.Context) bool {
 }
 
 func redactionWanted() bool {
-	return masking.Wanted(settings.Shared())
+	return masking.WantedIn(settings.Ref())
 }
 
 // maskedQuery masks a web search's query, as the settings say, before it
@@ -608,7 +642,7 @@ func maskRouteFor(r *http.Request, h maskHits) string {
 	if h.n == 0 || !isAgentTurn(r) {
 		return ""
 	}
-	to := strings.TrimSpace(settings.Shared().RedactRouteTo)
+	to := strings.TrimSpace(settings.Ref().RedactRouteTo)
 	if !MaskRoute(to) {
 		return ""
 	}
@@ -627,7 +661,7 @@ func maskRouteFor(r *http.Request, h maskHits) string {
 // model is set that can take it, so nobody else's turn is masked twice.
 // A turn held back (redact.Block) is left to be held back there.
 func codexMaskRoute(r *http.Request, rest string, body []byte) string {
-	if rest != "/responses" || !MaskRoute(settings.Shared().RedactRouteTo) {
+	if rest != "/responses" || !MaskRoute(settings.Ref().RedactRouteTo) {
 		return ""
 	}
 	// one the user set to go unmasked goes there as written anyway
