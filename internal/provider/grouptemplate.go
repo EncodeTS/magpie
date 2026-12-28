@@ -153,9 +153,9 @@ func ratedIn(entries []Entry) []rated {
 			continue
 		}
 		r := rated{e: e}
-		if pr, ok := makerPriceIn(*s, e.Provider.ID, e.Model); ok {
+		if pr, ok := makerPriceIn(s, e.Provider.ID, e.Model); ok {
 			r.out, r.maker = pr.Output, true
-		} else if pr, ok := priceOf(*s, *e.Provider, true, e.Model, time.Time{}); ok {
+		} else if pr, ok := priceOf(s, *e.Provider, true, e.Model, time.Time{}); ok {
 			// without a rate window's rate (#2463): a template weighs how
 			// strong a model is, which the hour it is made in doesn't change
 			r.out = pr.Output
@@ -469,6 +469,7 @@ func followTemplate(g Group, ms []rated, ds []Entry) Group {
 	g.SetClassifiers(t.Group.Classifiers())
 	// what named the members it had: a change to any of them made the
 	// picks the user's, so these are empty while it follows
+	g.RuleOnly = nil
 	g.Match, g.Placed, g.Off, g.Fast, g.Ultra, g.Standard, g.Weights, g.WeightTenths, g.Caps, g.EffortMaps, g.GroupEfforts = nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil
 	return g
 }
@@ -523,14 +524,14 @@ func followsAfter(g Group, own []string, stored []Group, entries []Entry) string
 // are the same.
 func picksOf(g Group) string {
 	b, _ := json.Marshal(struct {
-		Members, Match, Off, Fast, Ultra, Standard, Classifiers []string
-		Routing                                                 string
-		Rules                                                   []Rule
-		Weights                                                 map[string]float64
-		Caps                                                    map[string]int
-		EffortMaps                                              map[string]map[string]string
-		GroupEfforts                                            map[string]string
-	}{nonEmpty(g.Members), nonEmpty(g.Match), nonEmpty(g.Off), nonEmpty(g.Fast), nonEmpty(g.Ultra), nonEmpty(g.Standard), nonEmpty(g.Classifiers()),
+		Members, Match, Off, RuleOnly, Fast, Ultra, Standard, Classifiers []string
+		Routing                                                           string
+		Rules                                                             []Rule
+		Weights                                                           map[string]float64
+		Caps                                                              map[string]int
+		EffortMaps                                                        map[string]map[string]string
+		GroupEfforts                                                      map[string]string
+	}{nonEmpty(g.Members), nonEmpty(g.Match), nonEmpty(g.Off), nonEmpty(g.RuleOnly), nonEmpty(g.Fast), nonEmpty(g.Ultra), nonEmpty(g.Standard), nonEmpty(g.Classifiers()),
 		g.Routing, nonEmptyRules(g.Rules), nonEmptyMap(joinWeights(g.Weights, g.WeightTenths)), nonEmptyMap(g.Caps), nonEmptyMap(g.EffortMaps), nonEmptyMap(g.GroupEfforts)})
 	return string(b)
 }

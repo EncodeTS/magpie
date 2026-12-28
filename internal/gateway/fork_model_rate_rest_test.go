@@ -27,7 +27,7 @@ func TestForkModelRateLimitRestsModelOnly(t *testing.T) {
 	carbon := acct("gemini-4-carbon")
 	luna := acct("gpt-6-luna")
 
-	r := s.restAfter(neon, http.StatusTooManyRequests, http.Header{}, []byte(copilotOrgModelRateLimit))
+	r := s.restAfter(&neon, http.StatusTooManyRequests, http.Header{}, []byte(copilotOrgModelRateLimit))
 	if r.Why != failRate {
 		t.Fatalf("Why = %q, want %q", r.Why, failRate)
 	}
@@ -47,7 +47,7 @@ func TestForkModelRateLimitRestsModelOnly(t *testing.T) {
 	// A generic account-wide rate limit without "for this model" still rests the account.
 	fresh(t)
 	acctWide := []byte(`{"error":{"message":"Rate limit exceeded. Please try again later.","code":"rate_limited"}}`)
-	r2 := s.restAfter(neon, http.StatusTooManyRequests, http.Header{}, acctWide)
+	r2 := s.restAfter(&neon, http.StatusTooManyRequests, http.Header{}, acctWide)
 	if r2.Key != neon.restKey() || r2.Model != "" {
 		t.Fatalf("account-wide 429 rested %+v, want account key %q", r2, neon.restKey())
 	}

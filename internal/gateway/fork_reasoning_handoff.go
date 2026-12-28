@@ -453,12 +453,12 @@ func sealIssuerOf(enc string) (string, bool) {
 }
 
 func providerIssuer(p provider.Provider, model string) string {
-	return candidate{p: p, model: model}.vendor()
+	return (&candidate{p: p, model: model}).vendor()
 }
 
 func codexIssuer(on *provider.Provider, base, model string) string {
 	if on != nil {
-		return candidate{p: *on, model: model}.vendor()
+		return (&candidate{p: *on, model: model}).vendor()
 	}
 	if h := provider.HostOf(base); h != "" {
 		return "codex-relay|" + h
