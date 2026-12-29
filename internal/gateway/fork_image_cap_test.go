@@ -627,3 +627,201 @@ func TestForkImageCapLatestUserSkipsPureSummaryNotImageBearingUser(t *testing.T)
 		t.Fatalf("historyImagesCount = %d, want 1", got)
 	}
 }
+
+func TestForkImageCapMultiRoundToolLoopDemotesEarlierToolImages(t *testing.T) {
+	resetImageBudgetCacheForTest()
+	userURL := toDataURL("image/png", makeTexturedOpaquePNG(960, 960, 1, png.DefaultCompression))
+	freshURL0 := toDataURL("image/png", makeTexturedOpaquePNG(960, 960, 101, png.DefaultCompression))
+	freshURL1 := toDataURL("image/png", makeTexturedOpaquePNG(960, 960, 102, png.DefaultCompression))
+
+	input := []any{
+		map[string]any{
+			"type": "message",
+			"role": "user",
+			"content": []any{
+				map[string]any{"type": "input_text", "text": "draft report " + strings.Repeat("x", 1_600_000)},
+				map[string]any{"type": "input_image", "image_url": userURL},
+			},
+		},
+	}
+	const earlierRounds = 4
+	const imgsPerEarlierRound = 3
+	earlierCount := earlierRounds * imgsPerEarlierRound
+	for round := range earlierRounds {
+		callID := fmt.Sprintf("call_old_%d", round)
+		input = append(input, map[string]any{
+			"type":      "function_call",
+			"call_id":   callID,
+			"name":      "view_image",
+			"arguments": `{}`,
+		})
+		outParts := []any{map[string]any{"type": "input_text", "text": "rendered"}}
+		for j := range imgsPerEarlierRound {
+			seed := uint32(10 + round*10 + j)
+			u := toDataURL("image/png", makeTexturedOpaquePNG(960, 960, seed, png.DefaultCompression))
+			outParts = append(outParts, map[string]any{"type": "input_image", "image_url": u})
+		}
+		input = append(input, map[string]any{
+			"type":    "function_call_output",
+			"call_id": callID,
+			"output":  outParts,
+		})
+	}
+	input = append(input,
+		map[string]any{"type": "function_call", "call_id": "call_new_0", "name": "view_image", "arguments": `{}`},
+		map[string]any{"type": "function_call", "call_id": "call_new_1", "name": "view_image", "arguments": `{}`},
+		map[string]any{"type": "function_call_output", "call_id": "call_new_0", "output": []any{
+			map[string]any{"type": "input_image", "image_url": freshURL0},
+		}},
+		map[string]any{"type": "function_call_output", "call_id": "call_new_1", "output": []any{
+			map[string]any{"type": "input_image", "image_url": freshURL1},
+		}},
+	)
+
+	rawResp, err := json.Marshal(map[string]any{
+		"model":  "copilot/gemini-4-neon",
+		"stream": false,
+		"input":  input,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := parseResponses(rawResp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, prov := buildChatWithProvenance(parsed, "gemini-4-neon", "api.githubcopilot.com", false)
+	if len(body) <= copilotChatHardCap {
+		t.Fatalf("fixture should exceed 5 MiB hardCap, got %d", len(body))
+	}
+	wantTotal := 1 + earlierCount + 2
+	if prov == nil || len(prov.roles) != wantTotal {
+		t.Fatalf("expected %d provenance roles, got %+v", wantTotal, prov)
+	}
+	if prov.roles[0] != imgOriginCurrentUser {
+		t.Fatalf("role[0] = %v, want imgOriginCurrentUser", prov.roles[0])
+	}
+	for i := 1; i <= earlierCount; i++ {
+		if prov.roles[i] != imgOriginHistory {
+			t.Fatalf("earlier tool role[%d] = %v, want imgOriginHistory", i, prov.roles[i])
+		}
+	}
+	for i := earlierCount + 1; i < wantTotal; i++ {
+		if prov.roles[i] != imgOriginTrailingTool {
+			t.Fatalf("newest tool role[%d] = %v, want imgOriginTrailingTool", i, prov.roles[i])
+		}
+	}
+
+	out, dropped, _, nextProv, ok := fitImageBudgetWithProvenance(provider.Chat, body, budgetFitOptions{
+		hardCap:     copilotChatHardCap,
+		triggerCap:  copilotChatHardCap,
+		softTarget:  copilotChatSoftCap,
+		protTarget:  copilotChatHardCap,
+		dropTrigger: copilotChatHardCap,
+		prov:        prov,
+	})
+	if !ok || len(out) > copilotChatHardCap {
+		t.Fatalf("multi-round tool loop failed to fit under 5 MiB: ok=%v len=%d hardCap=%d", ok, len(out), copilotChatHardCap)
+	}
+	if dropped == 0 {
+		t.Fatalf("expected at least one earlier tool image dropped to fit under 5 MiB, got dropped=0")
+	}
+	if nextProv == nil {
+		t.Fatalf("expected non-nil nextProv")
+	}
+	var curCount, trailingCount int
+	for _, r := range nextProv.roles {
+		switch r {
+		case imgOriginCurrentUser:
+			curCount++
+		case imgOriginTrailingTool:
+			trailingCount++
+		}
+	}
+	if curCount != 1 || trailingCount != 2 {
+		t.Fatalf("expected current user attachment and both newest tool images preserved, got cur=%d trailing=%d roles=%+v", curCount, trailingCount, nextProv.roles)
+	}
+	if urls := extractChatDataURLs(t, out); len(urls) != len(nextProv.roles) {
+		t.Fatalf("wire image count %d != nextProv length %d", len(urls), len(nextProv.roles))
+	}
+
+	countOut, countLeft, countProv, countOK := withoutImagesOverWithProvenance(provider.Chat, body, 2, prov)
+	if !countOK || countLeft != wantTotal-2 || countProv == nil || len(countProv.roles) != 2 {
+		t.Fatalf("count cap failed: ok=%v left=%d prov=%+v", countOK, countLeft, countProv)
+	}
+	if countProv.roles[0] != imgOriginCurrentUser || countProv.roles[1] != imgOriginTrailingTool {
+		t.Fatalf("count cap should keep current human image and newest tool image, got %+v", countProv.roles)
+	}
+	if len(extractChatDataURLs(t, countOut)) != 2 {
+		t.Fatalf("count cap wire image count = %d, want 2", len(extractChatDataURLs(t, countOut)))
+	}
+}
+
+func TestForkImageCapAssistantBoundaryEdgeCases(t *testing.T) {
+	shot := func(tag string) Part {
+		return Part{Kind: Image, MediaType: "image/png", Data: "iVBORw0KGgo" + tag + strings.Repeat("A", 64)}
+	}
+
+	// Non-substantive trailing assistant messages (thinking-only, blank text, search-only)
+	// must not demote unseen tool images that follow the last substantive assistant message.
+	for _, tc := range []struct {
+		name string
+		tail Message
+	}{
+		{name: "thinking-only", tail: Message{Role: "assistant", Parts: []Part{{Kind: Thinking, Text: "hmm"}}}},
+		{name: "blank-text", tail: Message{Role: "assistant", Parts: []Part{{Kind: Text, Text: "   \n\t"}}}},
+		{name: "search-only", tail: Message{Role: "assistant", Parts: []Part{{Kind: Search, Text: "query"}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msgs := []Message{
+				{Role: "user", Parts: []Part{{Kind: Text, Text: "check pages"}}},
+				{Role: "assistant", Parts: []Part{{Kind: ToolCall, ID: "c1", Name: "view_image"}}},
+				{Role: "user", Parts: []Part{{Kind: ToolResult, CallID: "c1", Images: []Part{shot("OLD1")}}}},
+				{Role: "assistant", Parts: []Part{{Kind: ToolCall, ID: "c2", Name: "view_image"}}},
+				{Role: "user", Parts: []Part{{Kind: ToolResult, CallID: "c2", Images: []Part{shot("NEW2")}}}},
+				tc.tail,
+			}
+			markLatestUserImages(msgs)
+			if msgs[2].Parts[0].Images[0].trailingToolImg {
+				t.Fatalf("earlier tool image OLD1 should be demoted to history")
+			}
+			if !msgs[4].Parts[0].Images[0].trailingToolImg {
+				t.Fatalf("unseen tool image NEW2 must stay protected before %s assistant", tc.name)
+			}
+		})
+	}
+
+	// Mixed lastRealUser containing both a ToolResult image and user text/image with no later assistant.
+	mixed := []Message{
+		{Role: "user", Parts: []Part{{Kind: Text, Text: "start"}}},
+		{Role: "assistant", Parts: []Part{{Kind: ToolCall, ID: "c1", Name: "view_image"}}},
+		{Role: "user", Parts: []Part{
+			{Kind: ToolResult, CallID: "c1", Images: []Part{shot("MIXTOOL")}},
+			{Kind: Text, Text: "also check this"},
+			shot("MIXUSER"),
+		}},
+	}
+	markLatestUserImages(mixed)
+	if !mixed[2].Parts[0].Images[0].trailingToolImg {
+		t.Fatalf("tool result inside lastRealUser must be protected when no later assistant exists")
+	}
+	if !mixed[2].Parts[2].currentImg {
+		t.Fatalf("user image inside lastRealUser must be protected")
+	}
+
+	// Compaction summary (lastRealUser == -1) + multi-round tool loop still demotes earlier tool results.
+	compacted := []Message{
+		{Role: "user", Parts: []Part{{Kind: Text, Text: codexsummary.Prefix + "\nsummary"}}},
+		{Role: "assistant", Parts: []Part{{Kind: ToolCall, ID: "c1", Name: "view_image"}}},
+		{Role: "user", Parts: []Part{{Kind: ToolResult, CallID: "c1", Images: []Part{shot("COMPOLD")}}}},
+		{Role: "assistant", Parts: []Part{{Kind: Text, Text: "next page"}, {Kind: ToolCall, ID: "c2", Name: "view_image"}}},
+		{Role: "user", Parts: []Part{{Kind: ToolResult, CallID: "c2", Images: []Part{shot("COMPNEW")}}}},
+	}
+	markLatestUserImages(compacted)
+	if compacted[2].Parts[0].Images[0].trailingToolImg {
+		t.Fatalf("earlier tool image after compaction summary should be demoted to history")
+	}
+	if !compacted[4].Parts[0].Images[0].trailingToolImg {
+		t.Fatalf("newest tool image after compaction summary must stay protected")
+	}
+}

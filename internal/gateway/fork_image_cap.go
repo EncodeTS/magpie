@@ -128,6 +128,23 @@ func isTrustedCompactionSummaryContent(content gjson.Result) bool {
 	return ok && hasText && strings.HasPrefix(strings.TrimSpace(b.String()), codexsummary.Prefix)
 }
 
+func isSubstantiveAssistantMessage(m Message) bool {
+	if m.Role != "assistant" {
+		return false
+	}
+	for _, p := range m.Parts {
+		switch p.Kind {
+		case ToolCall, Image, File:
+			return true
+		case Text:
+			if strings.TrimSpace(p.Text) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func markLatestUserImages(msgs []Message) {
 	for i := range msgs {
 		for j := range msgs[i].Parts {
@@ -155,7 +172,21 @@ func markLatestUserImages(msgs []Message) {
 			}
 		}
 	}
-	for i := lastRealUser + 1; i < len(msgs); i++ {
+	lastAssistant := -1
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if isSubstantiveAssistantMessage(msgs[i]) {
+			lastAssistant = i
+			break
+		}
+	}
+	toolStart := lastRealUser
+	if toolStart < 0 {
+		toolStart = 0
+	}
+	if lastAssistant > lastRealUser {
+		toolStart = lastAssistant + 1
+	}
+	for i := toolStart; i < len(msgs); i++ {
 		for j := range msgs[i].Parts {
 			if msgs[i].Parts[j].Kind != ToolResult {
 				continue
